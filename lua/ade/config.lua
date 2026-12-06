@@ -90,6 +90,11 @@ M.defaults = {
       args = { "acp" },
       profile = "antigravity",
     },
+    codex = {
+      command = "npx",
+      args = { "-y", "@zed-industries/codex-acp" },
+      profile = "codex",
+    },
   },
 
   -- Managed agent installs (Mason-style). Empty by default: nothing is
@@ -369,6 +374,14 @@ M.defaults = {
           acceptEdits = "AdeToolbarModeClaudeAcceptEdits",
           plan = "AdeToolbarModePlan",
           auto = "AdeToolbarModeClaudeAuto",
+        },
+        codex = {
+          default = "AdeToolbarModeDefault",
+          ["read-only"] = "AdeToolbarModePlan",
+          plan = "AdeToolbarModePlan",
+          auto = "AdeToolbarModeClaudeAuto",
+          ["full-access"] = "AdeToolbarModeClaudeBypassPermissions",
+          full_access = "AdeToolbarModeClaudeBypassPermissions",
         },
       },
       sections = {

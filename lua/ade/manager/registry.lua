@@ -67,6 +67,23 @@ local REGISTRY = {
       "包内 engines 写 Node.js >= 20，上游 README 要求 22+；这里按 22 检查。",
     },
   },
+  codex = {
+    id = "codex",
+    title = "Codex ACP",
+    profile = "codex",
+    package = "@zed-industries/codex-acp",
+    bin = "codex-acp",
+    entry = "bin/codex-acp.js",
+    homepage = "https://github.com/zed-industries/codex-acp",
+    license = "Apache-2.0",
+    node_major = 20,
+    installable = true,
+    verified = "2026-12-06 npm 0.16.0: bin/codex-acp.js checked, published by Zed Industries",
+    requires = { "OpenAI / ChatGPT Codex 凭据（由 adapter 自行登录）" },
+    notes = {
+      "由 Zed Industries 维护的 Codex ACP 适配器。",
+    },
+  },
   -- OpenCode has no verified npm adapter package: it ships its own CLI, so the
   -- manager only reports what is already on PATH.
   opencode = {

@@ -81,6 +81,7 @@ local function unsafe_edit_mode(value_id)
     "bypasspermissions",
     "bypass_permissions",
     "full_access",
+    "full-access",
     "yolo",
   })
 end
@@ -234,6 +235,21 @@ register("antigravity", {
     end
     if err.code == -32602 then
       return "Antigravity rejected these parameters. Check that the session cwd exists, then try :Ade new."
+    end
+    return nil
+  end,
+})
+
+register("codex", {
+  install_hint = "Run :Ade install codex (managed @zed-industries/codex-acp), or keep the npx command.",
+  plan_mode = plan_mode,
+  unsafe_edit_mode = unsafe_edit_mode,
+  error_hint = function(err)
+    if type(err) ~= "table" then
+      return nil
+    end
+    if err.code == -32602 then
+      return "Codex rejected these parameters. Check that the session cwd exists, then try :Ade new."
     end
     return nil
   end,
