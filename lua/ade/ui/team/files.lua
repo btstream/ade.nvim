@@ -784,4 +784,24 @@ function Files:open(info)
   return self:open_path(abs)
 end
 
+---Aggregate worktree and changed-file counts for the files pane winbar.
+---@return { worktrees: integer, changed: integer, scanning: boolean }
+function Files:summary()
+  local worktrees, changed, scanning = 0, 0, false
+  for _, group in ipairs(self.order or {}) do
+    if group.scannable then
+      worktrees = worktrees + 1
+      changed = changed + #(group.files or {})
+      if group.pending or group.status == "loading" then
+        scanning = true
+      end
+    end
+  end
+  return {
+    worktrees = worktrees,
+    changed = changed,
+    scanning = scanning,
+  }
+end
+
 return M

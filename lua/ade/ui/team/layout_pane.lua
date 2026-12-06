@@ -692,7 +692,10 @@ function Pane:apply_window_options(win, name)
     vim.wo[win].cursorline = true
     vim.wo[win].wrap = false
     if not self.floats[name] then
-      vim.wo[win].winbar = TITLES[name] or ""
+      local bar = self.dashboard and self.dashboard.pane_winbar
+        and self.dashboard:pane_winbar(name, vim.api.nvim_win_get_width(win))
+        or (TITLES[name] or "")
+      vim.wo[win].winbar = bar
     end
   end)
 end

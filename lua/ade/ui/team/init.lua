@@ -19,6 +19,7 @@ local Detail = require("ade.ui.team.detail")
 local History = require("ade.ui.team.history")
 local Text = require("ade.ui.team.text")
 local Files = require("ade.ui.team.files")
+local Winbar = require("ade.ui.team.winbar")
 
 local M = {}
 
@@ -616,6 +617,84 @@ function Dashboard:summary(pane)
   )
 end
 
+---Build the winbar string for one team pane.
+---@param pane string
+---@param width integer
+---@return string
+function Dashboard:pane_winbar(pane, width)
+  local cfg = self.config() or {}
+  local icons = cfg.ui and cfg.ui.icons
+  local teams_cfg = type(cfg.teams) == "table" and cfg.teams or {}
+  local max_workers = tonumber(teams_cfg.max_workers) or 3
+  local queue = self:choices()
+
+  if pane == "tree" then
+    local rows = self:paint_rows()
+    local active_teams, running_teams, total_q, total_a = 0, 0, 0, 0
+    for _, row in ipairs(rows) do
+      if row.state ~= "closed" then
+        active_teams = active_teams + 1
+        local stale = row.stale or self.team:is_stale(row.id)
+        if not stale and row.state == "running" then
+          running_teams = running_teams + 1
+        end
+        local counts = queue and queue:pending_counts(row.id) or {}
+        total_q = total_q + (tonumber(counts.question) or 0)
+        total_a = total_a + (tonumber(counts.approval) or 0)
+      end
+    end
+    local cwd = self:project_cwd()
+    local project = cwd and vim.fn.fnamemodify(cwd, ":t") or nil
+    return Winbar.render("tree", {
+      icons = icons,
+      project = project,
+      active_teams = active_teams,
+      running_teams = running_teams,
+      questions = total_q,
+      approvals = total_a,
+    }, width)
+  end
+
+  local team = self:pane_team(pane)
+  if not team then
+    return Winbar.render(pane, { icons = icons }, width)
+  end
+
+  if pane == "files" then
+    local fsum = self.files and self.files:summary() or {}
+    return Winbar.render("files", {
+      icons = icons,
+      team_id = tostring(team.id),
+      changed = fsum.changed or 0,
+      worktrees = fsum.worktrees or 0,
+      scanning = fsum.scanning == true,
+    }, width)
+  end
+
+  local workers = 0
+  for _, participant in ipairs(team.participants or {}) do
+    if participant.name ~= "leader" and participant.name ~= "human" and participant.state ~= "exited" then
+      workers = workers + 1
+    end
+  end
+  local limits = team.limits or {}
+  local state = (team.stale or self.team:is_stale(team.id)) and "stale" or tostring(team.state or "idle")
+  local counts = queue and queue:pending_counts(team.id) or {}
+  return Winbar.render(pane, {
+    icons = icons,
+    team_id = tostring(team.id),
+    state = state,
+    workers = workers,
+    max_workers = max_workers,
+    turns = tonumber(limits.turns_total) or 0,
+    max_turns = limits.max_turns_total or "?",
+    flow = team.workflow_name and tostring(team.workflow_name) or "default",
+    progress = Board.stage_progress(team.stages) or "",
+    questions = tonumber(counts.question) or 0,
+    approvals = tonumber(counts.approval) or 0,
+  }, width)
+end
+
 function Dashboard:update_headers()
   if not self.layout:is_open() then
     return
@@ -623,10 +702,8 @@ function Dashboard:update_headers()
   for _, name in ipairs(Pane.PANES) do
     local win = self.layout:win(name)
     if win then
-      local title = Pane.TITLES[name] or ""
-      local text = title .. "│" .. self:summary(name)
       local width = vim.api.nvim_win_get_width(win)
-      pcall(vim.api.nvim_set_option_value, "winbar", Text.truncate(text, math.max(1, width)), { win = win })
+      pcall(vim.api.nvim_set_option_value, "winbar", self:pane_winbar(name, width), { win = win })
     end
   end
 end
