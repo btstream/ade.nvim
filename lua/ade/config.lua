@@ -333,6 +333,13 @@ M.defaults = {
       placement = "auto",
     },
 
+    choice = {
+      -- Any `nvim_open_win()` border: "none", "single", "double", "rounded",
+      -- "solid", "shadow", or an 8-character array.
+      ---@type string|string[]
+      border = "rounded",
+    },
+
     toolbar = {
       ---@type "auto"|"winbar"|"off"
       placement = "auto",
@@ -688,6 +695,27 @@ local function check_enum(value, allowed, path)
     end
   end
   fail("%s must be one of %s, got %s", path, table.concat(allowed, ", "), vim.inspect(value))
+end
+
+local function check_border(value, path)
+  local border_ok = type(value) == "table"
+  if border_ok then
+    if vim.islist(value) then
+      if #value ~= 8 then
+        fail(path .. " must be a name or a table of 8 characters")
+      end
+      for _, char in ipairs(value) do
+        if type(char) ~= "string" or vim.fn.strdisplaywidth(char) > 1 then
+          fail(path .. " characters must be strings of at most one display cell")
+        end
+      end
+    else
+      border_ok = false
+    end
+  end
+  if not border_ok then
+    check_enum(value, { "none", "single", "double", "rounded", "solid", "shadow" }, path)
+  end
 end
 
 local function check_number(value, min, max, path)
@@ -1061,6 +1089,10 @@ function M.validate(cfg, raw)
   check_enum(cfg.ui.picker, { "vim", "internal" }, "ui.picker")
   check_enum(cfg.ui.session_picker, { "snacks", "internal" }, "ui.session_picker")
   check_enum(cfg.ui.title.placement, { "auto", "winbar", "off" }, "ui.title.placement")
+  if type(cfg.ui.choice) ~= "table" then
+    fail("ui.choice must be a table")
+  end
+  check_border(cfg.ui.choice.border, "ui.choice.border")
   check_enum(cfg.ui.toolbar.placement, { "auto", "winbar", "off" }, "ui.toolbar.placement")
   check_number(cfg.ui.input_history_limit, 0, 10000, "ui.input_history_limit")
   if cfg.ui.input_history_limit % 1 ~= 0 then
@@ -1220,24 +1252,7 @@ function M.validate(cfg, raw)
   if type(window) ~= "table" then
     fail("inline.window must be a table")
   end
-  local border_ok = type(window.border) == "table"
-  if border_ok then
-    if vim.islist(window.border) then
-      if #window.border ~= 8 then
-        fail("inline.window.border must be a name or a table of 8 characters")
-      end
-      for _, char in ipairs(window.border) do
-        if type(char) ~= "string" or vim.fn.strdisplaywidth(char) > 1 then
-          fail("inline.window.border characters must be strings of at most one display cell")
-        end
-      end
-    else
-      border_ok = false
-    end
-  end
-  if not border_ok then
-    check_enum(window.border, { "none", "single", "double", "rounded", "solid", "shadow" }, "inline.window.border")
-  end
+  check_border(window.border, "inline.window.border")
   check_enum(window.title_pos, { "left", "center", "right" }, "inline.window.title_pos")
   check_enum(window.style, { "minimal", "default" }, "inline.window.style")
   if type(window.highlights) ~= "table" then

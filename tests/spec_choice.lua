@@ -32,6 +32,11 @@ return function(t)
             allow_custom = true,
             options = { { label = "范围 A", description = "说明" }, { label = "范围 B" } },
           },
+          {
+            header = "目标",
+            question = "选哪个目标？",
+            options = { { label = "目标 A" } },
+          },
         },
       }, { win = win, focus_wins = { win } }))
       local ns = vim.api.nvim_get_namespaces().ade_choice
@@ -51,10 +56,10 @@ return function(t)
       end
       local styled, focus = spans()
       t.eq("AdeChoiceQuestion", styled["选哪一项？"])
-      t.eq("AdeChoiceTabActive", styled["范围]"])
+      t.eq("AdeChoiceTabActive", styled["1. 范围"])
       t.eq("AdeChoiceOptionActive", styled["范围 A"])
       t.eq("AdeChoiceMuted", styled["说明"])
-      t.eq("AdeChoiceHint", styled.Tab)
+      t.eq("AdeChoiceHint", styled["1."])
       t.eq(1, view.maps.options[focus])
 
       view:select(1)
@@ -66,12 +71,37 @@ return function(t)
 
       view:select(3)
       styled, focus = spans()
-      t.eq("AdeChoiceCustom", styled["其他:"])
-      t.falsy(styled["其他（自己输入）…"], "do not leave the old option highlight on the editable line")
+      t.eq("AdeChoiceCustom", styled["󰏫 Other:"])
+      t.falsy(styled["Other…"], "do not leave the old option highlight on the editable line")
       t.eq(nil, focus, "direct selection clears the previous option's focus background")
-      t.eq(nil, styled[require("ade.ui.icons").glyph("choice_cursor")], "the previous option loses its focus arrow")
+      t.eq(nil, styled["▸"], "the previous option loses its focus arrow")
       view:close()
       close_window()
+    end)
+
+    t.it("uses ui.choice.border and AdeChoiceNormal linked to AdeNormal", function()
+      local config = require("ade.config")
+      local highlights = require("ade.ui.highlights")
+      t.eq("rounded", config.defaults.ui.choice.border)
+      t.eq("AdeNormal", highlights.groups.AdeChoiceNormal.link)
+
+      local saved = config.current
+      t.cleanup(function()
+        config.current = saved
+      end)
+      config.current = config.validate(config.merge(config.defaults, { ui = { choice = { border = "single" } } }))
+      local win = window()
+      local view = Choice.new({})
+      t.cleanup(function()
+        view:close()
+        close_window()
+      end)
+      t.truthy(view:show({
+        questions = { { question = "Pick one", options = { { label = "A" } } } },
+      }, { win = win, focus_wins = { win } }))
+      local cfg = vim.api.nvim_win_get_config(view.win)
+      t.eq(8, #cfg.border)
+      t.eq("┌", cfg.border[1])
     end)
 
     t.it("marks only the chosen index when two choices have the same label", function()
@@ -259,7 +289,7 @@ return function(t)
       view:select(3) -- Other
       t.eq(true, view.custom)
       t.eq(0, #view.answers[1].selected, "Other clears the single selection")
-      vim.api.nvim_buf_set_lines(view.buf, view.custom_line - 1, view.custom_line, false, { " 其他: typed" })
+      vim.api.nvim_buf_set_lines(view.buf, view.custom_line - 1, view.custom_line, false, { " 󰏫 Other: typed" })
       vim.cmd("stopinsert")
       vim.api.nvim_exec_autocmds("InsertLeave", { buffer = view.buf })
       vim.wait(20)
@@ -280,8 +310,12 @@ return function(t)
         questions = { { header = "Q", question = "q", options = { { label = "A" } } } },
         on_cancel = function() end,
       }, { win = win })
-      local text = table.concat(vim.api.nvim_buf_get_lines(view.buf, 0, -1, false), "\n")
-      t.match("还有 2 个待处理", text)
+      local cfg = vim.api.nvim_win_get_config(view.win)
+      local chunks = {}
+      for _, chunk in ipairs(cfg.title or {}) do
+        chunks[#chunks + 1] = chunk[1] or ""
+      end
+      t.match("还有 2 个待处理", table.concat(chunks))
       view:close()
       close_window()
     end)

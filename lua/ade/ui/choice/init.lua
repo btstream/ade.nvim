@@ -18,6 +18,54 @@ function M.new(opts)
   return setmetatable({ notify = opts.notify or function() end }, View)
 end
 
+local function configured_border()
+  local ok, cfg = pcall(function()
+    return require("ade.config").current
+  end)
+  local choice = ok and cfg and cfg.ui and cfg.ui.choice
+  if type(choice) == "table" and choice.border ~= nil then
+    return choice.border
+  end
+  return "rounded"
+end
+
+local function use_nerd_icons()
+  local ok, cfg = pcall(function()
+    return require("ade.config").current
+  end)
+  return not (ok and cfg and cfg.ui and cfg.ui.icons == false)
+end
+
+local function choice_glyphs()
+  if not use_nerd_icons() then
+    return {
+      question = "[?]",
+      bar = "|",
+      cursor = ">",
+      radio_on = "*",
+      radio_off = "o",
+      check_on = "[x]",
+      check_off = "[ ]",
+      custom = ">",
+      done = "v",
+      skip = "-",
+      submit = "->",
+    }
+  end
+  return {
+    question = "󰭹",
+    bar = "▎",
+    cursor = Icons.glyph("choice_cursor") or "▸",
+    radio_on = "●",
+    radio_off = "○",
+    check_on = Icons.glyph("choice_checked") or "☑",
+    check_off = Icons.glyph("choice_unchecked") or "☐",
+    custom = "󰏫",
+    done = "✓",
+    skip = "–",
+    submit = "→",
+  }
+end
 local function dispose_cmp(buf)
   local ok, cmp = pcall(require, "cmp")
   if ok and type(cmp) == "table" and type(cmp.setup) == "table" and type(cmp.setup.buffer) == "function" then
@@ -64,18 +112,80 @@ function View:options(question)
     options[#options + 1] = option
   end
   if question.free_text then
-    options[#options + 1] = { label = "输入…", custom = true }
+    options[#options + 1] = { label = "Type answer…", custom = true }
   elseif question.allow_custom then
-    options[#options + 1] = { label = "其他（自己输入）…", custom = true }
+    options[#options + 1] = { label = "Other…", custom = true }
   end
   return options
 end
 
+function View:chrome()
+  local model = self.model or {}
+  local g = choice_glyphs()
+  local count = #(model.questions or {})
+  local raw_title = tostring(model.title or "Question")
+  if raw_title == "需要选择" or raw_title == "" then
+    raw_title = "Question"
+  end
+  local status = model.status_fn and model.status_fn() or model.status
+  local title_chunks = {
+    { " " .. g.question .. " " .. raw_title, "AdeChoiceTitle" },
+  }
+  if status and status ~= "" then
+    title_chunks[#title_chunks + 1] = { " · " .. tostring(status), "AdeChoiceMuted" }
+  end
+  if count > 1 then
+    local step = self.tab <= count and string.format("Q%d/%d", self.tab, count) or "Review"
+    title_chunks[#title_chunks + 1] = { " · " .. step, "AdeChoiceMuted" }
+  end
+  title_chunks[#title_chunks + 1] = { " ", "AdeChoiceTitle" }
+
+  local pairs_list
+  if self.custom then
+    pairs_list = { { "INSERT", "AdeChoiceCustom" }, { "Enter", "save" }, { "Esc", "cancel" } }
+  elseif self.tab > count then
+    pairs_list = { { "Enter", "submit" }, { "Tab", "back" }, { "Esc", "later" } }
+  else
+    pairs_list = {}
+    if count > 1 then
+      pairs_list[#pairs_list + 1] = { "Tab", "next" }
+    end
+    pairs_list[#pairs_list + 1] = { "↑↓/jk", "move" }
+    pairs_list[#pairs_list + 1] = { "1-9", "pick" }
+    local question = model.questions and model.questions[self.tab]
+    if question and question.multi_select then
+      pairs_list[#pairs_list + 1] = { "Space", "toggle" }
+    end
+    pairs_list[#pairs_list + 1] = { "Enter", "confirm" }
+    pairs_list[#pairs_list + 1] = { "Esc", "later" }
+    if self.collapsed then
+      pairs_list[#pairs_list + 1] = { "K", "expand" }
+    end
+  end
+
+  local footer_chunks = { { " ", "AdeChoiceMuted" } }
+  for i, pair in ipairs(pairs_list) do
+    if i > 1 then
+      footer_chunks[#footer_chunks + 1] = { " · ", "AdeChoiceMuted" }
+    end
+    if pair[1] == "INSERT" then
+      footer_chunks[#footer_chunks + 1] = { pair[1], pair[2] }
+    else
+      footer_chunks[#footer_chunks + 1] = { pair[1], "AdeChoiceHint" }
+      footer_chunks[#footer_chunks + 1] = { " " .. pair[2], "AdeChoiceMuted" }
+    end
+  end
+  footer_chunks[#footer_chunks + 1] = { " ", "AdeChoiceMuted" }
+  return title_chunks, footer_chunks
+end
+
 function View:line_list()
   local model = self.model
+  local g = choice_glyphs()
   local lines = {}
   local maps = { options = {} }
   local marks = {}
+  self.collapsed = false
   local function add(parts)
     local row, col, text = #lines, 0, {}
     for i, part in ipairs(parts) do
@@ -88,108 +198,142 @@ function View:line_list()
     end
     lines[row + 1] = table.concat(text)
   end
-  local function hint(keys)
-    local parts = { { " " } }
-    for i, pair in ipairs(keys) do
-      parts[#parts + 1] = { i == 1 and "" or " · ", "AdeChoiceMuted" }
-      parts[#parts + 1] = { pair[1], "AdeChoiceHint" }
-      parts[#parts + 1] = { " " .. pair[2], "AdeChoiceMuted" }
-    end
-    add(parts)
-  end
-  local title = tostring(model.title or "需要选择")
-  local status = model.status_fn and model.status_fn() or model.status
+
   local count = #(model.questions or {})
-  add({
-    { " " .. title, "AdeChoiceTitle" },
-    { status and status ~= "" and ("    " .. tostring(status)) or "", "AdeChoiceMuted" },
-    { string.format("    %d/%d", self.tab, count + 1), "AdeChoiceMuted" },
-  })
-  local tabs = { { " " } }
-  for index, question in ipairs(model.questions or {}) do
-    local header = tostring(question.header or ("Q" .. index))
-    local active, answered = self.tab == index, self:answered(index)
-    local group = active and "AdeChoiceTabActive" or "AdeChoiceTab"
-    tabs[#tabs + 1] = { active and "[" or " ", group }
-    tabs[#tabs + 1] = {
-      Icons.glyph(answered and "choice_checked" or "choice_unchecked"),
-      answered and "AdeChoiceSelected" or group,
-    }
-    tabs[#tabs + 1] = { " " .. header .. (active and "]" or " "), group }
-    tabs[#tabs + 1] = { "  " }
+  local border = configured_border()
+  if border == "none" then
+    local title_chunks = self:chrome()
+    add(title_chunks)
   end
-  local submit = self.tab == count + 1
-  tabs[#tabs + 1] = { submit and "[提交]" or " 提交 ", submit and "AdeChoiceTabActive" or "AdeChoiceTab" }
-  add(tabs)
-  lines[#lines + 1] = ""
+
+  -- Multi-question step bar; single-question cards omit tabs for a cleaner look.
+  if count > 1 then
+    local tabs = { { " " } }
+    for index, question in ipairs(model.questions or {}) do
+      if index > 1 then
+        tabs[#tabs + 1] = { "  ·  ", "AdeChoiceMuted" }
+      end
+      local header = tostring(question.header or ("Q" .. index))
+      local active, answered = self.tab == index, self:answered(index)
+      local icon = answered and g.done or (active and g.radio_on or g.radio_off)
+      local icon_hl = answered and "AdeChoiceSelected" or (active and "AdeChoiceTabActive" or "AdeChoiceMuted")
+      local text_hl = active and "AdeChoiceTabActive" or "AdeChoiceTab"
+      tabs[#tabs + 1] = { icon .. " ", icon_hl }
+      tabs[#tabs + 1] = { string.format("%d. %s", index, header), text_hl }
+    end
+    local submit = self.tab == count + 1
+    tabs[#tabs + 1] = { "  ·  ", "AdeChoiceMuted" }
+    tabs[#tabs + 1] = { g.submit .. " Submit", submit and "AdeChoiceTabActive" or "AdeChoiceTab" }
+    add(tabs)
+    lines[#lines + 1] = ""
+  end
+
   if self.tab <= count then
     local question = model.questions[self.tab]
     local question_lines = split_lines(question.question)
+    local hidden = 0
     if not self.expanded and #question_lines > 8 then
+      hidden = #question_lines - 6
       question_lines = vim.list_slice(question_lines, 1, 6)
-      question_lines[#question_lines + 1] = " …（K 展开）"
+      self.collapsed = true
     end
     for _, line in ipairs(question_lines) do
-      add({ { " " .. line, "AdeChoiceQuestion" } })
+      add({
+        { " " .. g.bar .. " ", "AdeChoiceBorder" },
+        { line, "AdeChoiceQuestion" },
+      })
+    end
+    if hidden > 0 then
+      add({
+        { " " .. g.bar .. " ", "AdeChoiceBorder" },
+        { string.format("… (K expand · %d more lines)", hidden), "AdeChoiceMuted" },
+      })
     end
     lines[#lines + 1] = ""
+
     local options = self:options(question)
     local answer = self:answer(self.tab)
     for index, option in ipairs(options) do
       local active = not self.custom and self.cursor == index
-      local marker = active and Icons.glyph("choice_cursor") or " "
+      local marker = active and g.cursor or " "
       local picked = not answer.skipped and vim.tbl_contains(answer.selected_index or {}, index)
-      local selected = question.multi_select and Icons.glyph(picked and "choice_checked" or "choice_unchecked") or ""
-      local description = option.description and ("    " .. tostring(option.description)) or ""
+
+      local indicator, ind_hl
+      if option.custom then
+        indicator = g.custom
+        ind_hl = (active or (answer.text and answer.text ~= "")) and "AdeChoiceCustom" or "AdeChoiceMuted"
+      elseif question.multi_select then
+        indicator = picked and g.check_on or g.check_off
+        ind_hl = picked and "AdeChoiceSelected" or "AdeChoiceMuted"
+      else
+        indicator = picked and g.radio_on or g.radio_off
+        ind_hl = picked and "AdeChoiceSelected" or "AdeChoiceMuted"
+      end
+
+      local label = tostring(option.label)
+      if option.custom and answer.text and answer.text ~= "" then
+        label = string.format("Other: %q", answer.text)
+      end
+      local label_hl = active and "AdeChoiceOptionActive"
+        or (picked and "AdeChoiceSelected" or (option.custom and "AdeChoiceCustom" or nil))
+      local num_hl = active and "AdeChoiceHint" or "AdeChoiceMuted"
+
       add({
-        { " " .. marker, "AdeChoiceOptionActive" },
-        { " " .. selected, picked and "AdeChoiceSelected" or "AdeChoiceMuted" },
-        { string.format(" %d. ", index), active and "AdeChoiceOptionActive" or "AdeChoiceMuted" },
-        { tostring(option.label), active and "AdeChoiceOptionActive" or (picked and "AdeChoiceSelected" or nil) },
-        { description, "AdeChoiceMuted" },
+        { " " .. marker .. " ", active and "AdeChoiceOptionActive" or nil },
+        { indicator .. " ", ind_hl },
+        { string.format("%d. ", index), num_hl },
+        { label, label_hl },
       })
       maps.options[#lines] = index
       if active then
         maps.focus_line = #lines
       end
+
+      if option.description and tostring(option.description) ~= "" then
+        local indent = string.rep(" ", 3 + vim.api.nvim_strwidth(indicator) + 1 + #string.format("%d. ", index))
+        add({
+          { indent .. tostring(option.description), "AdeChoiceMuted" },
+        })
+      end
     end
     if self.custom then
       maps.custom_line = self.custom_line
     end
-    lines[#lines + 1] = ""
-    hint({
-      { "Tab", "切换" },
-      { "↑↓/jk", "选择" },
-      { "1-9", "直接选" },
-      { "Space", "多选" },
-      { "Enter", "确认" },
-      { "Esc", "稍后" },
-    })
   else
-    add({ { " 提交前确认：", "AdeChoiceQuestion" } })
+    add({ { " Review Answers", "AdeChoiceQuestion" } })
     lines[#lines + 1] = ""
     for index, question in ipairs(model.questions or {}) do
       local answer = self:answer(index)
-      local text
+      local text, icon, icon_hl, text_hl
       if answer.skipped then
-        text = "（跳过）"
+        icon, icon_hl = g.skip, "AdeChoiceMuted"
+        text, text_hl = "(skipped)", "AdeChoiceMuted"
       elseif #answer.selected > 0 then
+        icon, icon_hl = g.done, "AdeChoiceSelected"
         text = table.concat(answer.selected, ", ")
         if answer.text and answer.text ~= "" then
           text = text .. " / " .. answer.text
         end
+        text_hl = "AdeChoiceSelected"
       elseif answer.text and answer.text ~= "" then
-        text = answer.text
+        icon, icon_hl = g.done, "AdeChoiceSelected"
+        text, text_hl = answer.text, "AdeChoiceSelected"
       else
-        text = "（未答）"
+        icon, icon_hl = g.radio_off, "AdeChoiceMuted"
+        text, text_hl = "(unanswered)", "AdeChoiceMuted"
       end
       add({
-        { string.format(" %d. %s: ", index, tostring(question.header or "Q")), "AdeChoiceQuestion" },
-        { text, not answer.skipped and self:answered(index) and "AdeChoiceSelected" or "AdeChoiceMuted" },
+        { " " .. icon .. " ", icon_hl },
+        { string.format("%d. %s: ", index, tostring(question.header or ("Q" .. index))), "AdeChoiceQuestion" },
+        { text, text_hl },
       })
     end
+  end
+
+  if border == "none" then
     lines[#lines + 1] = ""
-    hint({ { "Enter", "提交" }, { "Tab", "返回" }, { "Esc", "稍后" } })
+    local _, footer_chunks = self:chrome()
+    add(footer_chunks)
   end
   return lines, maps, marks
 end
@@ -210,6 +354,7 @@ function View:render()
     paint(self.buf, unpack(mark))
   end
   vim.bo[self.buf].modifiable = false
+  self:resize()
   if self.win and vim.api.nvim_win_is_valid(self.win) then
     local line = 1
     if self.maps.options then
@@ -221,8 +366,13 @@ function View:render()
       end
     end
     pcall(vim.api.nvim_win_set_cursor, self.win, { math.max(1, line), 0 })
+    pcall(vim.api.nvim_win_call, self.win, function()
+      local count = vim.api.nvim_buf_line_count(self.buf)
+      if count <= vim.api.nvim_win_get_height(self.win) then
+        vim.fn.winrestview({ topline = 1 })
+      end
+    end)
   end
-  self:resize()
 end
 
 function View:advance()
@@ -253,14 +403,15 @@ function View:begin_custom(line)
   -- cannot leave an arrow or focus background on another option.
   self:render()
   vim.bo[self.buf].modifiable = true
-  local prompt = " 其他: "
+  local prompt = " " .. choice_glyphs().custom .. " Other: "
   vim.api.nvim_buf_clear_namespace(self.buf, ns, line - 1, line)
   vim.api.nvim_buf_set_lines(self.buf, line - 1, line, false, { prompt })
   paint(self.buf, line - 1, 0, #prompt, "AdeChoiceCustom")
   vim.api.nvim_win_set_cursor(self.win, { line, #prompt })
+  self:resize()
   vim.cmd("startinsert!")
   vim.keymap.set("i", "<CR>", function()
-    local text = vim.api.nvim_get_current_line():gsub("^%s*其他:%s*", "")
+    local text = vim.api.nvim_get_current_line():gsub("^%s*󰏫?%s*Other:%s*", ""):gsub("^%s*>%s*Other:%s*", "")
     self.custom = false
     vim.cmd("stopinsert")
     vim.bo[self.buf].modifiable = false
@@ -527,16 +678,27 @@ function View:resize()
     return
   end
   local host_height = vim.api.nvim_win_get_height(host)
+  local border = configured_border()
+  local border_rows = border == "none" and 0 or 2
+  local title_chunks, footer_chunks = self:chrome()
   local function place(height)
-    pcall(vim.api.nvim_win_set_config, win, {
+    local cfg = {
       relative = "win",
       win = host,
       anchor = "SW",
       row = host_height,
       col = 0,
-      width = math.max(10, vim.api.nvim_win_get_width(host) - 2),
+      width = math.max(10, vim.api.nvim_win_get_width(host) - border_rows),
       height = height,
-    })
+      border = border,
+    }
+    if border ~= "none" and vim.fn.has("nvim-0.10") == 1 then
+      cfg.title = title_chunks
+      cfg.title_pos = "left"
+      cfg.footer = footer_chunks
+      cfg.footer_pos = "right"
+    end
+    pcall(vim.api.nvim_win_set_config, win, cfg)
   end
   -- Width first: the wrapped height depends on it.
   place(vim.api.nvim_win_get_height(win))
@@ -545,12 +707,12 @@ function View:resize()
   if ok and type(info) == "table" and type(info.all) == "number" then
     height = info.all
   end
-  -- Two rows of border; keep a few transcript rows visible above.
-  local max = math.max(1, math.min(math.floor(host_height * self.max_ratio) - 2, host_height - 3))
+  -- Border rows (0 or 2); keep a few transcript rows visible above.
+  local max = math.max(1, math.min(math.floor(host_height * self.max_ratio) - border_rows, host_height - 3))
   height = math.max(1, math.min(height, max))
   place(height)
   if self.reserve then
-    pcall(self.reserve, math.min(height + 2, host_height))
+    pcall(self.reserve, math.min(height + border_rows, host_height))
   end
 end
 
@@ -618,18 +780,28 @@ function View:show(model, mount)
   vim.b[self.buf].ade_choice = true
   vim.b[self.buf].completion = false
   dispose_cmp(self.buf)
-  local ok, win = pcall(vim.api.nvim_open_win, self.buf, enter, {
+  local border = configured_border()
+  local border_cols = border == "none" and 0 or 2
+  local win_opts = {
     relative = "win",
     win = host,
     anchor = "SW",
     row = vim.api.nvim_win_get_height(host),
     col = 0,
-    width = math.max(10, vim.api.nvim_win_get_width(host) - 2),
+    width = math.max(10, vim.api.nvim_win_get_width(host) - border_cols),
     height = 1,
     style = "minimal",
-    border = "rounded",
+    border = border,
     zindex = 45,
-  })
+  }
+  if border ~= "none" and vim.fn.has("nvim-0.10") == 1 then
+    local title_chunks, footer_chunks = self:chrome()
+    win_opts.title = title_chunks
+    win_opts.title_pos = "left"
+    win_opts.footer = footer_chunks
+    win_opts.footer_pos = "right"
+  end
+  local ok, win = pcall(vim.api.nvim_open_win, self.buf, enter, win_opts)
   if not ok then
     self:close()
     return false
@@ -638,7 +810,7 @@ function View:show(model, mount)
   vim.wo[win].wrap = true
   vim.wo[win].linebreak = true
   vim.wo[win].winhighlight =
-    "Normal:AdeChoiceNormal,NormalNC:AdeChoiceNormal,FloatBorder:AdeChoiceBorder,FloatTitle:AdeChoiceTitle"
+    "Normal:AdeChoiceNormal,NormalNC:AdeChoiceNormal,FloatBorder:AdeChoiceBorder,FloatTitle:AdeChoiceTitle,FloatFooter:AdeChoiceMuted"
   self:keys()
   if not enter then
     local now = vim.uv.now()
@@ -658,7 +830,7 @@ function View:show(model, mount)
         local text = ""
         if self.custom_line and self.custom_line <= vim.api.nvim_buf_line_count(self.buf) then
           text = vim.api.nvim_buf_get_lines(self.buf, self.custom_line - 1, self.custom_line, false)[1] or ""
-          text = text:gsub("^%s*其他:%s*", "")
+          text = text:gsub("^%s*󰏫?%s*Other:%s*", ""):gsub("^%s*>%s*Other:%s*", "")
         end
         if text ~= "" then
           self:answer(self.tab).text = text

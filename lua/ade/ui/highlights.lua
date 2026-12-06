@@ -245,8 +245,10 @@ M.groups = {
   AdePickerFooter = { link = "Comment" },
 
   -- Question and permission cards use their own theme roles.
-  AdeChoiceNormal = { link = "NormalFloat" },
-  AdeChoiceBorder = { link = "FloatBorder" },
+  -- Default to AdeNormal so the card blends with the chat background while
+  -- AdeChoiceBorder provides the thin frame separating it.
+  AdeChoiceNormal = { link = "AdeNormal" },
+  AdeChoiceBorder = { link = "DiagnosticInfo" },
   AdeChoiceTitle = { link = "DiagnosticInfo" },
   AdeChoiceTab = { link = "Comment" },
   AdeChoiceTabActive = { link = "DiagnosticInfo" },
