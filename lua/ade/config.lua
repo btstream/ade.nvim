@@ -85,6 +85,11 @@ M.defaults = {
       args = { "-y", "@geohar/pi-acp" },
       profile = "pi",
     },
+    antigravity = {
+      command = "agy",
+      args = { "acp" },
+      profile = "antigravity",
+    },
   },
 
   -- Managed agent installs (Mason-style). Empty by default: nothing is
@@ -357,6 +362,13 @@ M.defaults = {
           plan = "AdeToolbarModeClaudePlan",
           auto = "AdeToolbarModeClaudeAuto",
           bypassPermissions = "AdeToolbarModeClaudeBypassPermissions",
+        },
+        antigravity = {
+          default = "AdeToolbarModeDefault",
+          ["accept-edits"] = "AdeToolbarModeClaudeAcceptEdits",
+          acceptEdits = "AdeToolbarModeClaudeAcceptEdits",
+          plan = "AdeToolbarModePlan",
+          auto = "AdeToolbarModeClaudeAuto",
         },
       },
       sections = {

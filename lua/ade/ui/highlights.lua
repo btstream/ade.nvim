@@ -54,6 +54,7 @@ M.groups = {
   -- `%$...$` markup, so there is nothing to set here.
   AdeToolbarAccent = { fg = "fg" },
   -- Modes are badges with a distinct foreground on a dark background.
+  AdeToolbarModeDefault = { link = "AdeToolbarModeClaudeDefault" },
   AdeToolbarModePlan = { bg = "None", fg = "#ffcb6b" },
   AdeToolbarModeBuild = { bg = "None", fg = "#c792ea" },
   -- Claude mode badges: independent defaults for each ACP mode.

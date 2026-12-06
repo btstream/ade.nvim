@@ -605,5 +605,35 @@ return function(t)
     t.it("renders an empty transcript hint", function()
       t.truthy(require("ade.ui.chat"))
     end)
+
+    t.it("renders a default agent badge on the left when mode is absent", function()
+      local ic = require("ade.ui.icons").get(false)
+      local raw = toolbar.render({
+        agent = "pi",
+        profile = "pi",
+        model = "claude-sonnet-4",
+        thinking = "high",
+        icons = false,
+        status = "idle",
+      }, 60)
+      local str = vim.api.nvim_eval_statusline(raw, { use_winbar = true }).str
+      t.truthy(str:find(ic.chat_agent_pi, 1, true), "pi icon should appear in the left badge")
+      t.truthy(raw:find(toolbar.highlight("AdeToolbarModeDefault"), 1, true))
+      t.falsy(raw:find("AdePickMode@", 1, true), "no mode picker when the agent has no mode")
+    end)
+
+    t.it("registers antigravity defaults, profile and icons", function()
+      local cfg = require("ade.config")
+      local agents = require("ade.agents")
+      local icons = require("ade.ui.icons")
+      t.eq("agy", cfg.defaults.agents.antigravity.command)
+      t.eq("acp", cfg.defaults.agents.antigravity.args[1])
+      t.eq("antigravity", cfg.defaults.agents.antigravity.profile)
+      local prof = agents.get(cfg.defaults.agents.antigravity, "antigravity")
+      t.eq("antigravity", prof.name)
+      t.eq(true, prof.unsafe_edit_mode("accept-edits"))
+      t.eq(true, prof.plan_mode("plan"))
+      t.eq("A", icons.chat_agent_icon(icons.get(false), nil, "antigravity", "antigravity"))
+    end)
   end)
 end

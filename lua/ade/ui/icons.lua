@@ -97,6 +97,7 @@ function M.nerd()
     chat_agent_claude = "", -- star
     chat_agent_opencode = "󰬖", -- console
     chat_agent_pi = "",
+    chat_agent_antigravity = "󱙺",
     thought = "󰟷", -- brain
     plan = "󰉹", -- format-list
     notice = "󰋼", -- information
@@ -156,6 +157,7 @@ function M.ascii()
     chat_agent_claude = "C",
     chat_agent_opencode = "O",
     chat_agent_pi = "P",
+    chat_agent_antigravity = "A",
     thought = "+",
     plan = "*",
     notice = "!",
@@ -238,6 +240,7 @@ local profile_chat_agent_icons = {
   claude = "chat_agent_claude",
   opencode = "chat_agent_opencode",
   pi = "chat_agent_pi",
+  antigravity = "chat_agent_antigravity",
 }
 
 ---Resolve a transcript icon by agent name, then profile, then global override.
@@ -264,6 +267,13 @@ local profile_mode_icons = {
     plan = "mode_claude_plan",
     auto = "mode_claude_auto",
     bypassPermissions = "mode_claude_bypass_permissions",
+  },
+  antigravity = {
+    default = "mode_claude_default",
+    ["accept-edits"] = "mode_claude_accept_edits",
+    acceptEdits = "mode_claude_accept_edits",
+    plan = "mode_claude_plan",
+    auto = "mode_claude_auto",
   },
 }
 

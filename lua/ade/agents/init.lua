@@ -74,6 +74,7 @@ local function unsafe_edit_mode(value_id)
   return matches(value_id, {
     "acceptedits",
     "accept_edits",
+    "accept-edits",
     "auto",
     "autoreview",
     "auto_review",
@@ -220,6 +221,21 @@ register("pi", {
     local input = type(tool) == "table" and tool.rawInput or nil
     local method = type(input) == "table" and input.method or nil
     return method == "select" or method == "confirm"
+  end,
+})
+
+register("antigravity", {
+  install_hint = "Install Antigravity CLI (agy), then run :Ade login if it needs Google credentials.",
+  plan_mode = plan_mode,
+  unsafe_edit_mode = unsafe_edit_mode,
+  error_hint = function(err)
+    if type(err) ~= "table" then
+      return nil
+    end
+    if err.code == -32602 then
+      return "Antigravity rejected these parameters. Check that the session cwd exists, then try :Ade new."
+    end
+    return nil
   end,
 })
 

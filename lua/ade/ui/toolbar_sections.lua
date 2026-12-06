@@ -9,6 +9,10 @@ local components = {
         t.mode_hl(info.mode, info.mode_key, info.mode_plan, mode_highlights, info.agent, info.profile),
         "AdePickMode"
     end
+    local icon = require("ade.ui.icons").chat_agent_icon(ic, info.icon_overrides, info.agent, info.profile)
+    if icon ~= "" then
+      return icon, "AdeToolbarModeDefault", nil
+    end
   end,
   model = function(_, info)
     return info.model, "AdeToolbarAccent", "AdePickModel"
