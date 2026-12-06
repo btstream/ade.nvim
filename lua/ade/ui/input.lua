@@ -1,10 +1,12 @@
 -- The composer window: editable buffer, winbar toolbar, per-session drafts.
 local log = require("ade.log")
+local mentions = require("ade.completion.mentions")
 local memory = require("ade.session.memory")
 local paste_draft = require("ade.storage.paste_draft")
 local image_ns = vim.api.nvim_create_namespace("ade.input.images")
 local anchor_ns = vim.api.nvim_create_namespace("ade.input.image_anchor")
 local paste_ns = vim.api.nvim_create_namespace("ade.input.pastes")
+local mention_ns = vim.api.nvim_create_namespace("ade.input.mentions")
 
 local M = {}
 
@@ -81,6 +83,7 @@ function M.new(opts)
     buffer = self.buf,
     callback = function()
       self:sync_images()
+      self:sync_mentions()
     end,
   })
   self:map_token_delete()
@@ -229,6 +232,25 @@ function Input:replace_draft_lines(lines)
   end
   vim.api.nvim_buf_clear_namespace(self.buf, paste_ns, 0, -1)
   self.paste_marks, self.paste_bytes, self.paste_count = {}, 0, 0
+  self:sync_mentions()
+end
+
+function Input:sync_mentions()
+  if not self.buf or not vim.api.nvim_buf_is_valid(self.buf) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(self.buf, mention_ns, 0, -1)
+  local lines = vim.api.nvim_buf_get_lines(self.buf, 0, -1, false)
+  for row, line in ipairs(lines) do
+    for _, token in ipairs(mentions.tokens(line)) do
+      vim.api.nvim_buf_set_extmark(self.buf, mention_ns, row - 1, token.first, {
+        end_row = row - 1,
+        end_col = token.last,
+        hl_group = "AdeInputMention",
+        end_right_gravity = false,
+      })
+    end
+  end
 end
 
 function Input:track_paste(row, col, text)

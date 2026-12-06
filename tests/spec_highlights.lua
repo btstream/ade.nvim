@@ -215,5 +215,29 @@ return function(t)
       end
       t.eq(1, count, "ColorScheme handler registered more than once")
     end)
+
+    t.it("highlights @file mentions in the composer with AdeInputMention", function()
+      highlights.apply()
+      t.eq("AdeLink", highlights.groups.AdeInputMention.link)
+      local Input = require("ade.ui.input")
+      local input = Input.new({
+        config = function()
+          return require("ade.config").defaults
+        end,
+        on_submit = function() end,
+        on_cancel = function() end,
+      })
+      t.cleanup(function()
+        input:destroy()
+      end)
+      input:replace_draft_lines({ 'check @lua/plugins/lsp/utils.lua and @"a b.lua"' })
+      local ns = vim.api.nvim_get_namespaces()["ade.input.mentions"]
+      local marks = vim.api.nvim_buf_get_extmarks(input.buf, ns, 0, -1, { details = true })
+      t.eq(2, #marks)
+      t.eq("AdeInputMention", marks[1][4].hl_group)
+      t.eq("AdeInputMention", marks[2][4].hl_group)
+      input:clear()
+      t.eq(0, #vim.api.nvim_buf_get_extmarks(input.buf, ns, 0, -1, {}))
+    end)
   end)
 end
