@@ -97,7 +97,7 @@ function M.nerd()
     chat_agent_claude = "", -- star
     chat_agent_opencode = "󰬖", -- console
     chat_agent_pi = "",
-    chat_agent_antigravity = "󱙺",
+    chat_agent_antigravity = "󰫢",
     thought = "󰟷", -- brain
     plan = "󰉹", -- format-list
     notice = "󰋼", -- information
