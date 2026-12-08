@@ -131,14 +131,14 @@ function M.nerd()
     mode_claude_accept_edits = "E", -- pencil
     mode_claude_plan = "P", -- format-list
     mode_claude_auto = "A", -- robot
-    mode_claude_bypass_permissions = "！", -- alert
+    mode_claude_bypass_permissions = "!", -- alert
     status_idle = "󰝦", -- circle-outline
     status_waiting = "󰀪", -- alert
     status_cancelling = "󰅖", -- close
     -- Session manager header: the extra states it shows per agent.
     agent_installed = "✓",
-    agent_error = "✗",
-    agent_refreshing = "⟳", -- refresh
+    agent_error = "",
+    agent_refreshing = "", -- refresh
     agent_unavailable = "–", -- en dash
   }
 end
