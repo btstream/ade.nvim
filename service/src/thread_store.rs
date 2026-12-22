@@ -138,6 +138,32 @@ pub struct NewThreadEvent {
     pub ts_ms: i64,
 }
 
+/// One event to insert as part of an atomic `promote_thread` transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromotedEvent {
+    pub kind: i64,
+    pub message: String,
+    pub ts_ms: i64,
+}
+
+/// One fully built turn to insert as part of an atomic `promote_thread`
+/// transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromotedTurn {
+    pub turn_no: i64,
+    pub agent: String,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub status: String,
+    pub user_json: String,
+    pub handoff_json: Option<String>,
+    pub summary_json: String,
+    pub started_ms: i64,
+    pub finished_ms: i64,
+    pub events: Vec<PromotedEvent>,
+}
+
 /// One stored thread event (PROTOCOL.md 22 event shape).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadEvent {
@@ -789,6 +815,302 @@ impl ThreadStore {
             .context("reading a turn range")?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .context("collecting turns")
+    }
+
+    /// Atomically create a promoted thread, all its imported turns/events and
+    /// its initial binding in one SQLite transaction. A mid-loop failure leaves
+    /// no half-promoted thread behind.
+    pub fn promote_thread(
+        &self,
+        thread: &NewThread,
+        binding: &Binding,
+        turns: &[PromotedTurn],
+    ) -> Result<()> {
+        validate_thread_id(&thread.thread_id)?;
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting the promote transaction")?;
+        let mut agents_used = vec![thread.active_agent.clone()];
+        for turn in turns {
+            if !agents_used.iter().any(|agent| agent == &turn.agent) {
+                agents_used.push(turn.agent.clone());
+            }
+        }
+        let agents_json =
+            serde_json::to_string(&agents_used).context("encoding promoted agents_used")?;
+        let final_turn = turns.iter().map(|turn| turn.turn_no).max().unwrap_or(0);
+        let mut updated_ms = thread.updated_ms;
+        for turn in turns {
+            updated_ms = updated_ms.max(turn.started_ms).max(turn.finished_ms);
+            for event in &turn.events {
+                updated_ms = updated_ms.max(event.ts_ms);
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO threads (thread_id, cwd, title, active_agent, active_model, \
+             active_thinking, active_mode, turn_seq, agents_used, created_ms, updated_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .context("preparing the promoted thread insert")?
+        .execute(params![
+            thread.thread_id,
+            thread.cwd,
+            thread.title,
+            thread.active_agent,
+            thread.active_model,
+            thread.active_thinking,
+            thread.active_mode,
+            final_turn,
+            agents_json,
+            thread.created_ms,
+            updated_ms,
+        ])
+        .context("inserting the promoted thread")?;
+        let mut seq = 0i64;
+        for turn in turns {
+            tx.prepare_cached(
+                "INSERT INTO thread_turns (thread_id, turn_no, agent, model, thinking, \
+                 acp_session_id, status, user_json, handoff_json, summary_json, started_ms, \
+                 finished_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .context("preparing the promoted turn insert")?
+            .execute(params![
+                thread.thread_id,
+                turn.turn_no,
+                turn.agent,
+                turn.model,
+                turn.thinking,
+                turn.acp_session_id,
+                turn.status,
+                turn.user_json,
+                turn.handoff_json,
+                turn.summary_json,
+                turn.started_ms,
+                turn.finished_ms,
+            ])
+            .context("inserting a promoted turn")?;
+            for event in &turn.events {
+                seq += 1;
+                tx.prepare_cached(
+                    "INSERT INTO thread_events (thread_id, seq, turn_no, agent, model, kind, \
+                     message, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .context("preparing the promoted event insert")?
+                .execute(params![
+                    thread.thread_id,
+                    seq,
+                    turn.turn_no,
+                    turn.agent,
+                    turn.model,
+                    event.kind,
+                    event.message,
+                    event.ts_ms,
+                ])
+                .context("inserting a promoted event")?;
+            }
+        }
+        tx.prepare_cached(
+            "INSERT INTO thread_bindings (thread_id, agent, acp_session_id, last_synced_turn, \
+             last_model, last_thinking, last_mode, updated_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT (thread_id, agent) DO UPDATE SET \
+             acp_session_id = excluded.acp_session_id, \
+             last_synced_turn = excluded.last_synced_turn, \
+             last_model = excluded.last_model, \
+             last_thinking = excluded.last_thinking, \
+             last_mode = excluded.last_mode, \
+             updated_ms = excluded.updated_ms",
+        )
+        .context("preparing the promoted binding insert")?
+        .execute(params![
+            thread.thread_id,
+            binding.agent,
+            binding.acp_session_id,
+            binding.last_synced_turn,
+            binding.last_model,
+            binding.last_thinking,
+            binding.last_mode,
+            binding.updated_at,
+        ])
+        .context("inserting the promoted binding")?;
+        tx.commit().context("committing the promote transaction")?;
+        Ok(())
+    }
+
+    /// Clean up turns orphaned by a service crash/restart before the hub
+    /// exposes them: prepared/empty turns are rolled back (no turn_seq
+    /// advance); running turns with recorded agent events are finalized as
+    /// `error` without advancing `last_synced_turn`.
+    pub fn recover_orphaned_turns(&self, now_ms: i64) -> Result<()> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("starting orphaned-turn recovery")?;
+        type OrphanRow = (
+            String,
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+        );
+        let incomplete: Vec<OrphanRow> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT thread_id, turn_no, agent, model, status, user_json, acp_session_id \
+                     FROM thread_turns WHERE status IN ('prepared', 'running')",
+                )
+                .context("preparing the orphaned-turn read")?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                })
+                .context("reading orphaned turns")?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .context("collecting orphaned turns")?
+        };
+        for (thread_id, turn_no, agent, model, status, user_json, acp_session_id) in incomplete {
+            let agent_events: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM thread_events \
+                     WHERE thread_id = ?1 AND turn_no = ?2 AND kind = ?3",
+                    params![
+                        thread_id,
+                        turn_no,
+                        crate::store::EventKind::AgentNotification.as_i64()
+                    ],
+                    |row| row.get(0),
+                )
+                .context("counting orphaned turn agent events")?;
+            if status == "prepared" || agent_events == 0 {
+                tx.prepare_cached(
+                    "DELETE FROM thread_events WHERE thread_id = ?1 AND turn_no = ?2",
+                )
+                .context("preparing orphaned event rollback")?
+                .execute(params![thread_id, turn_no])
+                .context("rolling back orphaned events")?;
+                tx.prepare_cached("DELETE FROM thread_turns WHERE thread_id = ?1 AND turn_no = ?2")
+                    .context("preparing orphaned turn rollback")?
+                    .execute(params![thread_id, turn_no])
+                    .context("rolling back an orphaned turn")?;
+                continue;
+            }
+            let updates: Vec<Value> = {
+                let mut statement = tx
+                    .prepare(
+                        "SELECT message FROM thread_events \
+                         WHERE thread_id = ?1 AND turn_no = ?2 AND kind = ?3 ORDER BY seq ASC",
+                    )
+                    .context("preparing orphaned update read")?;
+                let rows = statement
+                    .query_map(
+                        params![
+                            thread_id,
+                            turn_no,
+                            crate::store::EventKind::AgentNotification.as_i64()
+                        ],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .context("reading orphaned updates")?;
+                let mut updates = Vec::new();
+                for row in rows {
+                    let message = row.context("reading orphaned update")?;
+                    let value: Value = serde_json::from_str(&message).unwrap_or(Value::Null);
+                    if value.get("method").and_then(Value::as_str) != Some("session/update") {
+                        continue;
+                    }
+                    if let Some(update) = value
+                        .get("params")
+                        .and_then(|params| params.get("update"))
+                        .filter(|update| {
+                            update.get("sessionUpdate").and_then(Value::as_str)
+                                != Some("user_message_chunk")
+                        })
+                    {
+                        updates.push(update.clone());
+                    }
+                }
+                updates
+            };
+            let user_blocks: Vec<Value> = serde_json::from_str(&user_json).unwrap_or_default();
+            let summary = crate::handoff::summarize_turn(
+                &agent,
+                model.as_deref(),
+                &user_blocks,
+                &updates,
+                "error",
+                Some("service restarted while turn was running"),
+            );
+            let summary_json =
+                serde_json::to_string(&summary).context("encoding recovered turn summary")?;
+            tx.prepare_cached(
+                "UPDATE thread_turns SET status = 'error', summary_json = ?3, finished_ms = ?4 \
+                 WHERE thread_id = ?1 AND turn_no = ?2",
+            )
+            .context("preparing orphaned turn finalize")?
+            .execute(params![thread_id, turn_no, summary_json, now_ms])
+            .context("finalizing an orphaned turn")?;
+            tx.prepare_cached(
+                "UPDATE threads SET turn_seq = CASE WHEN turn_seq < ?2 THEN ?2 ELSE turn_seq END, \
+                 updated_ms = CASE WHEN updated_ms < ?3 THEN ?3 ELSE updated_ms END \
+                 WHERE thread_id = ?1",
+            )
+            .context("preparing orphaned thread update")?
+            .execute(params![thread_id, turn_no, now_ms])
+            .context("updating an orphaned turn's thread")?;
+            let next_seq: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM thread_events WHERE thread_id = ?1",
+                    params![thread_id],
+                    |row| row.get(0),
+                )
+                .context("allocating the recovered turn end event")?;
+            let mut end_params = serde_json::Map::new();
+            if let Some(session_id) = &acp_session_id {
+                end_params.insert("sessionId".to_string(), serde_json::json!(session_id));
+            }
+            end_params.insert("thread_id".to_string(), serde_json::json!(thread_id));
+            end_params.insert("turn_no".to_string(), serde_json::json!(turn_no));
+            end_params.insert("status".to_string(), serde_json::json!("error"));
+            end_params.insert(
+                "error".to_string(),
+                serde_json::json!("service restarted while turn was running"),
+            );
+            let message = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "_ade/thread_turn_end",
+                "params": end_params,
+            })
+            .to_string();
+            tx.prepare_cached(
+                "INSERT INTO thread_events (thread_id, seq, turn_no, agent, model, kind, message, \
+                 ts_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .context("preparing the recovered turn end event")?
+            .execute(params![
+                thread_id,
+                next_seq,
+                turn_no,
+                agent,
+                model,
+                crate::store::EventKind::Synthetic.as_i64(),
+                message,
+                now_ms,
+            ])
+            .context("inserting the recovered turn end event")?;
+        }
+        tx.commit().context("committing orphaned-turn recovery")?;
+        Ok(())
     }
 
     // -- events -------------------------------------------------------------
@@ -1529,6 +1851,7 @@ pub fn parse_entry(json: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::atomic::AtomicU32;
 
     static DIR_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -2188,6 +2511,127 @@ mod tests {
                 .any(|name| name.starts_with("threads.sqlite3.corrupt-")),
             "expected a quarantine file, got {entries:?}"
         );
+    }
+
+    #[test]
+    fn orphaned_turn_recovery_rolls_back_empty_and_finalizes_running_without_sync() {
+        let store = ThreadStore::open_in_memory().expect("open");
+        store
+            .create_thread(&new_thread("th_rec", "/p", "claude", 1))
+            .expect("create");
+        let mut binding = Binding::empty("claude", 1);
+        binding.acp_session_id = Some("ses_rec".to_string());
+        binding.last_synced_turn = 0;
+        store.upsert_binding("th_rec", &binding).expect("binding");
+        store
+            .insert_turn(&turn("th_rec", 1, "claude", 10))
+            .expect("turn 1");
+        let mut turn2 = turn("th_rec", 2, "claude", 20);
+        turn2.status = "running".to_string();
+        store.insert_turn(&turn2).expect("turn 2");
+        store
+            .append_event(&NewThreadEvent {
+                thread_id: "th_rec".to_string(),
+                turn_no: 2,
+                agent: "claude".to_string(),
+                model: None,
+                kind: crate::store::EventKind::AgentNotification.as_i64(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "ses_rec",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "partial"},
+                        },
+                    },
+                })
+                .to_string(),
+                ts_ms: 25,
+            })
+            .expect("event");
+        store.recover_orphaned_turns(500).expect("recover");
+        let thread = store.get_thread("th_rec").expect("get").expect("thread");
+        assert_eq!(thread.turn_seq, 2);
+        assert_eq!(thread.running_turn, None);
+        let turns = store.get_turns_range("th_rec", 1, 2).expect("turns");
+        assert_eq!(turns.len(), 1, "empty turn 1 rolled back");
+        assert_eq!(turns[0].turn_no, 2);
+        assert_eq!(turns[0].status, "error");
+        let summary = turns[0].summary_json.as_deref().unwrap_or("");
+        assert!(summary.contains("service restarted while turn was running"));
+        assert!(summary.contains("partial"));
+        let bindings = store.get_bindings("th_rec").expect("bindings");
+        assert_eq!(
+            bindings[0].last_synced_turn, 0,
+            "recovery must not advance last_synced_turn"
+        );
+        let events = store.read_events("th_rec", 0, 0).expect("events");
+        assert!(events
+            .events
+            .iter()
+            .any(|event| event.message.contains("_ade/thread_turn_end")));
+    }
+
+    #[test]
+    fn promote_thread_is_atomic_on_failure() {
+        let store = ThreadStore::open_in_memory().expect("open");
+        let thread = new_thread("th_promote_atomic", "/p", "claude", 1);
+        let binding = Binding::empty("claude", 1);
+        let make_turn = |turn_no: i64| PromotedTurn {
+            turn_no,
+            agent: "claude".to_string(),
+            model: None,
+            thinking: None,
+            acp_session_id: Some("ses_p".to_string()),
+            status: "completed".to_string(),
+            user_json: "[]".to_string(),
+            handoff_json: None,
+            summary_json: "{}".to_string(),
+            started_ms: 10,
+            finished_ms: 20,
+            events: vec![PromotedEvent {
+                kind: 5,
+                message: "{}".to_string(),
+                ts_ms: 10,
+            }],
+        };
+        let duplicate = vec![make_turn(1), make_turn(1)];
+        assert!(store.promote_thread(&thread, &binding, &duplicate).is_err());
+        assert!(
+            store
+                .get_thread("th_promote_atomic")
+                .expect("get")
+                .is_none(),
+            "the failed promote transaction leaves no thread row"
+        );
+        assert!(store
+            .get_bindings("th_promote_atomic")
+            .expect("bindings")
+            .is_empty());
+        assert!(store
+            .read_events("th_promote_atomic", 0, 0)
+            .expect("events")
+            .events
+            .is_empty());
+        let valid = vec![PromotedEvent {
+            kind: 5,
+            message: "{}".to_string(),
+            ts_ms: 10,
+        }];
+        let one = vec![PromotedTurn {
+            events: valid,
+            ..make_turn(1)
+        }];
+        store
+            .promote_thread(&thread, &binding, &one)
+            .expect("valid promote");
+        let loaded = store
+            .get_thread("th_promote_atomic")
+            .expect("get")
+            .expect("thread");
+        assert_eq!(loaded.turn_seq, 1);
     }
 
     impl Thread {

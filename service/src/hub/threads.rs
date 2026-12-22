@@ -20,13 +20,14 @@ use tokio::time::Instant;
 use crate::handoff::{self, HandoffInput, HandoffMeta, TurnSummary};
 use crate::protocol::{
     failure, success, INVALID_PARAMS, NOT_ATTACHED, THREAD_INVALID, THREAD_LEADS_TEAM,
-    THREAD_RUNNING, THREAD_SESSION_CONFLICT, THREAD_STORAGE_ERROR, THREAD_UNKNOWN,
-    UNKNOWN_INSTANCE,
+    THREAD_RUNNING, THREAD_SESSION_CONFLICT, THREAD_SLOT_MISSING, THREAD_STORAGE_ERROR,
+    THREAD_UNKNOWN, UNKNOWN_INSTANCE,
 };
 use crate::relay::FrontendRequest;
 use crate::store::EventKind;
 use crate::thread_store::{
-    Binding, NewThread, NewThreadEvent, NewTurn, Thread, ThreadEvents, ThreadStore, TurnRecord,
+    Binding, NewThread, NewThreadEvent, NewTurn, PromotedEvent, PromotedTurn, Thread, ThreadEvents,
+    ThreadStore, TurnRecord,
 };
 
 use super::{now_ms, Hub};
@@ -35,8 +36,6 @@ const DEFAULT_LIST_LIMIT: usize = 200;
 const MAX_LIST_LIMIT: usize = 1000;
 const OPEN_RESPONSE_CAP: usize = 32 * 1024 * 1024;
 const DEFAULT_SLOT_TIMEOUT_MS: u64 = 15_000;
-const THREAD_EVENT_KIND_AGENT: i64 = 1;
-const THREAD_EVENT_KIND_SYNTHETIC: i64 = 5;
 
 type CreateParams = (
     String,
@@ -121,6 +120,10 @@ struct PreparedSlot {
     user_blocks: Vec<Value>,
     handoff: Option<HandoffMeta>,
     expires_at: Instant,
+}
+
+struct PreparingState {
+    aborted: bool,
 }
 
 struct ActiveTurn {
@@ -209,6 +212,7 @@ pub(crate) enum ThreadResult {
     Deleted {
         conn: u64,
         id: Value,
+        thread_id: String,
         result: Result<(), String>,
     },
     Promoted {
@@ -273,7 +277,9 @@ pub(crate) struct Threads {
     /// `(thread_id, agent)` -> `(instance, acp_session_id)` reverse index.
     live_by_thread: HashMap<(String, String), (String, String)>,
     prepared: HashMap<(String, String), PreparedSlot>,
+    preparing: HashMap<(String, i64), PreparingState>,
     active: HashMap<(String, String), ActiveTurn>,
+    deleting: HashSet<String>,
     subscriptions: Subscriptions,
     worker: Option<ThreadWorker>,
 }
@@ -286,7 +292,9 @@ impl Threads {
             live_bindings: HashMap::new(),
             live_by_thread: HashMap::new(),
             prepared: HashMap::new(),
+            preparing: HashMap::new(),
             active: HashMap::new(),
+            deleting: HashSet::new(),
             subscriptions: Subscriptions::default(),
             worker: None,
         }
@@ -300,7 +308,9 @@ impl Threads {
         result_sender: UnboundedSender<ThreadResult>,
     ) {
         let load_store = Arc::clone(&store);
+        let now = now_ms() as i64;
         let loaded = tokio::task::spawn_blocking(move || {
+            load_store.recover_orphaned_turns(now)?;
             let threads = load_store.get_all_threads()?;
             let bindings = load_store.get_all_bindings()?;
             Ok::<_, anyhow::Error>((threads, bindings))
@@ -352,7 +362,10 @@ impl Threads {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        !self.active.is_empty() || !self.prepared.is_empty() || self.pending() > 0
+        !self.active.is_empty()
+            || !self.prepared.is_empty()
+            || !self.preparing.is_empty()
+            || self.pending() > 0
     }
 
     pub(crate) fn next_deadline(&self) -> Instant {
@@ -1002,7 +1015,9 @@ impl Hub {
                 required_string_field(object, "thread_id").map_err(|m| (INVALID_PARAMS, m))?;
             let after_seq = optional_non_negative(object, "after_seq")
                 .map_err(|m| (INVALID_PARAMS, m))?
-                .unwrap_or(0) as i64;
+                .unwrap_or(0);
+            let after_seq = i64::try_from(after_seq)
+                .map_err(|_| (INVALID_PARAMS, "after_seq is too large".to_string()))?;
             Ok((thread_id, after_seq))
         })();
         let (thread_id, after_seq) = match parsed {
@@ -1069,6 +1084,13 @@ impl Hub {
             self.send_to(conn, &failure(id, THREAD_UNKNOWN, "unknown thread"));
             return;
         };
+        if self.threads.deleting.contains(&thread_id) {
+            self.send_to(
+                conn,
+                &failure(id, THREAD_INVALID, "thread is being deleted"),
+            );
+            return;
+        }
         if thread.running_turn.is_some() {
             self.send_to(conn, &failure(id, THREAD_RUNNING, "a turn is running"));
             return;
@@ -1173,6 +1195,13 @@ impl Hub {
         };
         if self.threads.thread(&thread_id).is_none() {
             self.send_to(conn, &failure(id, THREAD_UNKNOWN, "unknown thread"));
+            return;
+        }
+        if self.threads.deleting.contains(&thread_id) {
+            self.send_to(
+                conn,
+                &failure(id, THREAD_INVALID, "thread is being deleted"),
+            );
             return;
         }
         if !self.instances.contains_key(&instance) {
@@ -1297,6 +1326,13 @@ impl Hub {
             self.send_to(conn, &failure(id, THREAD_UNKNOWN, "unknown thread"));
             return;
         };
+        if self.threads.deleting.contains(&thread_id) {
+            self.send_to(
+                conn,
+                &failure(id, THREAD_INVALID, "thread is being deleted"),
+            );
+            return;
+        }
         if thread.running_turn.is_some() {
             self.send_to(conn, &failure(id, THREAD_RUNNING, "a turn is running"));
             return;
@@ -1331,7 +1367,11 @@ impl Hub {
             .threads
             .binding(&thread_id, &agent)
             .unwrap_or_else(|| Binding::empty(&agent, now as i64));
-        if binding.acp_session_id.is_none() {
+        let session_changed = binding.acp_session_id.as_deref() != Some(acp_session_id.as_str());
+        if binding.acp_session_id.is_none() || session_changed {
+            if binding.acp_session_id.is_some() && session_changed {
+                binding.last_synced_turn = 0;
+            }
             binding.acp_session_id = Some(acp_session_id.clone());
             binding.updated_at = now as i64;
             self.threads.put_binding(&thread_id, binding.clone());
@@ -1355,6 +1395,10 @@ impl Hub {
         if let Some(thread) = self.threads.thread_mut(&thread_id) {
             thread.running_turn = Some(turn_no);
         }
+        self.threads.preparing.insert(
+            (thread_id.clone(), turn_no),
+            PreparingState { aborted: false },
+        );
         let sanitized_user_blocks = handoff::sanitize_user_blocks(&user_blocks);
         let original_user_blocks = user_blocks;
         let conn_job = conn;
@@ -1475,6 +1519,13 @@ impl Hub {
             self.send_to(conn, &failure(id, THREAD_UNKNOWN, "unknown thread"));
             return;
         }
+        if let Some(state) = self
+            .threads
+            .preparing
+            .get_mut(&(thread_id.clone(), turn_no))
+        {
+            state.aborted = true;
+        }
         let keys: Vec<(String, String)> = self
             .threads
             .prepared
@@ -1524,6 +1575,21 @@ impl Hub {
         if let Some(instance) = &request.instance {
             if !self.instances.contains_key(instance) {
                 self.send_to(conn, &failure(id, UNKNOWN_INSTANCE, "unknown instance"));
+                return;
+            }
+            if self
+                .threads
+                .live_bindings
+                .contains_key(&(instance.clone(), request.acp_session_id.clone()))
+            {
+                self.send_to(
+                    conn,
+                    &failure(
+                        id,
+                        THREAD_SESSION_CONFLICT,
+                        "session is already bound to another active thread",
+                    ),
+                );
                 return;
             }
         }
@@ -1585,7 +1651,6 @@ impl Hub {
             });
             return;
         }
-        let _ = request;
         self.start_promote_write(conn, id, request, Vec::new());
     }
 
@@ -1596,6 +1661,27 @@ impl Hub {
         request: PromoteRequest,
         turns: Vec<ParsedTurn>,
     ) {
+        if let Some(instance) = &request.instance {
+            if !self.instances.contains_key(instance) {
+                self.send_to(conn, &failure(id, UNKNOWN_INSTANCE, "unknown instance"));
+                return;
+            }
+            if self
+                .threads
+                .live_bindings
+                .contains_key(&(instance.clone(), request.acp_session_id.clone()))
+            {
+                self.send_to(
+                    conn,
+                    &failure(
+                        id,
+                        THREAD_SESSION_CONFLICT,
+                        "session is already bound to another active thread",
+                    ),
+                );
+                return;
+            }
+        }
         let now = now_ms() as i64;
         let thread_id = generate_thread_id(&self.threads.threads);
         let title = request.title.clone().or_else(|| {
@@ -1657,15 +1743,11 @@ impl Hub {
         };
         let session = request.acp_session_id.clone();
         let binding_job = binding.clone();
-        let thread_id_job = thread_id.clone();
-        let thread_id_result = thread_id.clone();
         let id_job = id.clone();
+        let thread_id_result = thread_id.clone();
         self.threads.enqueue(move |store| {
             let outcome = (|| -> Result<(), (i64, String)> {
-                store
-                    .create_thread(&new_thread)
-                    .map_err(|error| (THREAD_STORAGE_ERROR, format!("{error:#}")))?;
-                let mut last_finished = new_thread.updated_ms;
+                let mut promoted_turns: Vec<PromotedTurn> = Vec::with_capacity(turns.len());
                 for (index, turn) in turns.into_iter().enumerate() {
                     let turn_no = index as i64 + 1;
                     let sanitized = handoff::sanitize_user_blocks(&turn.user_blocks);
@@ -1685,54 +1767,31 @@ impl Hub {
                         .map_err(|error| (THREAD_STORAGE_ERROR, format!("{error:#}")))?;
                     let started = turn.started_ms;
                     let finished = turn.finished_ms.unwrap_or(started);
-                    last_finished = last_finished.max(finished);
-                    store
-                        .insert_turn(&NewTurn {
-                            thread_id: thread_id_job.clone(),
-                            turn_no,
-                            agent: turn.agent.clone(),
-                            model: turn.model.clone(),
-                            thinking: None,
-                            acp_session_id: Some(
-                                turn.session_id.clone().unwrap_or_else(|| session.clone()),
-                            ),
-                            status: "running".to_string(),
-                            user_json,
-                            handoff_json: None,
-                            started_ms: started,
-                        })
-                        .map_err(|error| (THREAD_STORAGE_ERROR, format!("{error:#}")))?;
-                    let append =
-                        |kind: i64, message: String, ts: i64| -> Result<(), (i64, String)> {
-                            store
-                                .append_event(&NewThreadEvent {
-                                    thread_id: thread_id_job.clone(),
-                                    turn_no,
-                                    agent: turn.agent.clone(),
-                                    model: turn.model.clone(),
-                                    kind,
-                                    message,
-                                    ts_ms: ts,
-                                })
-                                .map(|_| ())
-                                .map_err(|error| (THREAD_STORAGE_ERROR, format!("{error:#}")))
-                        };
                     let session_for_turn =
                         turn.session_id.clone().unwrap_or_else(|| session.clone());
+                    let mut events = Vec::new();
                     let start = turn_start_notification(
                         &session_for_turn,
-                        &thread_id_job,
+                        &new_thread.thread_id,
                         turn_no,
                         &turn.agent,
                         turn.model.as_deref(),
                         None,
                         None,
                     );
-                    append(THREAD_EVENT_KIND_SYNTHETIC, start, started)?;
+                    events.push(PromotedEvent {
+                        kind: EventKind::Synthetic.as_i64(),
+                        message: start,
+                        ts_ms: started,
+                    });
                     for (block_index, block) in sanitized.iter().enumerate() {
                         let chunk =
                             user_chunk_notification(&session_for_turn, turn_no, block_index, block);
-                        append(THREAD_EVENT_KIND_SYNTHETIC, chunk, started)?;
+                        events.push(PromotedEvent {
+                            kind: EventKind::Synthetic.as_i64(),
+                            message: chunk,
+                            ts_ms: started,
+                        });
                     }
                     for update in &updates {
                         let notification = json!({
@@ -1744,31 +1803,42 @@ impl Hub {
                             },
                         })
                         .to_string();
-                        append(THREAD_EVENT_KIND_AGENT, notification, started)?;
+                        events.push(PromotedEvent {
+                            kind: EventKind::AgentNotification.as_i64(),
+                            message: notification,
+                            ts_ms: started,
+                        });
                     }
                     let end = turn_end_notification(
                         &session_for_turn,
-                        &thread_id_job,
+                        &new_thread.thread_id,
                         turn_no,
                         &turn.status,
                         turn.error.as_deref(),
                     );
-                    append(THREAD_EVENT_KIND_SYNTHETIC, end, finished)?;
-                    store
-                        .finish_turn_with_sync(
-                            &thread_id_job,
-                            turn_no,
-                            &turn.status,
-                            Some(&summary_json),
-                            finished,
-                            true,
-                        )
-                        .map_err(|error| (THREAD_STORAGE_ERROR, format!("{error:#}")))?;
+                    events.push(PromotedEvent {
+                        kind: EventKind::Synthetic.as_i64(),
+                        message: end,
+                        ts_ms: finished,
+                    });
+                    promoted_turns.push(PromotedTurn {
+                        turn_no,
+                        agent: turn.agent,
+                        model: turn.model,
+                        thinking: None,
+                        acp_session_id: Some(session_for_turn),
+                        status: turn.status,
+                        user_json,
+                        handoff_json: None,
+                        summary_json,
+                        started_ms: started,
+                        finished_ms: finished,
+                        events,
+                    });
                 }
                 store
-                    .upsert_binding(&thread_id_job, &binding_job)
+                    .promote_thread(&new_thread, &binding_job, &promoted_turns)
                     .map_err(|error| (THREAD_STORAGE_ERROR, format!("{error:#}")))?;
-                let _ = last_finished;
                 Ok(())
             })();
             Some(ThreadResult::Promoted {
@@ -1805,6 +1875,13 @@ impl Hub {
             self.send_to(conn, &failure(id, THREAD_UNKNOWN, "unknown thread"));
             return;
         };
+        if self.threads.deleting.contains(&thread_id) {
+            self.send_to(
+                conn,
+                &failure(id, THREAD_INVALID, "thread is being deleted"),
+            );
+            return;
+        }
         let now = now_ms() as i64;
         thread.title = Some(title.clone());
         thread.updated_at = thread.updated_at.max(now);
@@ -1847,25 +1924,18 @@ impl Hub {
             self.send_to(conn, &failure(id, THREAD_UNKNOWN, "unknown thread"));
             return;
         };
+        if self.threads.deleting.contains(&thread_id) {
+            self.send_to(
+                conn,
+                &failure(id, THREAD_INVALID, "thread is being deleted"),
+            );
+            return;
+        }
         if thread.running_turn.is_some() && !force {
             self.send_to(conn, &failure(id, THREAD_RUNNING, "a turn is running"));
             return;
         }
-        let prepared_keys: Vec<(String, String)> = self
-            .threads
-            .prepared
-            .iter()
-            .filter(|(_, slot)| slot.thread_id == thread_id)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in prepared_keys {
-            self.threads.prepared.remove(&key);
-        }
-        self.threads
-            .active
-            .retain(|_, turn| turn.thread_id != thread_id);
-        self.threads.remove_thread_from_live(&thread_id);
-        self.threads.remove_thread(&thread_id);
+        self.threads.deleting.insert(thread_id.clone());
         let thread_id_job = thread_id.clone();
         let id_job = id.clone();
         self.threads.enqueue(move |store| {
@@ -1876,13 +1946,10 @@ impl Hub {
             Some(ThreadResult::Deleted {
                 conn,
                 id: id_job,
+                thread_id: thread_id_job,
                 result,
             })
         });
-        // Notify subscribers before the worker finishes; the response waits
-        // for the store and spillover cleanup to complete.
-        self.broadcast_thread_updated_value(&thread);
-        self.threads.subscriptions.remove_thread(&thread_id);
     }
 
     pub(crate) fn finish_thread_result(&mut self, result: ThreadResult) {
@@ -1925,16 +1992,61 @@ impl Hub {
                 }
             },
             ThreadResult::Prepared { conn, id, prepared } => {
-                if !self.conns.contains_key(&conn) {
+                let preparing = self
+                    .threads
+                    .preparing
+                    .remove(&(prepared.thread_id.clone(), prepared.turn_no));
+                let aborted = preparing.as_ref().is_some_and(|state| state.aborted);
+                let mut reject: Option<(i64, &str)> = None;
+                if aborted {
+                    reject = Some((THREAD_SLOT_MISSING, "the prepared turn was aborted"));
+                } else if self.threads.deleting.contains(&prepared.thread_id) {
+                    reject = Some((THREAD_SLOT_MISSING, "the thread is being deleted"));
+                } else if self.threads.thread(&prepared.thread_id).is_none() {
+                    reject = Some((THREAD_UNKNOWN, "unknown thread"));
+                } else if self
+                    .threads
+                    .thread(&prepared.thread_id)
+                    .is_some_and(|thread| thread.running_turn != Some(prepared.turn_no))
+                {
+                    reject = Some((
+                        THREAD_SLOT_MISSING,
+                        "the prepared turn is no longer current",
+                    ));
+                } else if !self
+                    .instances
+                    .get(&prepared.instance)
+                    .is_some_and(|instance| !instance.stopping && instance.exited.get().is_none())
+                {
+                    reject = Some((UNKNOWN_INSTANCE, "unknown instance"));
+                } else if self
+                    .threads
+                    .live_bindings
+                    .get(&(prepared.instance.clone(), prepared.acp_session_id.clone()))
+                    .is_none_or(|(thread_id, agent)| {
+                        thread_id != &prepared.thread_id || agent != &prepared.agent
+                    })
+                {
+                    reject = Some((THREAD_SLOT_MISSING, "the session binding changed"));
+                }
+                if reject.is_none() && !self.conns.contains_key(&conn) {
+                    reject = Some((THREAD_SLOT_MISSING, "the requesting connection closed"));
+                }
+                if let Some((code, message)) = reject {
                     if let Some(thread) = self.threads.thread_mut(&prepared.thread_id) {
                         if thread.running_turn == Some(prepared.turn_no) {
                             thread.running_turn = None;
                         }
                     }
-                    let thread_id = prepared.thread_id;
+                    let thread_id = prepared.thread_id.clone();
                     let turn_no = prepared.turn_no;
                     self.enqueue_rollback_turn(thread_id.clone(), turn_no);
-                    self.broadcast_thread_updated(&thread_id);
+                    if self.threads.thread(&thread_id).is_some() {
+                        self.broadcast_thread_updated(&thread_id);
+                    }
+                    if self.conns.contains_key(&conn) {
+                        self.send_to(conn, &failure(&id, code, message));
+                    }
                     return;
                 }
                 match prepared.result {
@@ -1980,11 +2092,40 @@ impl Hub {
                     }
                 }
             }
-            ThreadResult::Deleted { conn, id, result } => match result {
+            ThreadResult::Deleted {
+                conn,
+                id,
+                thread_id,
+                result,
+            } => match result {
                 Ok(()) => {
+                    let old_thread = self.threads.remove_thread(&thread_id);
+                    self.threads.deleting.remove(&thread_id);
+                    self.threads.remove_thread_from_live(&thread_id);
+                    let prepared_keys: Vec<(String, String)> = self
+                        .threads
+                        .prepared
+                        .iter()
+                        .filter(|(_, slot)| slot.thread_id == thread_id)
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for key in prepared_keys {
+                        self.threads.prepared.remove(&key);
+                    }
+                    self.threads
+                        .preparing
+                        .retain(|(owner, _), _| owner != &thread_id);
+                    self.threads
+                        .active
+                        .retain(|_, turn| turn.thread_id != thread_id);
+                    if let Some(thread) = &old_thread {
+                        self.broadcast_thread_updated_value(thread);
+                    }
+                    self.threads.subscriptions.remove_thread(&thread_id);
                     self.send_to(conn, &success(&id, json!({})));
                 }
                 Err(error) => {
+                    self.threads.deleting.remove(&thread_id);
                     crate::svc_log!("nvim_ade_server: cannot delete thread: {error}");
                     self.send_to(
                         conn,
@@ -2072,10 +2213,27 @@ impl Hub {
                 .filter(|instance| !instance.stopping)
                 .map(|instance| instance.key.agent.as_str());
             if let Some(agent) = live_agent {
-                if bindings.iter().any(|binding| {
+                let live_leader = self
+                    .threads
+                    .live_bindings
+                    .get(&(leader_instance.to_string(), leader_session.to_string()))
+                    .is_some_and(|(owner, _)| owner == thread_id);
+                if live_leader {
+                    return true;
+                }
+                let thread_live = self
+                    .threads
+                    .live_by_thread
+                    .get(&(thread_id.to_string(), agent.to_string()));
+                let persisted_match = bindings.iter().any(|binding| {
                     binding.acp_session_id.as_deref() == Some(leader_session)
                         && binding.agent == agent
-                }) {
+                });
+                if persisted_match
+                    && thread_live.is_none_or(|(instance, session)| {
+                        instance == leader_instance && session == leader_session
+                    })
+                {
                     return true;
                 }
             }
@@ -2316,7 +2474,7 @@ impl Hub {
             turn_no: slot.turn_no,
             agent: &slot.agent,
             model: slot.model.as_deref(),
-            kind: THREAD_EVENT_KIND_SYNTHETIC,
+            kind: EventKind::Synthetic.as_i64(),
             message: start_event,
             ts_ms: now,
             exclude_conn: Some(conn),
@@ -2328,7 +2486,7 @@ impl Hub {
                 turn_no: slot.turn_no,
                 agent: &slot.agent,
                 model: slot.model.as_deref(),
-                kind: THREAD_EVENT_KIND_SYNTHETIC,
+                kind: EventKind::Synthetic.as_i64(),
                 message: chunk,
                 ts_ms: now,
                 exclude_conn: Some(conn),
@@ -2381,7 +2539,7 @@ impl Hub {
             turn_no,
             agent: &agent,
             model: model.as_deref(),
-            kind: THREAD_EVENT_KIND_AGENT,
+            kind: EventKind::AgentNotification.as_i64(),
             message: stored.to_string(),
             ts_ms: now,
             exclude_conn: Some(conn_id),
@@ -2507,7 +2665,7 @@ impl Hub {
             turn_no: turn.turn_no,
             agent: &turn.agent,
             model: turn.model.as_deref(),
-            kind: THREAD_EVENT_KIND_SYNTHETIC,
+            kind: EventKind::Synthetic.as_i64(),
             message: end,
             ts_ms: now,
             exclude_conn: Some(turn.conn_id),

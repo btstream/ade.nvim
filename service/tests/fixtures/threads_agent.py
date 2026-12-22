@@ -9,6 +9,7 @@ Environment knobs:
   THREADS_AGENT_SEQUENCE    JSON array of per-prompt behaviors:
     [{
       "delay_ms": 0,
+      "post_delay_ms": 0,        # sleep after updates, before the response
       "echo": true,              # send a user_message_chunk echo first
       "echo_prefix": "ECHOED:",
       "updates": [ ... ],        # raw session/update `update` objects
@@ -173,6 +174,9 @@ def handle(message):
             )
         for item in behavior.get("updates", []):
             update(session_id, item)
+        post_delay_ms = behavior.get("post_delay_ms", 0)
+        if post_delay_ms:
+            time.sleep(float(post_delay_ms) / 1000.0)
         if behavior.get("exit"):
             sys.exit(0)
         if behavior.get("error"):

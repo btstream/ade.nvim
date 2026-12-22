@@ -478,9 +478,6 @@ fn collect_paths(update: &Value) -> Vec<String> {
                 push(path.to_string());
             }
         }
-        if let Some(path) = raw_input.get("path").and_then(Value::as_str) {
-            push(path.to_string());
-        }
         if let Some(items) = raw_input.get("paths").and_then(Value::as_array) {
             for item in items {
                 if let Some(path) = item.as_str() {
@@ -1006,6 +1003,29 @@ pub fn render_transcript(thread_id: &str, from_turn: i64, turns: &[TurnSummary])
     out
 }
 
+/// Build a `file://` URI for a transcript path, percent-encoding bytes that
+/// are not unreserved paths (spaces, `#`, `?`, `%`, non-ASCII, ...) and
+/// rendering Windows drive paths as `file:///C:/...`.
+pub fn file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let path_part = if raw.starts_with('/') {
+        raw
+    } else {
+        format!("/{raw}")
+    };
+    let mut out = String::from("file://");
+    for byte in path_part.as_bytes() {
+        let allowed =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if allowed {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Compile the deterministic handoff block(s) for the missing turns and
 /// prepend them to `user_blocks`.
 pub fn compile_handoff(input: &HandoffInput<'_>) -> Result<(Vec<Value>, HandoffMeta)> {
@@ -1170,7 +1190,7 @@ pub fn compile_handoff(input: &HandoffInput<'_>) -> Result<(Vec<Value>, HandoffM
     if input.supports_resource_link {
         blocks.push(json!({
             "type": "resource_link",
-            "uri": format!("file://{}", spill_string),
+            "uri": file_uri(&spill_path),
             "mimeType": "text/markdown",
             "name": "conversation-transcript.md",
         }));
@@ -1199,11 +1219,7 @@ pub fn first_user_text_line(blocks: &[Value]) -> Option<String> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with("[attachment:"))?;
-    let mut title = truncate_utf8(line, 80);
-    while title.len() > 1 && !title.is_char_boundary(title.len() - 1) {
-        title.pop();
-    }
-    Some(title)
+    Some(truncate_utf8(line, 80))
 }
 
 #[cfg(test)]
@@ -1493,6 +1509,38 @@ mod tests {
         assert_eq!(
             first_user_text_line(&blocks).as_deref(),
             Some("Fix the build")
+        );
+    }
+
+    #[test]
+    fn utf8_titles_survive_truncation_and_caps() {
+        for title in ["你好世界", "café", "bug 🚀"] {
+            let blocks = vec![text_block(title)];
+            assert_eq!(
+                first_user_text_line(&blocks).as_deref(),
+                Some(title),
+                "multi-byte title must not lose its final character"
+            );
+        }
+        let long = format!("{}🚀", "x".repeat(120));
+        let capped = truncate_utf8(&long, 80);
+        assert!(capped.len() <= 80 && capped.is_char_boundary(capped.len()));
+        let head_tail = cap_head_tail(&format!("你好{}世界", "中".repeat(100)), 64, false);
+        assert!(head_tail.len() <= 64);
+        assert!(head_tail.contains("... [truncated] ..."));
+        assert!(head_tail.starts_with("你好"));
+        assert!(head_tail.ends_with("世界"));
+    }
+
+    #[test]
+    fn file_uris_percent_encode_special_and_non_ascii_bytes() {
+        assert_eq!(
+            file_uri(Path::new("/tmp/a b/#x?y%z/你好.md")),
+            "file:///tmp/a%20b/%23x%3Fy%25z/%E4%BD%A0%E5%A5%BD.md"
+        );
+        assert_eq!(
+            file_uri(Path::new("C:\\Users\\a b\\x#1.md")),
+            "file:///C:/Users/a%20b/x%231.md"
         );
     }
 }

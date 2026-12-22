@@ -1548,3 +1548,516 @@ fn promote_without_seed_turns_imports_the_event_log_session() {
     assert!(handoff.contains("logged answer"), "{handoff}");
     assert!(handoff.contains("mode=\"full\""), "{handoff}");
 }
+#[test]
+fn multi_byte_title_and_percent_encoded_resource_link_path() {
+    let mut server = Server::new("threads utf8 你好");
+    let a = server.attach("agentA", "sess-utf8", json!([{"reply": "ok"}]));
+    let created = server.create_thread(1, "agentA", json!({}));
+    let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+    run_turn(
+        &mut server,
+        &thread_id,
+        "agentA",
+        &a,
+        "sess-utf8",
+        None,
+        "你好世界",
+        10,
+    );
+    let opened = server.open(20, &thread_id, None);
+    assert_eq!(
+        opened["thread"]["title"], "你好世界",
+        "multi-byte titles keep their final character: {opened}"
+    );
+
+    // Over-budget spillover in a state_dir with spaces and non-ASCII bytes
+    // yields a percent-encoded file:// resource_link.
+    let seed_turns: Vec<Value> = (1..=10)
+        .map(|index| {
+            json!({
+                "user_blocks": [{"type": "text", "text": format!("q{index} {}", "u".repeat(300))}],
+                "assistant_text": format!("a{index} {}", "a".repeat(320)),
+                "status": "completed",
+            })
+        })
+        .collect();
+    let promoted = server.request(
+        30,
+        "thread.promote",
+        json!({
+            "cwd": server.work.to_string_lossy(),
+            "agent": "agentB",
+            "acp_session_id": "spill-utf8",
+            "seed_turns": seed_turns,
+        }),
+    );
+    let spill_thread = promoted["result"]["thread"]["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b = server.attach("agentB", "sess-utf8-spill", json!([]));
+    server.select_target(31, &spill_thread, "agentB", None, None);
+    server.bind(32, &spill_thread, "agentB", &b, "sess-utf8-spill", None);
+    let prepared = server.prepare(
+        33,
+        &spill_thread,
+        "agentB",
+        &b,
+        "sess-utf8-spill",
+        None,
+        None,
+        "follow up",
+        json!({"handoff_budget_bytes": 4096, "supports_resource_link": true}),
+    );
+    let blocks = prepared["result"]["prompt_blocks"].as_array().unwrap();
+    let uri = blocks[1]["uri"].as_str().expect("resource link uri");
+    assert!(uri.starts_with("file:///"), "{uri}");
+    assert!(!uri.contains(' '), "space must be percent-encoded: {uri}");
+    assert!(
+        !uri.contains("你好"),
+        "non-ASCII must be percent-encoded: {uri}"
+    );
+    assert!(uri.contains("%20"), "encoded space expected: {uri}");
+    assert!(
+        uri.contains("%E4%BD%A0%E5%A5%BD"),
+        "encoded UTF-8 expected: {uri}"
+    );
+    assert!(!uri.contains('\\'));
+}
+
+#[test]
+fn session_conflicts_are_rejected_for_bind_session_and_promote() {
+    let mut server = Server::new("threads-conflict");
+    let a = server.attach("agentA", "sess-conflict", json!([]));
+    let cwd = server.work.to_string_lossy().to_string();
+    let t1 = server.create_thread(1, "agentA", json!({}));
+    let thread1 = t1["thread"]["thread_id"].as_str().unwrap().to_string();
+    let t2 = server.create_thread(2, "agentA", json!({}));
+    let thread2 = t2["thread"]["thread_id"].as_str().unwrap().to_string();
+    server.bind(3, &thread1, "agentA", &a, "sess-conflict", None);
+    let conflict = server.request(
+        4,
+        "thread.bind_session",
+        json!({
+            "thread_id": thread2,
+            "agent": "agentA",
+            "instance": a,
+            "acp_session_id": "sess-conflict",
+        }),
+    );
+    assert_eq!(conflict["error"]["code"], -32083, "{conflict}");
+    server.bind(5, &thread2, "agentA", &a, "sess-other", None);
+    let promoted_conflict = server.request(
+        6,
+        "thread.promote",
+        json!({
+            "cwd": cwd,
+            "agent": "agentA",
+            "acp_session_id": "sess-other",
+            "instance": a,
+            "seed_turns": [],
+        }),
+    );
+    assert_eq!(
+        promoted_conflict["error"]["code"], -32083,
+        "{promoted_conflict}"
+    );
+    let promoted_ok = server.request(
+        7,
+        "thread.promote",
+        json!({
+            "cwd": cwd,
+            "agent": "agentA",
+            "acp_session_id": "sess-fresh",
+            "instance": a,
+            "seed_turns": [],
+        }),
+    );
+    assert!(promoted_ok["result"]["thread"].is_object(), "{promoted_ok}");
+}
+
+#[test]
+fn delete_failure_keeps_in_memory_thread_intact() {
+    use std::os::unix::fs::symlink;
+    let mut server = Server::new("threads-delete-fail");
+    let a = server.attach("agentA", "sess-del-fail", json!([]));
+    let created = server.create_thread(1, "agentA", json!({}));
+    let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+    server.bind(2, &thread_id, "agentA", &a, "sess-del-fail", None);
+    let outside = server.server.dir().join("outside-threads");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::fs::write(outside.join("keep"), b"keep").expect("keep file");
+    let threads_root = server.server.dir().join("threads");
+    if threads_root.exists() {
+        std::fs::remove_dir_all(&threads_root).expect("remove prior threads dir");
+    }
+    symlink(&outside, &threads_root).expect("threads symlink");
+    let failed = server.request(3, "thread.delete", json!({"thread_id": thread_id}));
+    assert_eq!(failed["error"]["code"], -32086, "{failed}");
+    let opened = server.open(4, &thread_id, None);
+    assert_eq!(opened["thread"]["thread_id"], thread_id);
+    let renamed = server.request(
+        5,
+        "thread.rename",
+        json!({"thread_id": thread_id, "title": "Still alive"}),
+    );
+    assert_eq!(renamed["result"]["thread"]["title"], "Still alive");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).expect("outside"),
+        "keep"
+    );
+    std::fs::remove_file(&threads_root).expect("remove symlink");
+    let deleted = server.request(6, "thread.delete", json!({"thread_id": thread_id}));
+    assert_eq!(deleted["result"], json!({}), "{deleted}");
+}
+
+#[test]
+fn abort_prepared_and_force_delete_race_with_in_flight_prepare() {
+    let mut server = Server::new("threads-prepare-race");
+    let a = server.attach("agentA", "sess-race", json!([]));
+    let created = server.create_thread(1, "agentA", json!({}));
+    let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+    server.bind(2, &thread_id, "agentA", &a, "sess-race", None);
+
+    let prepare_params = json!({
+        "thread_id": thread_id,
+        "agent": "agentA",
+        "instance": a,
+        "acp_session_id": "sess-race",
+        "user_blocks": [{"type": "text", "text": "race abort"}],
+    });
+    server.client.send(&json!({
+        "jsonrpc": "2.0", "id": 20, "method": "thread.prepare_turn", "params": prepare_params,
+    }));
+    server.client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "thread.abort_prepared",
+        "params": {"thread_id": thread_id, "turn_no": 1},
+    }));
+    let abort_reply = wait_for(|| server.client.take_response(21), "abort reply");
+    assert_eq!(abort_reply["result"], json!({}), "{abort_reply}");
+    let prepare_reply = wait_for(|| server.client.take_response(20), "prepare reply");
+    if prepare_reply.get("error").is_some() {
+        assert_eq!(
+            prepare_reply["error"]["code"], -32084,
+            "aborted in-flight prepare fails with the slot error: {prepare_reply}"
+        );
+    }
+    let opened = wait_for(
+        || {
+            let opened = server.open(22, &thread_id, None);
+            (opened["thread"]["running_turn"].is_null() && event_messages(&opened).is_empty())
+                .then_some(opened)
+        },
+        "in-flight abort rollback",
+    );
+    assert_eq!(opened["thread"]["turn_seq"], 0);
+
+    // options:
+    // force delete racing an in-flight prepare
+    let prepare_params = json!({
+        "thread_id": thread_id,
+        "agent": "agentA",
+        "instance": a,
+        "acp_session_id": "sess-race",
+        "user_blocks": [{"type": "text", "text": "race delete"}],
+    });
+    server.client.send(&json!({
+        "jsonrpc": "2.0", "id": 30, "method": "thread.prepare_turn", "params": prepare_params,
+    }));
+    server.client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "thread.delete",
+        "params": {"thread_id": thread_id, "force": true},
+    }));
+    let delete_reply = wait_for(|| server.client.take_response(31), "force delete reply");
+    assert_eq!(delete_reply["result"], json!({}), "{delete_reply}");
+    let prepare_reply = wait_for(|| server.client.take_response(30), "prepare after delete");
+    if prepare_reply.get("error").is_some() {
+        assert!(
+            [(-32080), (-32084)].contains(&prepare_reply["error"]["code"].as_i64().unwrap_or(0)),
+            "prepare fails cleanly when delete wins: {prepare_reply}"
+        );
+    }
+    let gone = server.request(32, "thread.open", json!({"thread_id": thread_id}));
+    assert_eq!(gone["error"]["code"], -32080, "{gone}");
+}
+
+#[test]
+fn restart_rolls_back_orphaned_prepared_turn() {
+    let mut server = Server::new("threads-recover-prepared");
+    let a = server.attach("agentA", "sess-rec-prepared", json!([]));
+    let created = server.create_thread(1, "agentA", json!({}));
+    let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+    server.bind(2, &thread_id, "agentA", &a, "sess-rec-prepared", None);
+    let prepared = server.prepare(
+        3,
+        &thread_id,
+        "agentA",
+        &a,
+        "sess-rec-prepared",
+        None,
+        None,
+        "prepared then crashed",
+        json!({}),
+    );
+    assert_eq!(prepared["result"]["turn_no"], 1);
+    wait_for(
+        || {
+            let opened = server.open(4, &thread_id, None);
+            (opened["thread"]["running_turn"] == 1).then_some(())
+        },
+        "prepared turn stored",
+    );
+    let dir = server.server.temp_dir();
+    server.server.kill();
+    let restarted = TestServer::start_in_dir(dir, "threads-recover-prepared-2", &[], &[]);
+    let mut client = restarted.connect();
+    let hello = client.hello(&restarted.token(), nvim_ade_server::API_VERSION);
+    assert!(hello["result"].is_object(), "hello: {hello}");
+    let opened = client.request(2, "thread.open", json!({"thread_id": thread_id}));
+    assert_eq!(
+        opened["result"]["thread"]["turn_seq"], 0,
+        "orphaned prepared turn rolled back: {opened}"
+    );
+    assert_eq!(opened["result"]["thread"]["running_turn"], Value::Null);
+    assert!(opened["result"]["events"]
+        .as_array()
+        .is_some_and(Vec::is_empty));
+    // The thread is usable again, not wedged with -32082.
+    let selected = client.request(
+        3,
+        "thread.select_target",
+        json!({"thread_id": thread_id, "agent": "agentB"}),
+    );
+    assert!(selected["result"]["thread"].is_object(), "{selected}");
+}
+
+#[test]
+fn restart_finalizes_orphaned_running_turn_without_advancing_sync() {
+    let mut server = Server::new("threads-recover-running");
+    let a = server.attach(
+        "agentA",
+        "sess-rec-running",
+        json!([{
+            "echo": false,
+            "reply": false,
+            "updates": [{
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "partial before crash"},
+            }],
+            "post_delay_ms": 2000,
+        }]),
+    );
+    let created = server.create_thread(1, "agentA", json!({}));
+    let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+    server.bind(2, &thread_id, "agentA", &a, "sess-rec-running", None);
+    let prepared = server.prepare(
+        3,
+        &thread_id,
+        "agentA",
+        &a,
+        "sess-rec-running",
+        None,
+        None,
+        "work before crash",
+        json!({}),
+    );
+    let blocks = prepared["result"]["prompt_blocks"].clone();
+    server.client.notify(
+        "tunnel.send",
+        json!({
+            "instance": a,
+            "message": {
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "session/prompt",
+                "params": {"sessionId": "sess-rec-running", "prompt": blocks},
+            },
+        }),
+    );
+    let opened = wait_for(
+        || {
+            let opened = server.open(50, &thread_id, None);
+            (message_contains(&event_messages(&opened), "partial before crash")
+                && opened["thread"]["running_turn"] == 1)
+                .then_some(opened)
+        },
+        "partial running turn event persisted",
+    );
+    assert_eq!(opened["bindings"][0]["last_synced_turn"], 0);
+    let dir = server.server.temp_dir();
+    server.server.kill();
+    let restarted = TestServer::start_in_dir(dir, "threads-recover-running-2", &[], &[]);
+    let mut client = restarted.connect();
+    let hello = client.hello(&restarted.token(), nvim_ade_server::API_VERSION);
+    assert!(hello["result"].is_object(), "hello: {hello}");
+    let opened = client.request(2, "thread.open", json!({"thread_id": thread_id}));
+    assert_eq!(
+        opened["result"]["thread"]["turn_seq"], 1,
+        "orphaned running turn finalized: {opened}"
+    );
+    assert_eq!(opened["result"]["thread"]["running_turn"], Value::Null);
+    let binding = opened["result"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["agent"] == "agentA")
+        .expect("binding");
+    assert_eq!(
+        binding["last_synced_turn"], 0,
+        "restart finalization must not advance last_synced_turn"
+    );
+    let events = event_messages(&opened["result"]);
+    assert!(
+        message_contains(&events, "partial before crash"),
+        "{events:?}"
+    );
+    assert!(
+        message_contains(&events, "_ade/thread_turn_end"),
+        "{events:?}"
+    );
+    assert!(message_contains(&events, "service restarted"), "{events:?}");
+    let selected = client.request(
+        3,
+        "thread.select_target",
+        json!({"thread_id": thread_id, "agent": "agentB"}),
+    );
+    assert_eq!(
+        selected["result"]["pending_handoff"],
+        json!({"from_turn": 1, "to_turn": 1, "turn_count": 1}),
+        "{selected}"
+    );
+}
+
+#[test]
+fn thread_open_after_seq_paginates_events() {
+    let mut server = Server::new("threads-after-seq");
+    let a = server.attach("agentA", "sess-after", json!([{"reply": "answer"}]));
+    let created = server.create_thread(1, "agentA", json!({}));
+    let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+    run_turn(
+        &mut server,
+        &thread_id,
+        "agentA",
+        &a,
+        "sess-after",
+        None,
+        "question",
+        10,
+    );
+    let full = server.open(20, &thread_id, None);
+    let events = event_messages(&full);
+    assert!(events.len() >= 4, "{events:?}");
+    let after_seq = events[1]["seq"].as_i64().unwrap();
+    let page = server.open(21, &thread_id, Some(after_seq));
+    let page_events = event_messages(&page);
+    assert!(!page_events.is_empty());
+    assert!(page_events
+        .iter()
+        .all(|event| event["seq"].as_i64().unwrap() > after_seq));
+    assert_eq!(page["last_seq"], full["last_seq"]);
+    let after_last = server.open(22, &thread_id, Some(full["last_seq"].as_i64().unwrap()));
+    assert!(event_messages(&after_last).is_empty());
+    assert_eq!(after_last["last_seq"], full["last_seq"]);
+    let too_large = server.request(
+        23,
+        "thread.open",
+        json!({"thread_id": thread_id, "after_seq": u64::MAX}),
+    );
+    assert_eq!(too_large["error"]["code"], -32602, "{too_large}");
+}
+#[test]
+fn agent_process_exit_mid_turn_finalizes_error_without_advancing_sync() {
+    let mut server = Server::new("threads-agent-crash");
+    let a = server.attach(
+        "agentA",
+        "sess-agent-crash",
+        json!([{
+            "echo": false,
+            "reply": false,
+            "updates": [{
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "partial work before exit"},
+            }],
+            "exit": true,
+        }]),
+    );
+    let b = server.attach("agentB", "sess-agent-crash-b", json!([]));
+    let created = server.create_thread(1, "agentA", json!({}));
+    let thread_id = created["thread"]["thread_id"].as_str().unwrap().to_string();
+    server.bind(2, &thread_id, "agentA", &a, "sess-agent-crash", None);
+    let prepared = server.prepare(
+        3,
+        &thread_id,
+        "agentA",
+        &a,
+        "sess-agent-crash",
+        None,
+        None,
+        "run then crash",
+        json!({}),
+    );
+    let blocks = prepared["result"]["prompt_blocks"].clone();
+    server.client.notify(
+        "tunnel.send",
+        json!({
+            "instance": a,
+            "message": {
+                "jsonrpc": "2.0",
+                "id": 88,
+                "method": "session/prompt",
+                "params": {"sessionId": "sess-agent-crash", "prompt": blocks},
+            },
+        }),
+    );
+    let opened = wait_for(
+        || {
+            let opened = server.open(10, &thread_id, None);
+            (opened["thread"]["running_turn"].is_null()
+                && opened["thread"]["turn_seq"] == 1
+                && message_contains(&event_messages(&opened), "_ade/thread_turn_end"))
+            .then_some(opened)
+        },
+        "agent exit mid-turn finalization",
+    );
+    let binding_a = opened["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["agent"] == "agentA")
+        .expect("binding A");
+    assert_eq!(
+        binding_a["last_synced_turn"], 0,
+        "agent death must not advance last_synced_turn"
+    );
+    let events = event_messages(&opened);
+    assert!(
+        message_contains(&events, "partial work before exit"),
+        "{events:?}"
+    );
+    assert!(
+        message_contains(&events, "agent process exited"),
+        "{events:?}"
+    );
+
+    server.select_target(11, &thread_id, "agentB", None, None);
+    server.bind(12, &thread_id, "agentB", &b, "sess-agent-crash-b", None);
+    let next = server.prepare(
+        13,
+        &thread_id,
+        "agentB",
+        &b,
+        "sess-agent-crash-b",
+        None,
+        None,
+        "continue after crash",
+        json!({}),
+    );
+    let handoff = handoff_text(&next["result"]["prompt_blocks"]);
+    assert!(handoff.contains("synced_turns=\"1..1\""), "{handoff}");
+    assert!(handoff.contains("partial work before exit"), "{handoff}");
+    assert!(handoff.contains("agent process exited"), "{handoff}");
+}
