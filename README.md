@@ -64,6 +64,9 @@ Neovim 原生的 [Agent Client Protocol](https://agentclientprotocol.com) 客户
 - **edgy 兼容**：两个普通视图（`ade_chat` / `ade_input`），由 edgy 决定位置与尺寸。
 - **纯 Lua，零运行时依赖**：不强制依赖补全框架、UI 框架或图标字体。
 - **优先适配 OpenCode**：模型 / 模式选择、slash 命令补全、历史会话与删除，渲染 Agent 提供的子代理、重试、压缩与用量信息。
+- **跨 Agent Shared Threads**：每个新对话都从 Draft Thread 开始，可在对话中途无缝切换 Agent，并使用确定性上下文交接与增量 A→B→A 恢复。
+- **统一 Agent + Model + Thinking 切换器**：`:Ade model`、`<M-m>` 或点击工具栏打开跨 Agent 搜索、Agent 侧栏、Recent 模型与 Thinking 档位选择。
+- **Running Agents 面板**：`:Ade agents` 实时查看服务持有的 Agent 实例，并可聚焦线程、新建对话、停止实例或打开包安装器。
 
 ## 依赖
 
@@ -101,12 +104,14 @@ require("ade").setup({})
 |---|---|
 | `:Ade` 或 `:Ade toggle` | 打开 / 隐藏面板 |
 | `:Ade open` / `:Ade hide` | 显式打开 / 隐藏 |
-| `:Ade new` | 新建会话 |
+| `:Ade new [agent]` / `:Ade new!` | 新建 Draft Thread（可指定 Agent；`new!` 先打开统一模型切换器）；不会打断后台运行中的回合 |
 | `:Ade stop` | 中止当前回合 |
 | `:Ade sessions` | 打开会话浏览器（从当前 Agent/目录开始；`<Tab>` 切换作用域，`<C-d>` 删除） |
-| `:Ade sessions all` | 同一个浏览器，从“所有已配置 Agent、所有目录”的作用域开始 |
+| `:Ade sessions all` | 同一个浏览器，从“所有已配置 Agent、所有目录”的作用域开始，同时列出持久 Shared Threads 与原生 Agent 会话 |
 | `:Ade delete` | 打开同一个会话浏览器，用 `<C-d>` 删除选中会话 |
-| `:Ade model` / `:Ade mode` | 切换模型 / 模式 |
+| `:Ade model` / `:Ade mode` | 打开统一 Agent + Model + Thinking 切换器 / 切换模式（`:Ade agent` 已移除） |
+| `:Ade agents` | 打开 Running Agents 实时面板（`<CR>` 聚焦 / 跳转绑定线程，`n` 新建对话，`x`/`X` 停止 / 强制终止，`r` 刷新，`I` 打开包安装器） |
+| `:Ade agents install` | 打开托管包安装器（同 `:Ade install` / `:Ade update` / `:Ade uninstall`） |
 | `:Ade reconnect` | Agent 崩溃后重连并恢复当前会话 |
 | `:Ade disconnect` | 停止 Agent 进程（保留面板） |
 | `:Ade permission` | 重新打开待确认的权限请求 |
@@ -116,6 +121,60 @@ require("ade").setup({})
 | `:Ade workflows` | 列出 / 查看 / 删除命名流程 |
 | `:AdeLog` | 打开日志 |
 | `:AdeDebug` | 打印控制器状态 |
+
+### 跨 Agent Shared Threads（共享对话）
+
+每个新对话都从 **Draft Thread**（草稿线程）开始，在发送第一条消息后成为持久化
+`Thread`。同一段对话可以在中途切换 Agent，转录与上下文不会因为换 Agent 而丢失：
+
+- `:Ade new [agent]`、`:Ade new!` 或 `<C-n>` 立即创建新的 Draft Thread，不打断仍在后台
+  运行的旧线程回合；`:Ade new!` 会先打开统一模型切换器，再按所选 Agent / Model /
+  Thinking 创建草稿。
+- 在对话内切换 Agent 使用 `:Ade model`、`<M-m>` 或点击工具栏（正常情况下不再需要
+  `:Ade agent`，该命令已移除）。切换目标时只更新线程元数据，直到下一回合真正开始时
+  才写入切换事件。
+- **确定性上下文交接**：切换时按缺失回合编译结构化 handoff（默认预算 24 KiB，可限制在
+  4–128 KiB），包含用户文本与附件元数据、助手最终回复、写入/执行工具摘要和最新计划；
+  读取/搜索类工具的正文与思考内容默认省略。超出预算时保留最近回合、压缩旧回合，并把
+  完整可读转录原子写入只读的 `<state_dir>/threads/<thread_id>/transcript.md`
+  （0600），在 handoff 头部给出路径，支持 `resource_link` 的 Agent 还会收到对应资源块。
+- **A→B→A 增量恢复**：切回 Agent 时优先复用正在运行的会话；否则依次尝试
+  `session/resume`、静默 `session/load`（消费 `configOptions`/`modes` 并丢弃重放帧以
+  避免界面重复），最后回退到 `session/new` + 全量 handoff。同一 session 保持同步时只
+  发送缺失回合的 `mode="delta"` 交接；`reset_sync` 或新会话则回到 `mode="full"`。
+- 线程、绑定与事件持久化在服务的 `<state_dir>/threads.sqlite3`，服务重启后仍可继续；
+  中断的 `prepared`/`running` 回合会在启动时安全回滚或收尾，不会把线程永久卡在运行中。
+  `:Ade sessions all` 会在原生 Agent 会话之外列出这些持久 Shared Threads。
+
+### 统一 Agent + Model + Thinking 切换器
+
+`:Ade model`、输入区 `<M-m>`（普通模式 `M`）或点击 winbar 上的模型 / 模式 / Thinking
+区域会打开统一的 Orca 风格切换器：
+
+- 顶部是跨 Agent 的 fuzzy 搜索栏与 `↻` 刷新按钮（`<C-r>` 强制刷新目录）；
+- 左侧是 Agent 图标栏，可用 `<Tab>` / `<S-Tab>` 或 `<C-h>` / `<C-l>` 切换；
+- 右侧是该 Agent 的模型列表，顶部按 `ui.recent_models`（默认 5）显示 `Recent`，
+  含当前选中标记、加载中与不可用状态；
+- 底部是 Thinking / 推理档位条，随当前高亮的 `(agent, model)` 动态更新，可用
+  `[` / `]` 或点击选择。`<CR>` 应用选择并切换当前对话的目标 Agent / Model / Thinking。
+
+服务会缓存每个 Agent 的 `configOptions`/`modes` 目录，并从活动会话被动更新；实时目录
+不可用时回退到缓存，缺失时可在切换器中刷新探测。
+
+### Running Agents 面板
+
+`:Ade agents` 打开 Running Agents 实时面板，展示服务持有的每个 Agent 实例的状态、
+Agent 图标、cwd、pid、进行中回合/待处理请求、绑定线程、团队标记与运行时长：
+
+| 按键 | 动作 |
+|---|---|
+| `<CR>` | 聚焦该实例；若绑定了线程则跳转到该对话 |
+| `n` | 在该 Agent / cwd 下新建 Draft Thread |
+| `x` | 优雅停止实例 |
+| `X` | 强制终止实例 |
+| `r` | 刷新 `agent.list` |
+| `I` | 切换到托管包安装器（也可用 `:Ade agents install`） |
+| `q` | 关闭面板 |
 
 ### 工作指示器
 
@@ -150,15 +209,16 @@ JSON 解码、单块排版或 Treesitter 解析很重时仍可能暂停，恢复
 |---|---|---|
 | `<C-s>` | `send` | 发送；回合进行中且输入框为空时改为中止 |
 | `<Up>` / `<C-p>` | `history_prev` | 从空白输入框回溯当前会话的用户消息 |
-| `<Down>` / `<C-n>` | `history_next` | 回到更新的消息，再往下回到空白 |
+| `<Down>` | `history_next` | 回到更新的消息，再往下回到空白（默认历史键会避开已占用的 `<C-n>`） |
 | `<C-c>`（普通模式） | `cancel` | 中止当前回合 |
 | `q`（普通模式） | `close_panel` | 隐藏面板（不中断会话） |
 | `<C-]>`（普通模式） | `add_selection` | 附加当前选区 |
-| `M` / `<M-m>` | `pick_model` | 普通模式 / 输入时选择模型 |
+| `M` / `<M-m>` | `pick_model` | 普通模式 / 输入时打开统一 Agent + Model + Thinking 切换器 |
 | `m` / `<M-b>` | `pick_mode` | 普通模式 / 输入时选择模式 |
 | `<S-Tab>` | `cycle_mode` | 普通模式 / 输入时直接切到下一个模式 |
 | `gT` / `<M-e>` | `pick_thinking` | 普通模式 / 输入时选择 Thinking Level |
 | `L`（普通模式） | `pick_session` | 历史会话 |
+| `<C-n>`（普通模式） | `new_session` | 新建 Draft Thread（不打断后台运行中的回合） |
 | `<M-a>` | `focus_choice` | 进入待回答的选择卡片（提问 / 权限） |
 | `<C-x><C-u>` | — | 补全 `/命令` 或 `@文件`（Vim 内置触发，不受 `keymaps` 控制） |
 | `<leader>ai`（任意 buffer） | `keymaps.inline` | 在光标/选区上开始内联编辑 |
@@ -201,7 +261,7 @@ ui = {
 | `M` / `m` | `pick_model` / `pick_mode` | 选择模型 / 模式 |
 | `<S-Tab>` | `cycle_mode` | 直接切到下一个模式 |
 | `gT` | `pick_thinking` | 选择 Thinking Level |
-| `<C-n>` | `new_session` | 新建会话 |
+| `<C-n>` | `new_session` | 新建 Draft Thread（不打断后台运行中的回合） |
 | `L` | `pick_session` | 历史会话 |
 | `<M-a>` | `focus_choice` | 进入待回答的选择卡片（提问 / 权限） |
 | `g?` | `help` | 帮助（列表按当前配置生成） |
@@ -681,7 +741,7 @@ require("ade").setup({
 不需要 `npm install -g`：ade.nvim 可以把 ACP adapter 装到 Neovim 的数据目录里。
 
 ```vim
-:Ade agents           " 打开管理界面（类似 :Mason）
+:Ade agents install   " 打开托管包安装界面（类似 :Mason）
 :Ade install claude   " 开始安装并打开管理界面显示进度
 :Ade install pi
 :Ade update           " 更新所有有新版本的托管 Agent
@@ -717,7 +777,8 @@ npm 输出实时显示在对应行下面；打开时会在后台用 `npm view` �
 
 | 命令 | 说明 |
 |---|---|
-| `:Ade agents` | 打开管理界面 |
+| `:Ade agents` | 打开 Running Agents 实时面板；`I` 可切到包安装器 |
+| `:Ade agents install` | 打开托管包安装器（同 `:Ade install` 不带参数） |
 | `:Ade install <id> [version]` | 安装；版本可写精确版本或省略（用 latest）。不带参数时打开管理界面 |
 | `:Ade update [<id> [version]]` | 更新一个；不带参数时更新全部有新版本的 |
 | `:Ade uninstall <id>` | 移除托管副本；凭据和会话历史不受影响 |
@@ -1106,7 +1167,7 @@ require("ade").setup({
 团队成员不在此列表，请用团队命令管理。直连模式只支持关闭当前 Neovim 的 Agent。
 
 关闭面板正在使用的实例后，如果同目录下恰好还有一个已配置的其他独立 Agent 实例，面板会自动切换
-过去，并按现有会话恢复规则恢复对话。关闭后台实例时不切换；有多个候选时可用 `:Ade agent` 手动切换。
+过去，并按现有会话恢复规则恢复对话。关闭后台实例时不切换；有多个候选时可用 `:Ade model`（或 Running Agents 面板）选择目标 Agent。
 关闭当前项目的最后一个独立 Agent 时，会同时关闭 `ade_chat` 和 `ade_input` 窗口。
 
 
@@ -1709,7 +1770,9 @@ picker**，未安装时回退到内置窗口）。窗口有三个**作用域**�
 | `agent` | 当前 Agent、所有目录 | 服务会话目录，按 Agent 过滤 |
 | `all` | 所有已配置 Agent | 服务会话目录（先缓存，再后台刷新） |
 
-`:Ade sessions` 从 `here` 打开，`:Ade sessions all` 从 `all` 打开。没有服务
+`:Ade sessions` 从 `here` 打开，`:Ade sessions all` 从 `all` 打开。服务声明
+`"threads"` 时，`all` 作用域还会列出持久 Shared Threads（与原生 Agent 会话并列，
+每行显示所属 Agent 与更新时间）；`<CR>` 可直接重新打开该线程。没有服务
 （direct 后端、旧服务或没有 `"sessions"` feature）时只有 `here`，按 `<Tab>` 会提示
 一次原因；面板没有连接时跳过 `here`。在 `all` 中按 `<S-Tab>` 循环 Agent 过滤。
 
@@ -1732,8 +1795,8 @@ picker**，未安装时回退到内置窗口）。窗口有三个**作用域**�
 1. 目录已不存在时只提示，不加载。
 2. `cwd` 被配置固定（`setup({ cwd = ... })`）且与会话目录不同时拒绝，并说明原因。
 3. 当前 Agent 与连接目录都匹配时，直接用该会话目录加载。
-4. 否则需要新连接：先 `:cd` 到会话目录，再像 `:Ade agent` 一样切换 Agent，并留下
-   一次性的“待加载会话”，新连接就绪后直接加载它，不会先建一个空会话。若当前有排队
+4. 否则需要新连接：先 `:cd` 到会话目录，再通过 `:Ade model` / 统一切换器选择目标
+   Agent，并留下一次性的“待加载会话”，新连接就绪后直接加载它，不会先建一个空会话。若当前有排队
    消息或运行中的回合，会先确认“将丢弃 N 条排队消息、打断 M 个回合”，可取消。
 
 删除规则：
@@ -1843,26 +1906,31 @@ Agent 崩溃或退出时，正在运行的工具会被标记为失败，并提�
 - 独立使用 session/view 的代码可保留兼容渲染路径。启用 `session:track_changes()` 后，
   直接修改 block 必须调用 `session:touch(block)`；仅状态/折叠变化可用 `touch(block, false)`。
 
-### 切换模型与模式
+### 切换 Agent、模型与模式
 
 有三种方式，任选其一：
 
-1. **直接点击** winbar 上的模型名或模式徽标（不显示下拉箭头）。工具栏只显示模型名，
-   例如 `DeepSeek V4.1 Flash` 而不是 `commandcode/DeepSeek V4.1 Flash`；
-   选择器里仍保留完整名称，便于区分不同 provider 的同名模型。
+1. **直接点击** winbar 上的模型名、模式徽标或 Thinking 区域（不显示下拉箭头）。
+   工具栏只显示模型名，例如 `DeepSeek V4.1 Flash` 而不是
+   `commandcode/DeepSeek V4.1 Flash`；选择器里仍保留完整名称，便于区分不同 provider
+   的同名模型。
 
    > 鼠标须在当前模式启用。默认 `mouse = "nvi"` 已覆盖普通、可视、插入模式，
    > 不需要改为 `a`；`mouse = ""` 会关闭鼠标支持。终端也须正确转发鼠标事件。
-2. 输入时按 `<M-m>` 切换模型、`<M-b>` 切换模式。
+2. 输入时按 `<M-m>` 打开统一 Agent + Model + Thinking 切换器、`<M-b>` 切换模式。
 3. 普通模式按 `M` / `m`，或执行 `:Ade model` / `:Ade mode`。
 
-`:Ade config` 把 Agent 提供的所有会话选项（模式、模型、思考级别、布尔开关及其它配置）放在
-一个选择器里；布尔选项选中即翻转，不再弹第二层选择器。工具栏上模式是左侧徽标，思考级别是
-它旁边的小标记。
+`:Ade model` 与 `<M-m>` 打开的统一切换器支持跨 Agent 搜索、左侧 Agent 栏、每个 Agent
+的 Recent 模型列表、`<C-r>` 刷新以及随模型变化的底部 Thinking 档位条（详见上文
+「统一 Agent + Model + Thinking 切换器」）。`:Ade agent` 已移除：对话内换 Agent 使用
+统一切换器，查看或操作运行中的实例使用 `:Ade agents`。
 
-切换 Agent 用 `:Ade agent`（或 `:Ade agent claude` 直接指定）。每个 Agent 的会话标题与工作
-目录分开缓存，切换回来时不会串台。内置 `opencode`、`claude`、`pi` 三个预设，只覆盖你要改的
-字段即可。
+`:Ade config` 把当前 Agent 提供的所有会话选项（模式、模型、思考级别、布尔开关及其它配置）
+放在一个选择器里；布尔选项选中即翻转，不再弹第二层选择器。工具栏上模式是左侧徽标，思考
+级别是它旁边的小标记。
+
+每个 Agent 的会话标题与工作目录分开缓存，切换回来时不会串台。内置 `opencode`、`claude`、
+`pi` 等预设，只覆盖你要改的字段即可。
 
 普通选择器（模型、模式、权限确认）默认走 **`vim.ui.select`**，因此
 telescope、fzf-lua、snacks.nvim、dressing 等插件会自动接管，无需额外配置。

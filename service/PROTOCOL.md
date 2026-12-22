@@ -2396,11 +2396,12 @@ handoff_meta = {
 ### 22.2 RPC methods
 
 1. `thread.create { cwd, agent, model?, thinking?, mode?, title? }` ->
-   `{ thread, bindings }`
+   `{ thread, bindings: binding[] }`
+   - `bindings` is a JSON array (the initial binding for the active agent).
 2. `thread.list { cwd?, limit?, cursor? }` -> `{ threads: thread[], next_cursor?: string }`
    - Ordered `updated_at DESC`; default `limit = 200`, maximum `1000`.
 3. `thread.open { thread_id, after_seq? }` ->
-   `{ thread, bindings, events: [{ seq, turn_no, agent, model?, kind, message }], last_seq, truncated_before_turn? }`
+   `{ thread, bindings: binding[], events: [{ seq, turn_no, agent, model?, kind, message }], last_seq, truncated_before_turn? }`
    - Subscribes the calling connection to `thread.updated` and `thread.event`
      for `thread_id`.
    - At most **32 MiB** of events are returned; whole earliest turns are
@@ -2446,9 +2447,10 @@ handoff_meta = {
 8. `thread.abort_prepared { thread_id, turn_no }` -> `{}`
    - Idempotent cleanup if a local error happens before `session/prompt`.
 9. `thread.promote { cwd, agent, acp_session_id, instance?, title?, model?, seed_turns? }`
-   -> `{ thread, bindings }`
+   -> `{ thread, bindings: binding[] }`
    - Converts an existing single-agent native session into a persistent
-     `Thread` with `bindings[agent].last_synced_turn = turn_seq`.
+     `Thread`. `bindings` is a JSON array and initializes the promoted agent's
+     binding entry with `last_synced_turn = turn_seq`.
 10. `thread.rename { thread_id, title }` -> `{ thread }`
 11. `thread.delete { thread_id, force? }` -> `{}`
     - Rejects with `-32082` if running unless `force: true`; cascades SQLite
