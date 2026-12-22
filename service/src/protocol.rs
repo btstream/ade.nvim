@@ -39,14 +39,53 @@ pub const SESSIONS_DELETE_UNSUPPORTED: i64 = -32073;
 /// The session is in use by a running instance (PROTOCOL.md 21.8).
 pub const SESSIONS_DELETE_IN_USE: i64 = -32074;
 
+/// Unknown `thread_id` (PROTOCOL.md 22).
+pub const THREAD_UNKNOWN: i64 = -32080;
+/// Invalid thread params or state (PROTOCOL.md 22).
+pub const THREAD_INVALID: i64 = -32081;
+/// The thread has a running turn (PROTOCOL.md 22).
+pub const THREAD_RUNNING: i64 = -32082;
+/// `(instance, acp_session_id)` is already bound to another active thread (PROTOCOL.md 22).
+pub const THREAD_SESSION_CONFLICT: i64 = -32083;
+/// Prepared turn slot missing or expired (PROTOCOL.md 22).
+pub const THREAD_SLOT_MISSING: i64 = -32084;
+/// The session leads an active team, so agent switching is blocked (PROTOCOL.md 22).
+pub const THREAD_LEADS_TEAM: i64 = -32085;
+/// The persistent thread store or spillover file failed (PROTOCOL.md 22).
+pub const THREAD_STORAGE_ERROR: i64 = -32086;
+
+/// Probe `session/new` failed without controls (PROTOCOL.md 23).
+pub const MODELS_PROBE_FAILED: i64 = -32090;
+/// Model catalog refresh timed out (PROTOCOL.md 23).
+pub const MODELS_TIMEOUT: i64 = -32091;
+/// Agent process exited during model refresh (PROTOCOL.md 23).
+pub const MODELS_EXITED: i64 = -32092;
+/// Agent reported no models or controls (PROTOCOL.md 23).
+pub const MODELS_UNAVAILABLE: i64 = -32093;
+
 /// Maximum length of one line in either direction (PROTOCOL.md section 2).
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Features advertised by `hello` with the event log disabled.
 #[cfg(unix)]
-pub const FEATURES: &[&str] = &["tunnel", "install", "policy", "sessions", "sessions.delete"];
+pub const FEATURES: &[&str] = &[
+    "tunnel",
+    "install",
+    "policy",
+    "sessions",
+    "sessions.delete",
+    "threads",
+    "models",
+];
 #[cfg(not(unix))]
-pub const FEATURES: &[&str] = &["tunnel", "policy", "sessions", "sessions.delete"];
+pub const FEATURES: &[&str] = &[
+    "tunnel",
+    "policy",
+    "sessions",
+    "sessions.delete",
+    "threads",
+    "models",
+];
 /// Features advertised by `hello` with the event log enabled (PROTOCOL.md 3.1
 /// and 10). `"sessions"` is present in both cases (PROTOCOL.md 21).
 #[cfg(unix)]
@@ -58,6 +97,8 @@ pub const FEATURES_WITH_LOG: &[&str] = &[
     "teams",
     "sessions",
     "sessions.delete",
+    "threads",
+    "models",
 ];
 #[cfg(not(unix))]
 pub const FEATURES_WITH_LOG: &[&str] = &[
@@ -67,6 +108,8 @@ pub const FEATURES_WITH_LOG: &[&str] = &[
     "teams",
     "sessions",
     "sessions.delete",
+    "threads",
+    "models",
 ];
 
 /// The `features` list for one service configuration.

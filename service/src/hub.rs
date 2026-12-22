@@ -28,11 +28,14 @@ use crate::relay::{
 };
 use crate::runtime::{self, Exited, ProcControl, RuntimeEvent, SpawnSpec, StopTimeouts};
 use crate::store::EventKind;
+use crate::thread_store::ThreadStore;
 
 mod catalog;
+mod models;
 mod teams;
 
 use catalog::{Catalog, CatalogResult};
+use models::Models;
 use teams::{PendingWorktree, ServiceCall, TeamResult};
 
 /// How long a suspended team is kept (18.15); tests shorten it.
@@ -580,6 +583,10 @@ pub struct Hub {
     catalog: Catalog,
     /// Finished catalog reads from the blocking pool.
     catalog_results: mpsc::UnboundedReceiver<CatalogResult>,
+    /// Agent model/control catalog refreshes (PROTOCOL.md 23).
+    models: Models,
+    /// Persistent shared-thread and model-catalog store (`threads.sqlite3`).
+    thread_store: Arc<ThreadStore>,
 }
 
 impl Hub {
@@ -653,7 +660,17 @@ impl Hub {
             closing_notices: HashMap::new(),
             catalog,
             catalog_results,
+            models: Models::new(),
+            thread_store: Arc::new(
+                ThreadStore::open_in_memory().expect("opening the in-memory thread store"),
+            ),
         }
+    }
+
+    /// Use a persistent thread store (`threads.sqlite3`).
+    pub fn with_thread_store(mut self, store: Arc<ThreadStore>) -> Self {
+        self.thread_store = store;
+        self
     }
 
     /// Override the section 12 bounds (tests, or a future flag).
@@ -773,7 +790,11 @@ impl Hub {
             // The catalog has its own timer: team expiries are checked hourly,
             // a listing timeout may be a second. Re-armed on every iteration,
             // so starting or finishing a listing moves the wake-up.
-            let catalog_timer = tokio::time::sleep_until(self.catalog.next_deadline());
+            let catalog_timer = tokio::time::sleep_until(
+                self.catalog
+                    .next_deadline()
+                    .min(self.models.next_deadline()),
+            );
             tokio::select! {
                 command = self.commands.recv() => {
                     let Some(command) = command else { return };
@@ -807,6 +828,7 @@ impl Hub {
                 }
                 _ = catalog_timer => {
                     self.expire_catalog();
+                    self.expire_models();
                     self.update_busy();
                 }
                 _ = board_tick.tick() => {
@@ -918,6 +940,7 @@ impl Hub {
                 self.conns.remove(&conn);
                 self.drop_pending_enables_of(conn);
                 self.catalog_connection_closed(conn);
+                self.models_connection_closed(conn);
                 if let Some(token) = self.conn_tokens.get(&conn).cloned() {
                     if let Some(identity) = self.teams.session_identity(&token) {
                         let before = self.session_states(std::slice::from_ref(&identity));
@@ -1141,6 +1164,13 @@ impl Hub {
         if method.starts_with("sessions.") {
             if is_request {
                 self.handle_catalog_method(conn, &method, &params, &id);
+            }
+            return;
+        }
+
+        if method.starts_with("models.") {
+            if is_request {
+                self.handle_models_method(conn, &method, &params, &id);
             }
             return;
         }
@@ -2688,6 +2718,11 @@ impl Hub {
         let had_prompt_finished = outcome.prompt_finished.is_some();
         let events = outcome.events.clone();
         self.record_events(instance_id, events);
+        // Passive model-catalog capture from live session responses and
+        // updates (PROTOCOL.md 23).
+        for capture in &outcome.model_captures {
+            self.capture_models_passive(instance_id, capture);
+        }
         // A successful `session/delete` removes the catalog row for the
         // instance's agent (PROTOCOL.md 21.4).
         if let Some(session) = outcome.deleted_session.clone() {
@@ -2791,7 +2826,9 @@ impl Hub {
                 seq,
                 message,
             }) => {
-                if !self.handle_catalog_service_response(instance_id, agent_id, &message) {
+                if !self.handle_catalog_service_response(instance_id, agent_id, &message)
+                    && !self.handle_models_service_response(instance_id, agent_id, &message)
+                {
                     self.handle_service_response(instance_id, agent_id, seq, &message);
                 }
             }
@@ -2882,6 +2919,7 @@ impl Hub {
         self.fail_held_prompts(instance_id);
         self.cleanup_instance_pending(instance_id);
         self.catalog_instance_exited(instance_id);
+        self.models_instance_exited(instance_id);
         let Some(instance) = self.instances.remove(instance_id) else {
             return;
         };
@@ -2952,6 +2990,7 @@ impl Hub {
     fn update_busy(&mut self) {
         let busy = self.teams.has_active()
             || self.catalog.busy()
+            || self.models.busy()
             || self.instances.values().any(|instance| {
                 instance.relay.turns_running() > 0 || instance.relay.pending_requests() > 0
             })
@@ -3321,6 +3360,8 @@ fn instance_summary(instance: &Instance, log_bytes: u64) -> Value {
         "stopping": instance.stopping,
         "sessions": instance.relay.session_count(),
         "log_bytes": log_bytes,
+        "threads": [],
+        "team": Value::Null,
     })
 }
 
@@ -3592,9 +3633,13 @@ mod tests {
             "stopping",
             "sessions",
             "log_bytes",
+            "threads",
+            "team",
         ] {
             assert!(summary.get(field).is_some(), "missing {field}");
         }
+        assert_eq!(summary["threads"], json!([]));
+        assert_eq!(summary["team"], Value::Null);
         assert_eq!(summary["attached"], 2);
         assert_eq!(summary["turns_running"], 0);
         assert_eq!(summary["pending_requests"], 0);

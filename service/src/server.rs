@@ -18,6 +18,7 @@ use crate::protocol::{self, Local};
 use crate::recorder::Recorder;
 use crate::runtime::StopTimeouts;
 use crate::team::{self, SharedTokens};
+use crate::thread_store::ThreadStore;
 use crate::transport::{self, Listener, Stream};
 use crate::{token, API_VERSION};
 
@@ -179,6 +180,14 @@ pub async fn serve(options: ServeOptions) -> Result<ServeStatus> {
         Recorder::disabled()
     };
 
+    prepare_state_dir(&paths)?;
+    let thread_store = ThreadStore::open(&paths.threads_db_path()).with_context(|| {
+        format!(
+            "opening the thread store {}",
+            paths.threads_db_path().display()
+        )
+    })?;
+
     let mut listener = Listener::bind(paths.socket())
         .with_context(|| format!("binding socket {}", socket_string(&paths)))?;
     let socket = socket_string(&paths);
@@ -205,7 +214,8 @@ pub async fn serve(options: ServeOptions) -> Result<ServeStatus> {
     )
     .with_limits(crate::hub::Limits::from_env())
     .with_teams(Arc::clone(&tokens))
-    .with_event_log(options.event_log, options.event_log_max_mb, recorder);
+    .with_event_log(options.event_log, options.event_log_max_mb, recorder)
+    .with_thread_store(Arc::new(thread_store));
     let hub_task = tokio::spawn(hub.run());
 
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ConnectionEvent>();
@@ -635,6 +645,23 @@ fn prepare_dir(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
+/// Prepare the persistent state directory (PROTOCOL.md 22): create it, and
+/// tighten it to 0700 when it comes from a default location.
+fn prepare_state_dir(paths: &Paths) -> Result<()> {
+    let dir = paths.state_dir();
+    if dir == paths.dir() {
+        // The service directory was already prepared above.
+        return Ok(());
+    }
+    let existed = dir.exists();
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating state directory {}", dir.display()))?;
+    if !existed || paths.private_state_dir() {
+        set_dir_permissions(dir)?;
+    }
+    Ok(())
+}
+
 fn contains_only_service_files(dir: &std::path::Path) -> bool {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -645,6 +672,9 @@ fn contains_only_service_files(dir: &std::path::Path) -> bool {
         crate::paths::TOKEN_FILE_NAME,
         crate::paths::LOCK_FILE_NAME,
         "nvim_ade_server.token.tmp",
+        "threads.sqlite3",
+        "threads.sqlite3-wal",
+        "threads.sqlite3-shm",
         crate::logging::LOG_NAME,
         crate::logging::ROTATED_NAME,
     ];

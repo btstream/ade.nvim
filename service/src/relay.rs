@@ -244,6 +244,52 @@ impl SessionSummary {
     }
 }
 
+/// The controls last seen for one live session (PROTOCOL.md 23).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionControls {
+    pub config_options: Option<Value>,
+    pub modes: Option<Value>,
+}
+
+/// One passive model-catalog capture emitted by the relay (PROTOCOL.md 23).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelCapture {
+    pub config_options: Option<Value>,
+    /// `Some(Value::Null)` means the response explicitly reported no modes.
+    pub modes: Option<Value>,
+    /// `(model_id, config_options)` when `session/set_config_option` switched
+    /// a `model` category option.
+    pub model_variant: Option<(String, Value)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ControlsState {
+    config_options: Option<Value>,
+    modes: Option<Value>,
+    updated_at: i64,
+}
+
+impl ControlsState {
+    fn empty() -> Self {
+        Self {
+            config_options: None,
+            modes: None,
+            updated_at: 0,
+        }
+    }
+
+    fn has_controls(&self) -> bool {
+        let has_options = self.config_options.as_ref().is_some_and(|value| {
+            value.as_array().is_some_and(|items| !items.is_empty())
+                || value.as_object().is_some_and(|map| !map.is_empty())
+        });
+        let has_modes = self.modes.as_ref().is_some_and(|value| {
+            !value.is_null() && value.as_object().is_none_or(|map| !map.is_empty())
+        });
+        has_options || has_modes
+    }
+}
+
 /// A connection that just adopted an orphaned turn (PROTOCOL.md 13).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adopted {
@@ -282,6 +328,10 @@ struct Outgoing {
     session_id: Option<String>,
     /// `params.cwd`, when the request carried one (session/new, load, resume).
     cwd: Option<String>,
+    /// `params.configId` of `session/set_config_option`.
+    config_id: Option<String>,
+    /// `params.value` of `session/set_config_option`.
+    config_value: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -492,6 +542,8 @@ pub struct AgentOutcome {
     pub deleted_session: Option<String>,
     /// The front-end request this frame answers (20.2 token binding).
     pub frontend_request: Option<FrontendRequest>,
+    /// Passive model-catalog updates carried by this frame (PROTOCOL.md 23).
+    pub model_captures: Vec<ModelCapture>,
 }
 
 /// The front-end request a response answers.
@@ -539,6 +591,9 @@ pub struct Relay {
     /// Sessions known to live in the agent process (PROTOCOL.md 11), keyed by
     /// session id. Empty when the event log is disabled.
     sessions: HashMap<String, Session>,
+    /// Last-seen controls of live sessions, tracked whether or not the event
+    /// log is enabled so the model catalog can reuse a live session.
+    controls: HashMap<String, ControlsState>,
     /// Whether the event log is enabled; when it is not, no session is tracked
     /// and `agent.attach` never reports one (PROTOCOL.md 3.2 and 10).
     log_enabled: bool,
@@ -568,6 +623,7 @@ impl Relay {
             initialize: None,
             seq: 0,
             sessions: HashMap::new(),
+            controls: HashMap::new(),
             log_enabled,
             adopters: HashMap::new(),
             now: system_now_ms,
@@ -642,7 +698,21 @@ impl Relay {
     /// handler does it on its valid-success branch.
     pub fn forget_session(&mut self, session_id: &str) {
         self.sessions.remove(session_id);
+        self.controls.remove(session_id);
         self.adopters.remove(session_id);
+    }
+
+    /// The controls of the most recently updated live session that reported
+    /// `configOptions` or `modes`, for `models.refresh` live reuse.
+    pub fn latest_controls(&self) -> Option<SessionControls> {
+        self.controls
+            .values()
+            .filter(|controls| controls.has_controls())
+            .max_by_key(|controls| controls.updated_at)
+            .map(|controls| SessionControls {
+                config_options: controls.config_options.clone(),
+                modes: controls.modes.clone(),
+            })
     }
 
     /// Number of tracked sessions, for `agent.list`.
@@ -835,6 +905,11 @@ impl Relay {
                     .and_then(|params| params.get("cwd"))
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                config_id: params
+                    .and_then(|params| params.get("configId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                config_value: params.and_then(|params| params.get("value")).cloned(),
             },
         );
         self.by_frontend.insert((conn, id_key(&id)), agent_id);
@@ -870,6 +945,11 @@ impl Relay {
                 method: method.to_string(),
                 session_id,
                 cwd,
+                config_id: params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                config_value: params.get("value").cloned(),
             },
         );
         (agent_id, frame)
@@ -1114,6 +1194,11 @@ impl Relay {
                     .and_then(|params| params.get("cwd"))
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                config_id: params
+                    .and_then(|params| params.get("configId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                config_value: params.and_then(|params| params.get("value")).cloned(),
             },
         );
         self.by_frontend.insert((conn, id_key(id)), agent_id);
@@ -1265,12 +1350,14 @@ impl Relay {
                                 self.remove_pending(&id_key(target));
                             }
                         }
-                        let events = self.observe_update(&method, object, seq);
-                        AgentOutcome::with(AgentAction::Notification {
+                        let (events, captures) = self.observe_update(&method, object, seq);
+                        let mut outcome = AgentOutcome::with(AgentAction::Notification {
                             seq,
                             message: message.clone(),
                         })
-                        .with_events(events)
+                        .with_events(events);
+                        outcome.model_captures = captures;
+                        outcome
                     }
                 }
             }
@@ -1288,22 +1375,47 @@ impl Relay {
         method: &str,
         object: &Map<String, Value>,
         seq: u64,
-    ) -> Vec<PendingEvent> {
+    ) -> (Vec<PendingEvent>, Vec<ModelCapture>) {
         if method != "session/update" {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let Some(params) = object.get("params").and_then(Value::as_object) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Some(update) = params.get("update").and_then(Value::as_object) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Some(session_id) = params.get("sessionId").and_then(Value::as_str) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let session_id = session_id.to_string();
 
         let mut events = Vec::new();
+        let mut captures = Vec::new();
+        // Passive model catalog capture (PROTOCOL.md 23): an update carrying
+        // configOptions or modes updates the live controls even with the event
+        // log disabled.
+        let update_config_options = update.get("configOptions").cloned();
+        let update_modes = update.get("modes").cloned();
+        if update_config_options.is_some() || update_modes.is_some() {
+            let now = (self.now)();
+            let controls = self
+                .controls
+                .entry(session_id.clone())
+                .or_insert_with(ControlsState::empty);
+            if let Some(config_options) = &update_config_options {
+                controls.config_options = Some(config_options.clone());
+            }
+            if let Some(modes) = &update_modes {
+                controls.modes = Some(modes.clone());
+            }
+            controls.updated_at = now;
+            captures.push(ModelCapture {
+                config_options: update_config_options,
+                modes: update_modes,
+                model_variant: None,
+            });
+        }
         // The agent's own update, verbatim, except its `user_message_chunk`
         // echo: the prompt is already in the log as the synthetic
         // `user_prompt`, and recording both would replay every user message
@@ -1320,7 +1432,7 @@ impl Relay {
         }
 
         let Some(session) = self.sessions.get_mut(&session_id) else {
-            return events;
+            return (events, captures);
         };
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("config_option_update") => {
@@ -1367,7 +1479,7 @@ impl Relay {
             }
             _ => {}
         }
-        events
+        (events, captures)
     }
 
     fn agent_response(
@@ -1420,6 +1532,10 @@ impl Relay {
             }
             _ => None,
         };
+        let model_captures = self
+            .capture_controls_response(&outgoing, object, frontend.is_some())
+            .into_iter()
+            .collect();
 
         let mut outcome = AgentOutcome {
             closed_session,
@@ -1433,6 +1549,7 @@ impl Relay {
                     agent_id,
                     session_id: outgoing.session_id.clone(),
                 }),
+            model_captures,
             ..AgentOutcome::default()
         };
         // Synthetic config/mode events for the replay log (PROTOCOL.md 10).
@@ -1540,6 +1657,93 @@ impl Relay {
         outcome
     }
 
+    /// Update the relay's live controls cache (independent of the event log)
+    /// and return the passive model-catalog capture for a front-end response
+    /// (PROTOCOL.md 23).
+    fn capture_controls_response(
+        &mut self,
+        outgoing: &Outgoing,
+        object: &Map<String, Value>,
+        emit: bool,
+    ) -> Option<ModelCapture> {
+        let result = object.get("result")?;
+        let now = (self.now)();
+        match outgoing.method.as_str() {
+            "session/new" | "session/load" | "session/resume" => {
+                let config_options = result.get("configOptions").cloned();
+                let modes = result.get("modes").cloned();
+                if config_options.is_none() && modes.is_none() {
+                    return None;
+                }
+                let session_id = if outgoing.method == "session/new" {
+                    result
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                } else {
+                    outgoing.session_id.clone()
+                };
+                if let Some(session_id) = session_id {
+                    let controls = self
+                        .controls
+                        .entry(session_id)
+                        .or_insert_with(ControlsState::empty);
+                    if let Some(config_options) = &config_options {
+                        controls.config_options = Some(config_options.clone());
+                    }
+                    if let Some(modes) = &modes {
+                        controls.modes = Some(modes.clone());
+                    }
+                    controls.updated_at = now;
+                }
+                emit.then_some(ModelCapture {
+                    config_options,
+                    modes,
+                    model_variant: None,
+                })
+            }
+            "session/set_config_option" => {
+                let config_options = result.get("configOptions")?.clone();
+                let session_id = outgoing.session_id.clone()?;
+                let previous = self
+                    .controls
+                    .get(&session_id)
+                    .and_then(|controls| controls.config_options.clone());
+                let controls = self
+                    .controls
+                    .entry(session_id)
+                    .or_insert_with(ControlsState::empty);
+                controls.config_options = Some(config_options.clone());
+                controls.updated_at = now;
+                if !emit {
+                    return None;
+                }
+                let model_variant = match (&outgoing.config_id, &outgoing.config_value) {
+                    (Some(config_id), Some(value)) => value.as_str().and_then(|model_id| {
+                        let is_model = is_model_option(&config_options, config_id)
+                            || previous
+                                .as_ref()
+                                .is_some_and(|old| is_model_option(old, config_id));
+                        is_model.then(|| (model_id.to_string(), config_options.clone()))
+                    }),
+                    _ => None,
+                };
+                Some(ModelCapture {
+                    config_options: Some(config_options),
+                    modes: None,
+                    model_variant,
+                })
+            }
+            "session/close" | "session/delete" => {
+                if let Some(session_id) = &outgoing.session_id {
+                    self.controls.remove(session_id);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// Register, refresh or forget a session from a successful response
     /// (PROTOCOL.md 11).
     fn track_session_response(
@@ -1642,6 +1846,19 @@ impl Relay {
 
 /// The params of `_ade/turn_finished` (PROTOCOL.md 13): the stop reason from
 /// the response, or the JSON-RPC error object with `stopReason: "error"`.
+/// Whether a `configOptions` list exposes `config_id` as a model selector.
+fn is_model_option(config_options: &Value, config_id: &str) -> bool {
+    if config_id == "model" {
+        return true;
+    }
+    config_options.as_array().is_some_and(|options| {
+        options.iter().any(|option| {
+            option.get("id").and_then(Value::as_str) == Some(config_id)
+                && option.get("category").and_then(Value::as_str) == Some("model")
+        })
+    })
+}
+
 /// The raw text of an agent notification, for the event log.
 fn object_message(object: &Map<String, Value>) -> String {
     Value::Object(object.clone()).to_string()
