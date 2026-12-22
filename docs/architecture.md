@@ -169,6 +169,29 @@ Controller 只保留公开入口、会话选择、服务装配和跨模块协调
 `titles`、`session_cwds` 与 `pending_permissions` 仍指向控制器持有的表，服务通过 getter
 读取，避免测试或集成写入后与服务内部副本分叉。
 
+## Shared Threads 与多 Agent 模型目录
+
+- **服务持久状态**：`service/src/paths.rs` 解析独立的 `state_dir`（`NVIM_ADE_SERVER_STATE_DIR`
+  > 显式 `NVIM_ADE_SERVER_DIR` > `$XDG_STATE_HOME/ade` > `~/.local/state/ade`），其中
+  `threads.sqlite3` 由 `thread_store.rs` 管理（`user_version = 1`、WAL、外键级联、目录/文件
+  0700/0600、拒绝 symlink、损坏库隔离）；它与 `--event-log off` 和事件日志重启清理无关。
+- **Rust 线程与模型目录**：`hub/threads.rs` 与 `hub/models.rs` 都不在 Tokio reactor 上直接做
+  SQLite/磁盘 I/O：启动时用 `spawn_blocking` 加载，写入走各自的有序阻塞 FIFO worker，结果
+  经 mpsc 回到 hub；`thread_store.rs` 的 `recover_orphaned_turns` 在暴露线程前清理重启遗留的
+  `prepared`/空 `running` 回合，并把有 agent 事件的孤立回合收尾为 `error` 且不推进
+  `last_synced_turn`。纯数据逻辑的 `handoff.rs` 负责回合摘要、分层 handoff、1 MiB 载荷清洗
+  与 `transcript.md` spillover；`relay.rs` 自动捕获活动的 `configOptions`/`modes` 并同步模型
+  目录与线程事件。
+- **Lua 多 Agent 客户端池**：`app/stores.lua` 持有 connection/session/view 状态，`app/connection.lua`
+  管理每个 Agent 的 client 生命周期与重连；`app/threads.lua` 维护 Draft Thread、目标切换、
+  后台线程回合与事件归并，`service/threads.lua` / `service/models.lua` 封装 `thread.*` /
+  `models.*` 协议与能力检查。`ui/model_switcher.lua`、`ui/running_agents.lua` 只读取应用层
+  组装好的视图并回调动作，不直接触碰连接或线程生命周期。
+- **静默恢复不变量**：A→B→A 恢复按每条 `sessionId` 独立记录恢复状态（`silent_recoveries`），
+  同一 session 的 `session/load` 回放帧只用于消费 `configOptions`/`modes` 与补齐上下文，
+  不得在界面重复渲染为新的 block；恢复失败/被取消必须清理该 `sessionId` 的临时状态并回退到
+  新会话 + 全量 handoff，不能让旧回放覆盖后来选择或新建的会话。
+
 ## 必须保持的不变量
 
 ### 会话运行时不等于当前界面

@@ -23,16 +23,19 @@ ade.nvim 是一个 Neovim 原生的 Agent Client Protocol 客户端。
     toggle       打开或隐藏面板（默认）
     open         打开面板，必要时启动 Agent
     hide         隐藏面板，不中断会话
-    new          新建会话
+    new [agent]  新建 Draft Thread（可指定 Agent）；不打断后台运行中的回合
+    new!         先打开统一模型切换器，再按所选 Agent/模型/Thinking 新建草稿
     stop         中止当前回合
     sessions     打开会话浏览器（从当前 Agent/目录开始）
-    sessions all 同一个浏览器，从所有已配置 Agent、所有目录的作用域开始
+    sessions all 同一个浏览器，从所有已配置 Agent、所有目录开始；
+                 同时列出持久 Shared Threads 与原生 Agent 会话
     delete       同 sessions，在浏览器内用 <C-d> 删除
-    model        切换模型
+    model        打开统一 Agent + Model + Thinking 切换器
     mode         切换模式
     config       汇总切换全部会话选项（含布尔开关与思考级别）
-    agent        切换 Agent；带名称时直接切换
-    agents       打开 Agent 管理界面：安装 / 更新 / 卸载 / 切换
+    agents       打开 Running Agents 实时面板：<CR> 聚焦/跳转线程，n 新建，
+                 x/X 停止/强制停止，r 刷新，I 打开包安装器
+    agents install 打开托管包安装器（同 :Ade install 不带参数）
     install      安装托管 Agent：:Ade install <id> [version]（不带参数打开管理界面）
     update       更新托管 Agent：:Ade update <id> [version]
     uninstall    移除托管副本：:Ade uninstall <id>
@@ -48,6 +51,9 @@ ade.nvim 是一个 Neovim 原生的 Agent Client Protocol 客户端。
     team         项目/会话团队树；:Ade team agents|board|files /
                  :Ade team start [流程] / on|off（见 |ade-teams|）
     workflows    列出、查看、删除命名流程
+
+原 :Ade agent 已移除：对话内切换 Agent 使用 :Ade model（或 <M-m> / 点击工具栏）；
+查看和操作运行中的实例使用 :Ade agents。
 
 :AdeLog                                                      *:AdeLog*
     打开日志文件。
@@ -100,7 +106,7 @@ q              隐藏面板（普通模式）
                keymaps.input.close_panel
 <C-]>          附加当前选区（普通模式）
                keymaps.input.add_selection
-<M-m> / M      切换模型（输入 / 普通模式）
+<M-m> / M      打开统一 Agent + Model + Thinking 切换器（输入 / 普通模式）
                keymaps.input.pick_model
 <M-b> / m      切换模式（输入 / 普通模式）
                keymaps.input.pick_mode
@@ -108,6 +114,8 @@ q              隐藏面板（普通模式）
                keymaps.input.cycle_mode
 <M-e> / gT     选择 Thinking Level（输入 / 普通模式）
                keymaps.input.pick_thinking
+<C-n>          新建 Draft Thread，不打断后台运行中的回合（普通模式）
+               keymaps.input.new_session
 L              历史会话（普通模式）
                keymaps.input.pick_session
 <M-a>          进入待回答的选择卡片（输入 / 普通模式）
@@ -117,6 +125,7 @@ L              历史会话（普通模式）
 
 winbar 左侧显示模式徽标、模型名与可选用量；右侧显示状态图标/动画与队列数量。
 Winbar 不显示供应商前缀；模型选择器优先使用 agent 上报的分组，其次按供应商前缀分组。
+模型、模式与 Thinking 区域也可点击打开统一切换器（见 |ade-model-switcher|）。
 <S-Tab> 跳过 bypassPermissions 和 agent 标记为 full_access 的模式；仍可手动选择。
 模式、模型和 Thinking Level
 可以点击。自定义布局见 |ade-toolbar|。
@@ -151,7 +160,7 @@ M / m          选择模型 / 模式
                keymaps.chat.cycle_mode
 gT             选择 Thinking Level
                keymaps.chat.pick_thinking
-<C-n>          新建会话
+<C-n>          新建 Draft Thread，不打断后台运行中的回合
                keymaps.chat.new_session
 L              历史会话
                keymaps.chat.pick_session
@@ -450,15 +459,16 @@ ade.nvim 的两个窗口默认锁定到自己的 buffer（'winfixbuf'），:edit
 
 不需要 npm install -g：ade.nvim 可以把 ACP adapter 装到 Neovim 数据目录。
 
-    :Ade agents              管理界面（类似 :Mason）
+    :Ade agents install      打开托管包管理界面（类似 :Mason）
     :Ade install claude      开始安装并打开管理界面显示进度
     :Ade install pi 0.4.0    安装指定精确版本
     :Ade update [claude]     更新一个；不带参数时更新全部有新版本的
     :Ade uninstall pi        移除托管副本
 
-管理界面按状态分组（Running / Installed / Available / Not managed），
+包管理界面按状态分组（Running / Installed / Available / Not managed），
 按键作用于光标所在的 Agent。安装在后台进行，可同时装多个，npm 输出实时
-显示在该行下方；打开时在后台检查新版本（只运行 npm view）。
+显示在该行下方；打开时在后台检查新版本（只运行 npm view）。运行中的 Agent
+实例列表在 :Ade agents 面板（见 |ade-running-agents|），按 I 可切到本安装器。
 
     i       安装（已安装时重新安装）
     u       更新；已是最新版时什么都不做
@@ -577,7 +587,8 @@ snacks，不可用时回退内置窗口）。窗口顶部是作用域行，<Tab>
 
     here    当前 Agent、当前目录；面板连接上的实时 session/list
     agent   当前 Agent、所有目录；服务会话目录，按当前 Agent 过滤
-    all     所有已配置 Agent；服务会话目录（先缓存，再后台刷新）
+    all     所有已配置 Agent；服务会话目录（先缓存，再后台刷新），
+            并在服务提供 "threads" 时列出持久 Shared Threads
 
 :Ade sessions 从 here 打开，:Ade sessions all 从 all 打开（Lua：
 require("ade").session_manager()）。没有服务（direct 后端、旧服务、没有
@@ -613,8 +624,9 @@ agent/all 作用域先显示服务缓存（sessions.cached），再让各 Agent 
 Agent 不支持删除时显示 "this agent cannot delete sessions"。
 
 打开一行时：目录已不存在则只提示；cwd 被配置固定且与会话目录不同则拒绝；当前
-Agent 与连接目录都匹配时直接加载；否则先 :cd 到会话目录，再像 :Ade agent 那样
-切换 Agent，并留下一次性待加载会话——新连接就绪后直接加载它，不会先建空会话。
+Agent 与连接目录都匹配时直接加载；否则先 :cd 到会话目录，再通过 :Ade model /
+统一切换器切换 Agent，并留下一次性待加载会话——新连接就绪后直接加载它，不会
+先建空会话。
 若当前有排队消息或运行中的回合，会先确认“丢弃 N 条排队消息、打断 M 个回合”，
 可取消。服务中的团队状态不受影响。
 
@@ -1772,4 +1784,60 @@ service.keep_alive 决定 detach（保留）还是 stop。stop 与 detach 都不
 服务目录、socket 与令牌路径：优先 $NVIM_ADE_SERVER_DIR，其次 $XDG_RUNTIME_DIR/ade、
 $XDG_STATE_HOME/ade，最后 ~/.local/state/ade。
 
+==============================================================================
+25. 跨 Agent Shared Threads（共享对话）                       *ade-threads*
+
+每个新对话都从 Draft Thread（草稿线程）开始，发送第一条消息后成为持久化 Thread。
+对话中途可以切换 Agent，转录和上下文不会丢失：
+
+  - :Ade new [agent]、:Ade new! 或 <C-n> 立即创建新的 Draft Thread，不打断仍在
+    后台运行的旧回合；:Ade new! 先打开统一模型/Agent 切换器再创建草稿。
+  - 对话内换 Agent 使用 :Ade model、<M-m> 或点击工具栏；原 :Ade agent 已移除。
+    可用 :Ade agents 面板查看或操作运行中的实例。
+  - 切换目标只更新线程元数据，直到下一回合真正开始才写入切换事件。
+  - 确定性交接：默认 24 KiB 预算（可限制在 4-128 KiB）编译缺失回合的结构化摘要
+    （用户文本与附件元数据、助手最终回复、写/执行工具摘要、最新计划）；省略思考
+    和读取/搜索类工具正文。超预算时保留最近回合、压缩旧回合，并把完整可读转录
+    原子写入只读文件 <state_dir>/threads/<thread_id>/transcript.md（0600），在
+    handoff 头部给出路径；支持 resource_link 的 Agent 还会收到资源块。
+  - A→B→A 增量恢复：优先复用运行中的会话；否则依次尝试 session/resume、静默
+    session/load（消费 configOptions/modes，丢弃重放帧避免界面重复），最后回退
+    到 session/new + 全量 handoff。同一 session 保持同步时只发送缺失回合的
+    mode="delta" handoff；reset_sync 或新会话使用 mode="full"。
+  - 线程、绑定与事件持久化在服务 state_dir 下的 threads.sqlite3，服务重启后
+    仍可继续；中断的 prepared/running 回合会在启动时安全回滚或收尾。
+  - :Ade sessions all 会在原生 Agent 会话之外列出这些持久 Shared Threads，
+    <CR> 可重新打开线程。
+
+==============================================================================
+26. 统一 Agent + Model + Thinking 切换器               *ade-model-switcher*
+
+:Ade model、输入区 <M-m>（普通模式 M）或点击 winbar 上的模型/模式/Thinking
+区域会打开统一的 Orca 风格切换器：
+
+  - 顶部是跨 Agent 的 fuzzy 搜索栏与 ↻ 刷新按钮（<C-r> 强制刷新目录）。
+  - 左侧是 Agent 图标栏，可用 <Tab>/<S-Tab> 或 <C-h>/<C-l> 切换。
+  - 右侧列出当前 Agent 的模型，顶部按 ui.recent_models（默认 5）显示 Recent，
+    并显示当前选中标记、加载中与不可用状态。
+  - 底部是 Thinking / 推理档位条，随当前高亮 (agent, model) 动态更新，可用
+    [ / ] 或点击选择。<CR> 应用选择并切换当前对话的目标 Agent/Model/Thinking。
+
+服务缓存每个 Agent 的 configOptions/modes 目录，并从活动会话被动更新；实时目录
+不可用时回退到缓存，缺失时可在切换器中刷新探测。
+
+==============================================================================
+27. Running Agents 面板                                  *ade-running-agents*
+
+:Ade agents 打开 Running Agents 实时面板，展示服务持有的每个 Agent 实例的状态、
+Agent 图标、cwd、pid、进行中回合/待处理请求、绑定线程、团队标记与运行时长：
+
+    <CR>    聚焦该实例；绑定了线程时跳转到该对话
+    n       在该 Agent / cwd 下新建 Draft Thread
+    x       优雅停止实例
+    X       强制终止实例
+    r       刷新列表
+    I       切换到托管包安装器（也可用 :Ade agents install）
+    q       关闭面板
+
+==============================================================================
 vim:tw=78:ts=8:noet:ft=help:norl:
