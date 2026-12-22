@@ -81,7 +81,21 @@ function M:select_session(session, opts)
   if session and not session.needs_load and S.conn.client and S.conn.client.created ~= nil then
     local cfg = self.deps.config()
     if cfg.service and cfg.service.restore_on_restart then
-      last_sessions.set(cfg.agent, session.cwd, session.id)
+      local saved = nil
+      if session.draft_thread ~= true then
+        local thread_id = session.thread_id
+        if type(thread_id) == "string" and thread_id ~= "" then
+          saved = thread_id
+        elseif session.id ~= nil then
+          local id = tostring(session.id)
+          if id ~= "" and not id:match("^draft%-") then
+            saved = id
+          end
+        end
+      end
+      if saved then
+        last_sessions.set(cfg.agent, session.cwd, saved)
+      end
     end
   end
   -- An idle close is only safe when the old session belongs to the instance

@@ -1338,6 +1338,12 @@ function M.build(ctx, opts, action)
     cwd = function()
       return S.conn.service and S.conn.service.cwd_hint and S.conn.service.cwd_hint() or ctx.resolve_cwd()
     end,
+    threads = function()
+      return S.view.threads
+    end,
+    current = function()
+      return S.sess.current
+    end,
     supported = function(allow_resume)
       local client = S.conn.client
       if not client then

@@ -7,6 +7,7 @@ local Agents = require("ade.agents")
 local ServiceModels = require("ade.service.models")
 local ServiceThreads = require("ade.service.threads")
 local reducer = require("ade.session.reducer")
+local last_sessions = require("ade.storage.last_sessions")
 
 local M = {}
 
@@ -123,6 +124,23 @@ end
 
 function Threads:is_thread_session(session)
   return type(session) == "table" and (session.draft_thread == true or session.thread_id ~= nil)
+end
+
+function Threads:is_enabled()
+  return self:enabled()
+end
+
+local function remember_last_thread(cfg, session, cwd)
+  if not (cfg and cfg.service and cfg.service.restore_on_restart) then
+    return
+  end
+  if type(session) ~= "table" or type(session.thread_id) ~= "string" or session.thread_id == "" then
+    return
+  end
+  local dir = session.cwd or cwd
+  if type(cfg.agent) == "string" and type(dir) == "string" and dir ~= "" then
+    last_sessions.set(cfg.agent, dir, session.thread_id)
+  end
 end
 
 function Threads:ensure_subscriptions()
@@ -709,7 +727,7 @@ function Threads:ensure_client(agent, cwd, opts)
       local ok, res = pcall(service.ensure_agent_client, service, agent, cwd, cb, opts)
       if not ok then
         done(false, tostring(res))
-      elseif type(res) == "table" and res.is_ready then
+      elseif type(res) == "table" and (type(res.is_ready) ~= "function" or res:is_ready()) then
         cb(true, res)
       end
       return
@@ -789,6 +807,7 @@ function Threads:promote(session, cb)
       session.thread_turn_seq = value.thread.turn_seq or #(params.seed_turns or {})
       session.thread_bindings = value.bindings or session.thread_bindings or {}
       session.draft_thread = false
+      remember_last_thread(cfg, session, session.cwd)
       self:remember_binding(session, agent, session.acp_session_id or session.id)
       self:ensure_subscriptions()
     end
@@ -1067,6 +1086,7 @@ function Threads:prepare_turn_coro(session, blocks)
       if value.thread.title then
         session.title = value.thread.title
       end
+      remember_last_thread(cfg, session, cwd)
       self:ensure_subscriptions()
     else
       return nil, "cannot send a thread turn without a thread_id"
@@ -1835,6 +1855,7 @@ function Threads:open_thread(thread_id, opts, cb)
     if opts.cwd and cwd and vim.fs.normalize(opts.cwd) ~= vim.fs.normalize(cwd) then
       session.cwd = cwd
     end
+    remember_last_thread(cfg, session, cwd)
     if self.deps.activate then
       self.deps.activate(session)
     else
