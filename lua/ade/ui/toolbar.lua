@@ -216,7 +216,7 @@ function M.render(info, width)
 end
 
 ---Build the transcript window title.
----@param opts {agent: string, profile: string|nil, title: string|nil, pending_new: boolean|nil, icons: boolean|nil, icon_overrides: table|nil}
+---@param opts {agent: string, profile: string|nil, title: string|nil, pending_new: boolean|nil, new_session: boolean|nil, icons: boolean|nil, icon_overrides: table|nil}
 ---@param width integer
 ---@return string
 function M.chat_title(opts, width)
@@ -245,13 +245,18 @@ function M.chat_title(opts, width)
     prefix, prefix_width = "", 0
   end
   agent = prefix .. M.truncate(agent, left_budget - prefix_width)
-  local right_budget = width - dw(agent) - (agent ~= "" and 1 or 0)
+  local new_text = ""
+  if opts.new_session then
+    new_text = icons.plus ~= "" and icons.plus or "+"
+  end
+  local new_width = new_text ~= "" and (dw(new_text) + 1) or 0
+  local right_budget = width - dw(agent) - (agent ~= "" and 1 or 0) - new_width
   local suffix = opts.pending_new and ("  " .. (icons.arrow_down ~= "" and icons.arrow_down .. " " or "") .. "new")
     or ""
   if right_budget < dw(suffix) + math.min(title_width, 2) then
     suffix = ""
   end
-  title = M.truncate(title, right_budget - dw(suffix))
+  title = M.truncate(title, math.max(0, right_budget - dw(suffix)))
 
   -- The title bar sits on the transcript's own background, not the statusline
   -- colour: it is the transcript's header, not a separate strip. `AdeNormal`
@@ -261,6 +266,17 @@ function M.chat_title(opts, width)
   local right = title ~= "" and (M.highlight("AdeChatSessionName") .. M.escape(title) .. base) or ""
   if right ~= "" and suffix ~= "" then
     right = right .. M.highlight("AdeStreaming") .. M.escape(suffix) .. base
+  end
+  if new_text ~= "" and width >= dw(agent) + new_width + 1 then
+    local sep = right ~= "" and " " or ""
+    right = right
+      .. base
+      .. sep
+      .. "%@v:lua.AdeNewSession@"
+      .. M.highlight("AdeMuted")
+      .. M.escape(new_text)
+      .. base
+      .. "%T"
   end
   return base .. " " .. left .. "%=" .. right .. " "
 end

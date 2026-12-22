@@ -84,6 +84,8 @@ local function block_signature(block)
     attachments = type(block.attachments) == "table" and #block.attachments or 0,
     locations = type(block.locations) == "table" and #block.locations or 0,
     child_title = type(block.child) == "table" and block.child.title or nil,
+    agent_name = block.agent_name,
+    model_name = block.model_name,
     raw_len = raw_len,
     command_len = command_len,
     diff_len = diff_len,
@@ -121,6 +123,8 @@ local function context(session, view)
     show_thoughts = view.show_thoughts,
     thoughts = view.thoughts,
     diff = view.diff,
+    icon_overrides = view.config.ui.icon_overrides,
+    show_speakers = type(session.agents_used) == "table" and #session.agents_used > 1,
     lazy_syntax = view.config.ui.render and view.config.ui.render.lazy_syntax,
     checkpoint = view.checkpoint,
   }

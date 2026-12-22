@@ -47,6 +47,8 @@ function Prompts.new(opts)
     prune = opts.prune,
     dispatch_queued = opts.dispatch_queued,
     refresh_title = opts.refresh_title,
+    prepare_thread = opts.prepare_thread,
+    client_for = opts.client_for,
     notify = opts.notify,
   }, Prompts)
 end
@@ -75,7 +77,7 @@ function Prompts:send(session, text, attachments, hooks, retrying)
     self.notify("No active session", vim.log.levels.WARN)
     return false
   end
-  local client = self.get_client()
+  local client = (self.client_for and self.client_for(session)) or self.get_client()
   if self.connection() ~= "ready" or not client then
     self.notify("No agent process is running", vim.log.levels.WARN)
     return false
@@ -216,8 +218,56 @@ function Prompts:send(session, text, attachments, hooks, retrying)
         end
       end
     end
+    local send_client = client
+    local send_session_id = session.id
+    local prompt_blocks = blocks
+    local prepared_abort
+    local prepared_for_thread = false
+    if self.prepare_thread and (session.draft_thread or session.thread_id ~= nil) then
+      prepared_for_thread = true
+      local prep_ok, prepared = async.await(function(done)
+        self.prepare_thread(session, blocks, function(ok, value)
+          done(ok, value)
+        end)
+      end)
+      if session.turn ~= turn then
+        if prep_ok and type(prepared) == "table" and prepared.abort then
+          pcall(prepared.abort)
+        end
+        return
+      end
+      if not prep_ok or type(prepared) ~= "table" then
+        task.status = "failed"
+        add_error("prompt failed: " .. tostring(prepared))
+        runtime:finish_turn(session, turn, "error")
+        self.prune()
+        self.on_turn_end(session)
+        self.on_changed()
+        self.on_render(session)
+        return
+      end
+      send_client = prepared.client or client
+      send_session_id = prepared.acp_session_id or session.acp_session_id or session.id
+      prompt_blocks = prepared.prompt_blocks or blocks
+      prepared_abort = prepared.abort
+      task.client = send_client
+      task.client_generation = send_client.generation
+      local ok_check, check_err = pcall(task.check, task)
+      if not ok_check then
+        if prepared_abort then
+          pcall(prepared_abort)
+        end
+        error(check_err, 0)
+      end
+    end
+    if prepared_for_thread and session.turn ~= turn then
+      if prepared_abort then
+        pcall(prepared_abort)
+      end
+      return
+    end
     prompt_sent = true
-    local ok, result = task:call("prompt", session.id, blocks, turn)
+    local ok, result = task:call("prompt", send_session_id, prompt_blocks, turn)
     if not ok and inline_policy then
       inline_policy:clear_inline(hooks.inline.session and hooks.inline.session.id or nil)
     end

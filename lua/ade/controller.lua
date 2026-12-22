@@ -454,7 +454,7 @@ end
 ---Create a new session with the current agent, or target another configured agent.
 ---@param opts {agent?: string, cwd?: string, on_created: (fun(session: table)|nil)|nil, on_failed: (fun(err: string)|nil)|nil}|nil
 function M.new_session(opts)
-  if opts and S.conn.flow and S.conn.flow:new_session_target(opts) then
+  if S.conn.flow and S.conn.flow:new_session_target(opts or {}) then
     return
   end
   opts = opts or {}

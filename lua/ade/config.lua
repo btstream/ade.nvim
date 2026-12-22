@@ -394,6 +394,7 @@ M.defaults = {
           { "attachments", separator = { text = " ", hl = "AdeToolbar" } },
           "model",
           { "thinking", max_width = 12 },
+          { "handoff", max_width = 28 },
           {
             "context",
             cond = function(ctx)
@@ -471,6 +472,7 @@ M.defaults = {
       pick_mode = { n = "m", i = "<M-b>" },
       cycle_mode = "<S-Tab>",
       pick_thinking = { n = "gT", i = "<M-e>" },
+      new_session = "<C-n>",
       pick_session = "L",
       -- Moves the cursor into the pending question/permission card that floats
       -- over the bottom of the chat window.

@@ -1,6 +1,7 @@
 -- Reduce ACP `session/update` payloads into session state.
 local Log = require("ade.log")
 local state = require("ade.session.state")
+local Agents = require("ade.agents")
 
 local M = {}
 
@@ -380,6 +381,9 @@ local function reduce(session, update, tx)
   end
 
   if kind == "user_message_chunk" then
+    if session.suppress_user_echo then
+      return false
+    end
     local text = text_of(update.content)
     if text ~= "" then
       session:user_chunk(text, update.messageId, tx)
@@ -700,6 +704,97 @@ local function reduce(session, update, tx)
     end
     tx:block(block)
     state.append_block_text(block, text_of(update.content))
+    return true
+  end
+
+  if kind == "_ade/thread_turn_start" then
+    local agent = type(update.agent) == "string" and update.agent or session.agent_name
+    local model = update.model
+    local prev_agent = session.turn_agent
+    tx:set(session, "status", "running")
+    if type(agent) == "string" and agent ~= "" then
+      tx:set(session, "agent_name", agent)
+      tx:set(session, "profile", Agents.get(nil, agent))
+      tx:set(session, "model_name", model)
+      tx:set(session, "turn_agent", agent)
+      tx:set(session, "turn_model", model)
+      local used = {}
+      local seen = false
+      for _, name in ipairs(session.agents_used or {}) do
+        used[#used + 1] = name
+        if name == agent then
+          seen = true
+        end
+      end
+      if not seen then
+        used[#used + 1] = agent
+      end
+      tx:set(session, "agents_used", used)
+    end
+    if type(update.thread_id) == "string" then
+      tx:set(session, "thread_id", update.thread_id)
+    end
+    if type(update.turn_no) == "number" then
+      tx:set(session, "thread_turn_seq", update.turn_no)
+    end
+    local handoff = type(update.handoff) == "table" and update.handoff or nil
+    if handoff then
+      tx:set(session, "active_turn_handoff", handoff)
+      tx:set(session, "suppress_user_echo", true)
+    else
+      tx:set(session, "active_turn_handoff", nil)
+      tx:set(session, "suppress_user_echo", false)
+    end
+    if prev_agent ~= nil and type(agent) == "string" and prev_agent ~= agent then
+      local synced
+      if handoff then
+        local to_turn = tonumber(handoff.to_turn) or 0
+        local from_turn = tonumber(handoff.from_turn) or 0
+        synced = math.max(0, to_turn - from_turn + 1)
+      end
+      tx:set(session, "last_switch", { from_agent = prev_agent, to_agent = agent, model = model })
+      session:append({
+        id = state.next_id("switch"),
+        kind = "agent_switch",
+        text = "",
+        agent_name = agent,
+        model_name = model,
+        switch_info = {
+          from_agent = prev_agent,
+          to_agent = agent,
+          model = model,
+          handoff = handoff,
+          synced_turns = synced,
+        },
+        turn_no = update.turn_no,
+      }, tx)
+    end
+    if handoff then
+      session:append({
+        id = state.next_id("handoff"),
+        kind = "handoff",
+        text = "",
+        agent_name = agent,
+        model_name = model,
+        handoff_info = handoff,
+        collapsible = true,
+        expanded = false,
+        turn_no = update.turn_no,
+      }, tx)
+    end
+    return true
+  end
+
+  if kind == "_ade/thread_turn_end" then
+    tx:set(session, "suppress_user_echo", false)
+    tx:set(session, "active_turn_handoff", nil)
+    tx:set(session, "status", "idle")
+    if type(update.turn_no) == "number" and update.turn_no > (session.thread_turn_seq or 0) then
+      tx:set(session, "thread_turn_seq", update.turn_no)
+    end
+    if update.status then
+      tx:set(session, "last_thread_turn_status", update.status)
+    end
     return true
   end
 

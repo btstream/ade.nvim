@@ -961,6 +961,7 @@ function Chat:toggle_current()
     block.kind == "tool"
     or block.kind == "compaction"
     or block.kind == "thought"
+    or block.kind == "handoff"
     or (block.kind == "message" and block.collapsible)
   then
     self.session:toggle(block)

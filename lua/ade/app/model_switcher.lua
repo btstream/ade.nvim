@@ -48,6 +48,7 @@ function M.new(deps)
     refreshing = {},
     updated_agents = {},
     status = nil,
+    pick_callback = nil,
   }, Switcher)
 end
 
@@ -375,6 +376,14 @@ function Switcher:window_closed()
     return
   end
   self.ui = nil
+  local cb = self.pick_callback
+  if cb then
+    vim.schedule(function()
+      if self.pick_callback == cb then
+        self.pick_callback = nil
+      end
+    end)
+  end
   self:release()
 end
 
@@ -389,7 +398,15 @@ end
 
 function Switcher:dispose()
   self.disposed = true
+  self.pick_callback = nil
   self:close_window()
+end
+
+---Open the switcher only to pick a selection for a new conversation.
+---@param cb fun(selection: table)
+function Switcher:pick(cb)
+  self.pick_callback = cb
+  self:open()
 end
 
 function Switcher:open_direct(round)
@@ -669,6 +686,13 @@ function Switcher:confirm(selection)
     thinking = selection.thinking,
     thinking_id = selection.thinking_id,
   }
+  if self.pick_callback then
+    local cb = self.pick_callback
+    self.pick_callback = nil
+    self:close_window()
+    pcall(cb, target)
+    return
+  end
   self:close_window()
   local cfg = self:config() or {}
   local session = self:current_session()

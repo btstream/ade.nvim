@@ -27,6 +27,7 @@ local M = {}
 local FLAT = {
   -- connection store
   client = { "conn", "client" },
+  clients = { "conn", "clients" },
   connection = { "conn", "phase" },
   connection_service = { "conn", "service" },
   events = { "conn", "events" },
@@ -127,6 +128,9 @@ function M.new()
   -- Defaults, written straight into their store.
   local conn, sess = state.conn, state.sess
   conn.phase = "stopped" -- stopped | starting | ready | disconnected
+  -- Warm service-backed clients for shared-thread agent switching, keyed by
+  -- `agent .. "\0" .. cwd`. `conn.client` always points at the active one.
+  conn.clients = {}
   conn.replaying = false
   conn.creating_session = false
   conn.pending_auth_retries = nil

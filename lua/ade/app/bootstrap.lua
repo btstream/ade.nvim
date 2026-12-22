@@ -43,6 +43,7 @@ local ConnectionFlow = require("ade.app.connection_flow")
 local SessionBrowser = require("ade.app.session_browser")
 local ModelSwitcher = require("ade.app.model_switcher")
 local RunningAgents = require("ade.app.running_agents")
+local Threads = require("ade.app.threads")
 
 local M = {}
 
@@ -191,6 +192,7 @@ function M.build(ctx, opts, action)
     pcall(S.conn.client.leave, S.conn.client, true)
     S.conn.client = nil
   end
+  S.conn.clients = {}
   S.sess.current = nil
   S.conn.skip_auto_restore = nil
   S.sess.all = {}
@@ -618,6 +620,34 @@ function M.build(ctx, opts, action)
     end
   end
 
+  local previous_threads = S.view.threads
+  if previous_threads and type(previous_threads.dispose) == "function" then
+    pcall(previous_threads.dispose, previous_threads)
+  end
+  S.view.threads = Threads.new({
+    state = function()
+      return S
+    end,
+    config = cfg,
+    notify = notify,
+    resolve_cwd = ctx.resolve_cwd,
+    activate = activate_session,
+    refresh_chrome = ctx.refresh_chrome,
+    render = function(session)
+      if S.view.chat and S.sess.current == session then
+        S.view.chat:schedule_render()
+      end
+    end,
+    focus_input = function()
+      if S.view.panel and not S.view.panel:is_visible() then
+        pcall(ctx.open)
+      end
+      if S.view.panel then
+        pcall(ctx.focus, "input")
+      end
+    end,
+  })
+
   S.sess.service = Sessions.new({
     config = cfg,
     runtime = function()
@@ -750,6 +780,17 @@ function M.build(ctx, opts, action)
     prune = ctx.prune_sessions,
     dispatch_queued = ctx.dispatch_queued,
     refresh_title = ctx.refresh_session_title,
+    prepare_thread = function(session, blocks, cb)
+      if S.view.threads then
+        S.view.threads:prepare_turn(session, blocks, cb)
+      end
+    end,
+    client_for = function(session)
+      if S.view.threads then
+        return S.view.threads:client_for(session)
+      end
+      return S.conn.client
+    end,
     notify = notify,
   })
   S.view.auth = Auth.new({
@@ -1032,6 +1073,9 @@ function M.build(ctx, opts, action)
     generation = function()
       return ctx.Operations.generation
     end,
+    new_session = function(next_opts)
+      return ctx.new_session(next_opts or {})
+    end,
   })
 
   -- The unified Agent + Model + Thinking switcher (`:Ade model`, `<M-m>`,
@@ -1060,7 +1104,12 @@ function M.build(ctx, opts, action)
     end,
     -- Wave 1 fallback for choosing a model on another agent: reuse the existing
     -- agent switch; Wave 2 plugs the in-chat thread handoff in here.
-    on_switch_agent = function(target)
+    on_switch_agent = function(target, selection)
+      local threads = S.view.threads
+      if threads and type(threads.enabled) == "function" and threads:enabled() then
+        threads:switch_agent(target, selection)
+        return
+      end
       ctx.pick_agent(target)
     end,
   })
@@ -1094,8 +1143,19 @@ function M.build(ctx, opts, action)
         ctx.pick_agent(row.agent)
         return
       end
-      -- Wave 2: jump to the bound thread here; Wave 1 focuses the panel.
       ctx.open()
+    end,
+    open_thread = function(thread_id, row)
+      if S.view.threads and type(S.view.threads.open_thread) == "function" then
+        local cwd = row and row.cwd
+        if type(cwd) == "string" and cwd ~= "" and vim.fn.isdirectory(cwd) == 1 then
+          if vim.fs.normalize(cwd) ~= vim.fs.normalize(vim.fn.getcwd()) then
+            pcall(vim.cmd, "cd " .. vim.fn.fnameescape(cwd))
+          end
+        end
+        S.view.threads:open_thread(thread_id, { cwd = cwd })
+        ctx.open()
+      end
     end,
     open_installer = function()
       ctx.manage_agents()
@@ -1473,7 +1533,7 @@ function M.build(ctx, opts, action)
     if not session then
       return
     end
-    drafts.put(session.cwd, session.id, text, attachments, pastes)
+    drafts.put(session.cwd, key or session.id, text, attachments, pastes)
   end
   S.view.attachments:flush(S.view.input)
 
@@ -1505,10 +1565,16 @@ function M.build(ctx, opts, action)
   })
   S.view.panel:set_views(S.view.chat, S.view.input)
 
+  _G.AdeNewSession = function()
+    ctx.new_session()
+  end
+
   -- Re-attach the active session to the freshly created views.
   if S.sess.current then
-    S.view.chat:set_session(S.sess.current)
-    S.view.input:switch_session(S.sess.current.id, nil, S.sess.current)
+    local current = S.sess.current
+    local draft_key = current.thread_id or current.id
+    S.view.chat:set_session(current)
+    S.view.input:switch_session(draft_key, drafts.get(current.cwd, draft_key), current)
   end
 
   -- Click regions in the winbar only respond when the mouse is enabled. Say so

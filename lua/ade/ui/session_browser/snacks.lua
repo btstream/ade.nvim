@@ -121,6 +121,36 @@ function M.open(view)
         }
       end
     end
+    if state.scope == "all" and type(state.thread_entries) == "table" then
+      for _, entry in ipairs(state.thread_entries) do
+        local agents = type(entry.agents_used) == "table" and entry.agents_used or {}
+        local matches_agent = agent_filter == nil
+        for _, agent in ipairs(agents) do
+          if agent == agent_filter then
+            matches_agent = true
+            break
+          end
+        end
+        if matches_agent then
+          local row = vim.tbl_extend("force", {}, entry)
+          row.agent = #agents > 0 and table.concat(agents, ", ") or "shared"
+          row.sessionId = entry.thread_id
+          row.kind = "thread"
+          items[#items + 1] = {
+            text = table.concat(
+              { row.agent, tostring(entry.cwd or ""), tostring(entry.title or entry.thread_id or "") },
+              " "
+            ),
+            session = row,
+            preview = {
+              text = render_preview(row),
+              ft = "markdown",
+              loc = false,
+            },
+          }
+        end
+      end
+    end
     return items
   end
 
@@ -156,7 +186,8 @@ function M.open(view)
     show_empty = true,
     format = function(item)
       local entry = item.session
-      local current = entry.agent == state.current_agent and entry.sessionId == state.current_id
+      local current = entry.thread_id ~= nil and entry.thread_id == state.current_thread_id
+        or (entry.thread_id == nil and entry.agent == state.current_agent and entry.sessionId == state.current_id)
       local marker = current and (icon_set.arrow_right .. " ") or "  "
       local when_text = model.short_time(entry.updatedAt or entry.createdAt)
       local item_hl = highlights.is_customized(HL.item) and HL.item or nil
@@ -273,6 +304,15 @@ function M.open(view)
           state.on_refresh()
         end
       end,
+
+      ade_new = function()
+        if busy then
+          return
+        end
+        if type(state.on_new) == "function" then
+          state.on_new()
+        end
+      end,
     },
     on_close = function()
       if type(state.on_close) == "function" then
@@ -287,6 +327,7 @@ function M.open(view)
           ["<Tab>"] = { "ade_scope", mode = { "n", "i" }, desc = "Next scope" },
           ["<S-Tab>"] = { "ade_agent", mode = { "n", "i" }, desc = "Agent filter" },
           ["<C-r>"] = { "ade_refresh", mode = { "n", "i" }, desc = "Refresh" },
+          ["<C-n>"] = { "ade_new", mode = { "n", "i" }, desc = "New conversation" },
         },
       },
       list = {
@@ -295,6 +336,8 @@ function M.open(view)
           ["<Tab>"] = { "ade_scope", desc = "Next scope" },
           ["<S-Tab>"] = { "ade_agent", desc = "Agent filter" },
           ["<C-r>"] = { "ade_refresh", desc = "Refresh" },
+          ["<C-n>"] = { "ade_new", desc = "New conversation" },
+          ["n"] = { "ade_new", desc = "New conversation" },
         },
       },
     },

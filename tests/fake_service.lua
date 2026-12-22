@@ -60,7 +60,8 @@ Server.__index = Server
 ---  session_delete_hold?: boolean, session_can_delete?: boolean,
 ---  session_reload_unsupported?: boolean|table<string, boolean>,
 ---  team_answer_error?: table,
----  session_teams_default?: boolean, session_injected_default?: boolean}|nil
+---  session_teams_default?: boolean, session_injected_default?: boolean,
+---  threads?: table, models?: table, models_errors?: table}|nil
 ---@return FakeService
 function M.new(opts)
   opts = opts or {}
@@ -230,6 +231,18 @@ function M.new(opts)
     session_refreshes = {},
     held_session_refreshes = {},
     session_updates = {},
+    -- PROTOCOL.md 22/23: shared threads and model catalog.
+    threads = vim.deepcopy(opts.threads or {}),
+    model_catalog = vim.deepcopy(opts.models or {}),
+    model_errors = opts.models_errors or {},
+    models_refreshes = {},
+    thread_creates = {},
+    thread_binds = {},
+    thread_prepares = {},
+    thread_selects = {},
+    thread_promotes = {},
+    thread_seq = 0,
+    thread_handoff = opts.thread_handoff,
     -- PROTOCOL.md 21.8: delete success is the default; each error path has a
     -- switch, and a held reply lets a test observe the in-flight state.
     session_delete_error = opts.session_delete_error,
@@ -1276,6 +1289,229 @@ function Server:dispatch(message, client)
       vim.schedule(finish)
     end
     return nil
+  end
+  if method == "models.cached" then
+    local agents = self.model_catalog or {}
+    if next(agents) == nil then
+      agents = vim.empty_dict()
+    end
+    return { jsonrpc = "2.0", id = ident, result = { agents = vim.deepcopy(agents) } }
+  end
+  if method == "models.refresh" then
+    self.models_refreshes[#self.models_refreshes + 1] = vim.deepcopy(params)
+    local agents = type(params.agents) == "table" and params.agents or {}
+    local results = {}
+    for _, spec in ipairs(agents) do
+      local agent = type(spec) == "table" and spec.agent or nil
+      if agent then
+        local err = self.model_errors[agent]
+        local entry = self.model_catalog[agent]
+        if err then
+          results[agent] = { ok = false, error = err }
+          vim.defer_fn(function()
+            self:emit(client, "models.updated", { agent = agent, error = err })
+          end, 5)
+        elseif entry then
+          results[agent] = { ok = true }
+          vim.defer_fn(function()
+            self:emit(client, "models.updated", { agent = agent, entry = vim.deepcopy(entry) })
+          end, 5)
+        else
+          results[agent] = { ok = true }
+        end
+      end
+    end
+    return { jsonrpc = "2.0", id = ident, result = { agents = results } }
+  end
+  if method == "thread.create" then
+    self.thread_creates[#self.thread_creates + 1] = vim.deepcopy(params)
+    self.thread_seq = self.thread_seq + 1
+    local id = params.thread_id or ("th_" .. self.thread_seq)
+    local now = math.floor(vim.uv.gettimeofday() * 1000)
+    local thread = {
+      thread_id = id,
+      cwd = params.cwd,
+      title = params.title,
+      active_agent = params.agent,
+      active_model = params.model,
+      active_thinking = params.thinking,
+      active_mode = params.mode,
+      turn_seq = 0,
+      running_turn = nil,
+      agents_used = {},
+      created_at = now,
+      updated_at = now,
+    }
+    self.threads[id] = { thread = thread, bindings = {}, events = {}, last_seq = 0 }
+    return { jsonrpc = "2.0", id = ident, result = { thread = vim.deepcopy(thread), bindings = vim.empty_dict() } }
+  end
+  if method == "thread.list" then
+    local list = {}
+    for _, record in pairs(self.threads) do
+      if not params.cwd or record.thread.cwd == params.cwd then
+        list[#list + 1] = vim.deepcopy(record.thread)
+      end
+    end
+    table.sort(list, function(a, b)
+      if a.updated_at == b.updated_at then
+        return tostring(a.thread_id) < tostring(b.thread_id)
+      end
+      return (a.updated_at or 0) > (b.updated_at or 0)
+    end)
+    return { jsonrpc = "2.0", id = ident, result = { threads = list } }
+  end
+  if method == "thread.open" then
+    local record = self.threads[params.thread_id]
+    if not record then
+      return error_reply(ident, -32080, "unknown thread_id")
+    end
+    return {
+      jsonrpc = "2.0",
+      id = ident,
+      result = {
+        thread = vim.deepcopy(record.thread),
+        bindings = vim.deepcopy(record.bindings),
+        events = vim.deepcopy(record.events or {}),
+        last_seq = record.last_seq or 0,
+      },
+    }
+  end
+  if method == "thread.close" then
+    return { jsonrpc = "2.0", id = ident, result = {} }
+  end
+  if method == "thread.select_target" then
+    self.thread_selects[#self.thread_selects + 1] = vim.deepcopy(params)
+    local record = self.threads[params.thread_id]
+    if not record then
+      return error_reply(ident, -32080, "unknown thread_id")
+    end
+    if record.thread.running_turn ~= nil then
+      return error_reply(ident, -32082, "turn currently running")
+    end
+    local thread = record.thread
+    thread.active_agent = params.agent
+    if params.model ~= nil then
+      thread.active_model = params.model
+    end
+    if params.thinking ~= nil then
+      thread.active_thinking = params.thinking
+    end
+    if params.mode ~= nil then
+      thread.active_mode = params.mode
+    end
+    thread.updated_at = math.floor(vim.uv.gettimeofday() * 1000)
+    local binding = record.bindings[params.agent]
+    local pending
+    if thread.turn_seq > 0 then
+      local synced = binding and binding.last_synced_turn or 0
+      if synced < thread.turn_seq then
+        pending = { from_turn = synced + 1, to_turn = thread.turn_seq, turn_count = thread.turn_seq - synced }
+      end
+    end
+    return {
+      jsonrpc = "2.0",
+      id = ident,
+      result = {
+        thread = vim.deepcopy(thread),
+        binding = binding and vim.deepcopy(binding) or nil,
+        pending_handoff = pending,
+      },
+    }
+  end
+  if method == "thread.bind_session" then
+    self.thread_binds[#self.thread_binds + 1] = vim.deepcopy(params)
+    local record = self.threads[params.thread_id]
+    if not record then
+      return error_reply(ident, -32080, "unknown thread_id")
+    end
+    local previous = record.bindings[params.agent]
+    local sync = previous and previous.last_synced_turn or 0
+    if params.reset_sync or not previous or previous.acp_session_id ~= params.acp_session_id then
+      sync = 0
+    end
+    local binding = {
+      agent = params.agent,
+      acp_session_id = params.acp_session_id,
+      last_synced_turn = sync,
+      updated_at = math.floor(vim.uv.gettimeofday() * 1000),
+    }
+    record.bindings[params.agent] = binding
+    return { jsonrpc = "2.0", id = ident, result = { binding = vim.deepcopy(binding) } }
+  end
+  if method == "thread.prepare_turn" then
+    self.thread_prepares[#self.thread_prepares + 1] = vim.deepcopy(params)
+    local record = self.threads[params.thread_id]
+    if not record then
+      return error_reply(ident, -32080, "unknown thread_id")
+    end
+    local turn_no = record.thread.turn_seq + 1
+    local handoff = nil
+    if self.thread_handoff then
+      handoff = vim.deepcopy(self.thread_handoff)
+    end
+    return {
+      jsonrpc = "2.0",
+      id = ident,
+      result = {
+        turn_no = turn_no,
+        prompt_blocks = vim.deepcopy(params.user_blocks or {}),
+        handoff = handoff,
+      },
+    }
+  end
+  if method == "thread.abort_prepared" then
+    return { jsonrpc = "2.0", id = ident, result = {} }
+  end
+  if method == "thread.promote" then
+    self.thread_promotes[#self.thread_promotes + 1] = vim.deepcopy(params)
+    self.thread_seq = self.thread_seq + 1
+    local id = "th_" .. self.thread_seq
+    local now = math.floor(vim.uv.gettimeofday() * 1000)
+    local turn_seq = type(params.seed_turns) == "table" and #params.seed_turns or 0
+    local thread = {
+      thread_id = id,
+      cwd = params.cwd,
+      title = params.title,
+      active_agent = params.agent,
+      active_model = params.model,
+      turn_seq = turn_seq,
+      running_turn = nil,
+      agents_used = { params.agent },
+      created_at = now,
+      updated_at = now,
+    }
+    local binding = {
+      agent = params.agent,
+      acp_session_id = params.acp_session_id,
+      last_synced_turn = turn_seq,
+      updated_at = now,
+    }
+    self.threads[id] = {
+      thread = thread,
+      bindings = { [params.agent] = binding },
+      events = {},
+      last_seq = 0,
+    }
+    return {
+      jsonrpc = "2.0",
+      id = ident,
+      result = { thread = vim.deepcopy(thread), bindings = vim.deepcopy(self.threads[id].bindings) },
+    }
+  end
+  if method == "thread.rename" then
+    local record = self.threads[params.thread_id]
+    if not record then
+      return error_reply(ident, -32080, "unknown thread_id")
+    end
+    record.thread.title = params.title
+    return { jsonrpc = "2.0", id = ident, result = { thread = vim.deepcopy(record.thread) } }
+  end
+  if method == "thread.delete" then
+    if not self.threads[params.thread_id] then
+      return error_reply(ident, -32080, "unknown thread_id")
+    end
+    self.threads[params.thread_id] = nil
+    return { jsonrpc = "2.0", id = ident, result = {} }
   end
   if method == "agent.attach" then
     -- Spawning the fake agent runs `jobstart`, which is forbidden in libuv's

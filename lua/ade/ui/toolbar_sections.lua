@@ -20,6 +20,20 @@ local components = {
   thinking = function(_, info)
     return info.thinking, "AdeMuted", "AdePickThinking"
   end,
+  handoff = function(_, info)
+    local handoff = info.handoff
+    if type(handoff) ~= "table" then
+      return nil
+    end
+    local turns = tonumber(handoff.turn_count)
+    if not turns then
+      local from = tonumber(handoff.from_turn)
+      local to = tonumber(handoff.to_turn)
+      turns = from and to and math.max(0, to - from + 1) or 0
+    end
+    local agent = info.handoff_agent or info.agent or "agent"
+    return string.format("⇄ %s · sync %d turns", tostring(agent), turns), "AdeMuted"
+  end,
   status = function(t, info, ic)
     local status = info.waiting and "waiting" or info.status
     if status ~= "waiting" and status ~= "running" and status ~= "cancelling" then
@@ -58,7 +72,15 @@ local components = {
 }
 M.components = components
 
-local priorities = { status = 100, mode = 90, model = 80, thinking = 60, queue = 50, attachments = 20 }
+local priorities = {
+  status = 100,
+  mode = 90,
+  model = 80,
+  thinking = 60,
+  handoff = 55,
+  queue = 50,
+  attachments = 20,
+}
 
 local function plain(value)
   return (type(value) == "string" or type(value) == "number") and tostring(value):gsub("%c", " ") or ""

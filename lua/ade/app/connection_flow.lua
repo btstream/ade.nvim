@@ -168,11 +168,20 @@ end
 ---@param opts {agent?: string, cwd?: string}|nil
 ---@return boolean handled
 function M:new_session_target(opts)
+  local S = self:state()
+  local cfg = S.config
+  local threads = S.view and S.view.threads
+  if threads and type(threads.enabled) == "function" and threads:enabled() then
+    if type(opts) ~= "table" then
+      opts = {}
+    end
+    if threads:new_draft(opts) then
+      return true
+    end
+  end
   if type(opts) ~= "table" then
     return false
   end
-  local S = self:state()
-  local cfg = S.config
   local agent = type(opts.agent) == "string" and opts.agent ~= "" and opts.agent or nil
   if not agent or (cfg and agent == cfg.agent) then
     return false

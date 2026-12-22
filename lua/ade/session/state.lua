@@ -31,6 +31,10 @@ local memory = require("ade.session.memory")
 ---@field terminal_signal string|nil
 ---@field terminal_cwd string|nil
 ---@field terminal_command string|nil
+---@field agent_name string|nil speaker attribution for multi-agent threads
+---@field model_name string|nil model attribution for multi-agent threads
+---@field handoff_info table|nil handoff metadata for a collapsible handoff block
+---@field switch_info table|nil speaker switch metadata for an agent_switch rule
 
 local counter = 0
 
@@ -149,6 +153,11 @@ end
 ---@field pending_user AdeBlock|nil
 ---@field last_error string|nil
 ---@field historical boolean|nil replayed from history, not a live session
+---@field agent_name string|nil speaking/selected agent for shared threads
+---@field model_name string|nil current model for shared threads
+---@field turn_agent string|nil agent that spoke in the last/current turn
+---@field turn_model string|nil model of the last/current turn
+---@field agents_used string[] ordered agents that spoke in this session
 
 local Session = {}
 Session.__index = Session
@@ -178,6 +187,22 @@ function M.new(id, cwd, limits)
     turn = 0,
     pending_user = nil,
     dirty = false,
+    thread_id = nil,
+    draft_thread = false,
+    thread_turn_seq = 0,
+    thread_bindings = nil,
+    acp_session_id = nil,
+    instance = nil,
+    desired_model = nil,
+    desired_thinking = nil,
+    desired_mode = nil,
+    pending_handoff = nil,
+    active_turn_handoff = nil,
+    suppress_user_echo = false,
+    agents_used = {},
+    turn_agent = nil,
+    turn_model = nil,
+    last_synced_turn = 0,
     thoughts = require("ade.config").defaults.ui.thoughts,
     limits = limits or require("ade.config").defaults.memory,
     bytes = 0,
@@ -204,6 +229,21 @@ end
 
 function Session:append(block, tx)
   self:finish_thought(nil, tx)
+  if
+    block.agent_name == nil
+    and self.turn_agent ~= nil
+    and (
+      block.kind == "agent"
+      or block.kind == "thought"
+      or block.kind == "tool"
+      or block.kind == "plan"
+      or block.kind == "handoff"
+      or block.kind == "agent_switch"
+    )
+  then
+    block.agent_name = self.turn_agent
+    block.model_name = self.turn_model
+  end
   if block.kind == "thought" and block.status == "streaming" then
     set(tx, self, "active_thought", block)
   end
@@ -547,6 +587,8 @@ function Session:finish_turn(stop_reason)
   self.status = "idle"
   self.pending_user = nil
   self.stop_reason = stop_reason
+  self.active_turn_handoff = nil
+  self.suppress_user_echo = false
 end
 
 ---Human explanation for a stop reason that ended the turn early.

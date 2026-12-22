@@ -114,8 +114,9 @@ function M:select_session(session, opts)
   end
   if S.view.input then
     local drafts = require("ade.storage.drafts")
-    local restored = session and drafts.get(session.cwd, session.id) or nil
-    S.view.input:switch_session(session and session.id or nil, restored, session)
+    local draft_key = session and (session.thread_id or session.id) or nil
+    local restored = session and drafts.get(session.cwd, draft_key) or nil
+    S.view.input:switch_session(draft_key, restored, session)
   end
   self.deps.refresh_chrome()
   self.deps.prune_sessions()
@@ -284,6 +285,7 @@ function M:install_input_keymaps()
     paste_epoch = function()
       return S.view.input.draft_epoch
     end,
+    on_new_session = actions.new_session,
     on_pick_session = actions.pick_session,
     on_focus_choice = function()
       if S.view.choices then

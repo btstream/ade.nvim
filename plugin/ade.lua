@@ -99,6 +99,11 @@ local function complete(arglead, cmdline)
       local current = ok and (config.current or config.defaults) or {}
       candidates = vim.tbl_keys(current.agents or {})
       table.sort(candidates)
+    elseif sub == "new" or sub == "new!" then
+      local ok, config = pcall(require, "ade.config")
+      local current = ok and (config.current or config.defaults) or {}
+      candidates = vim.tbl_keys(current.agents or {})
+      table.sort(candidates)
     elseif sub == "agents" then
       candidates = { "install" }
     elseif sub == "service" then
@@ -169,8 +174,15 @@ local function setup()
         ade.hide()
       elseif sub == "toggle" then
         ade.toggle()
-      elseif sub == "new" then
-        ade.new_session()
+      elseif sub == "new" or sub == "new!" then
+        local opts = {}
+        if rest ~= "" then
+          opts.agent = rest
+        end
+        if sub == "new!" or args.bang == true then
+          opts.pick = true
+        end
+        ade.new_session(opts)
       elseif sub == "stop" or sub == "cancel" then
         ade.cancel()
       elseif sub == "sessions" then

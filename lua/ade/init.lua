@@ -168,8 +168,10 @@ function M.focus(which)
   ensure().focus(which or "input")
 end
 
-function M.new_session()
-  ensure().new_session()
+---Start a new conversation (`:Ade new [agent]`, `:Ade new!`).
+---@param opts {agent?: string, pick?: boolean}|nil
+function M.new_session(opts)
+  ensure().new_session(opts)
 end
 
 ---Log in with whatever method the agent offered.

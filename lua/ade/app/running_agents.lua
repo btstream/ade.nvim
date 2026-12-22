@@ -575,6 +575,10 @@ function RunningAgents:focus_row(row)
     return
   end
   self:close_window()
+  if type(row.threads) == "table" and row.threads[1] and type(self.deps.open_thread) == "function" then
+    pcall(self.deps.open_thread, row.threads[1], row)
+    return
+  end
   if type(self.deps.focus) == "function" then
     pcall(self.deps.focus, row)
   end

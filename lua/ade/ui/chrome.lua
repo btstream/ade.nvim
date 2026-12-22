@@ -155,6 +155,8 @@ function Chrome:composer_bar(win)
     mode_plan = mode_plan,
     model = model,
     thinking = thinking,
+    handoff = session and session.pending_handoff or nil,
+    handoff_agent = session and session.agent_name or nil,
     status = session and session.status or "idle",
     waiting = waiting,
     queued = session and #session.queue or 0,
@@ -236,6 +238,7 @@ function Chrome:chat_bar(win)
     profile = profile.name,
     title = team and team.title or self.session_label(session),
     pending_new = chat and chat.pending_new or false,
+    new_session = true,
   }, vim.api.nvim_win_get_width(win))
 end
 

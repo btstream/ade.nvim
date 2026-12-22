@@ -594,6 +594,9 @@ function Client:install_handlers()
     })
   end)
   self:on_agent_notification("session/update", function(params)
+    if self.suppress_replay_updates then
+      return
+    end
     self:emit("session_update", params)
   end)
   self:on_agent_notification("elicitation/complete", function(params)
@@ -772,13 +775,19 @@ end
 ---Load an existing session (replays history through session/update).
 ---@param session_id string
 ---@param cwd string
+---@param extra_mcp table[]|nil
+---@param opts {silent_recovery?: boolean}|nil
 ---@return boolean ok, any value
-function Client:load_session(session_id, cwd, extra_mcp)
-  return self:request("session/load", {
+function Client:load_session(session_id, cwd, extra_mcp, opts)
+  local params = {
     sessionId = session_id,
     cwd = cwd,
     mcpServers = self:mcp_servers(extra_mcp),
-  }, request_timeout(self, "session_load", REQUEST_TIMEOUT), true)
+  }
+  if type(opts) == "table" and opts.silent_recovery == true then
+    params.silent_recovery = true
+  end
+  return self:request("session/load", params, request_timeout(self, "session_load", REQUEST_TIMEOUT), true)
 end
 
 ---Resume an existing session without replaying its history.

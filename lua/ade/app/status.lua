@@ -42,6 +42,8 @@ function M:status()
     waiting_permission = self:waiting_permission(session),
     queued = session and #session.queue or 0,
     agent = S.config and S.config.agent or nil,
+    session_agent = session and session.agent_name or nil,
+    pending_handoff = session and session.pending_handoff or nil,
     model = model_label,
     mode = mode_label,
     session_id = session and session.id or nil,
