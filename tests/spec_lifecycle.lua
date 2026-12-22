@@ -350,7 +350,7 @@ return function(t)
               },
             },
           })
-          controller.pick_model()
+          s.view.options:pick_model()
           controller.disconnect()
           local calls = 0
           client.set_config_option = function()

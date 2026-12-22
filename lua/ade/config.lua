@@ -111,7 +111,7 @@ M.defaults = {
     -- Bytes of npm output kept per install for the log view.
     max_log_bytes = 1024 * 1024,
     -- Ask before installing/removing. Off by default: like Mason, pressing
-    -- `i` in `:Ade agents` (or running `:Ade install`) is the decision.
+    -- `i` in `:Ade agents install` (or running `:Ade install`) is the decision.
     confirm = false,
     -- Agents to install in the background after setup when missing, e.g.
     -- { "claude", "pi" }. Empty: nothing is downloaded unless asked.

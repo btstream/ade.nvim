@@ -1325,6 +1325,8 @@ function Server:dispatch(message, client)
         turns_running = instance.turns_running or 0,
         pending_requests = #(instance.pending or {}),
         sessions = #(instance.sessions or {}),
+        threads = vim.deepcopy(instance.threads or {}),
+        team = instance.team or nil,
         log_bytes = instance.log_bytes or 0,
       }
     end

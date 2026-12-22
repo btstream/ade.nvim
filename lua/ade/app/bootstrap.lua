@@ -41,6 +41,8 @@ local Restore = require("ade.app.restore")
 local Reconnector = require("ade.app.reconnector")
 local ConnectionFlow = require("ade.app.connection_flow")
 local SessionBrowser = require("ade.app.session_browser")
+local ModelSwitcher = require("ade.app.model_switcher")
+local RunningAgents = require("ade.app.running_agents")
 
 local M = {}
 
@@ -923,7 +925,8 @@ function M.build(ctx, opts, action)
         and S.view.agent_manager_service
         and S.view.agent_manager_service:store():state(id).status == "not_installed"
       then
-        message = message .. string.format(" — install it with :Ade install %s (or press i in :Ade agents)", id)
+        message = message
+          .. string.format(" — install it with :Ade install %s (or press i in :Ade agents install)", id)
       end
       notify("failed to start agent: " .. message, vim.log.levels.ERROR)
     end,
@@ -950,7 +953,7 @@ function M.build(ctx, opts, action)
   S.conn.creating_session = false
 
   -- The manager service and its window. The window is created lazily on first
-  -- open, so a user who never runs `:Ade agents` pays nothing for it.
+  -- open, so a user who never runs `:Ade agents install` pays nothing for it.
   local manager_presenter = require("ade.app.presenter")
   local previous_service = S.view.agent_manager_service
   S.view.agent_manager_service = AgentManager.new({
@@ -1028,6 +1031,85 @@ function M.build(ctx, opts, action)
     catalog = S.sess.catalog,
     generation = function()
       return ctx.Operations.generation
+    end,
+  })
+
+  -- The unified Agent + Model + Thinking switcher (`:Ade model`, `<M-m>`,
+  -- toolbar click). A replaced switcher must drop its `models.updated`
+  -- listener and its in-flight refresh callbacks.
+  local previous_model_switcher = S.view.model_switcher
+  if previous_model_switcher and type(previous_model_switcher.dispose) == "function" then
+    pcall(previous_model_switcher.dispose, previous_model_switcher)
+  end
+  S.view.model_switcher = ModelSwitcher.new({
+    state = function()
+      return S
+    end,
+    config = cfg,
+    notify = notify,
+    presenter = manager_presenter,
+    resolve_cwd = ctx.resolve_cwd,
+    options = function()
+      return S.view.options
+    end,
+    client = function()
+      return S.conn.client
+    end,
+    generation = function()
+      return ctx.Operations.generation
+    end,
+    -- Wave 1 fallback for choosing a model on another agent: reuse the existing
+    -- agent switch; Wave 2 plugs the in-chat thread handoff in here.
+    on_switch_agent = function(target)
+      ctx.pick_agent(target)
+    end,
+  })
+
+  -- The Running Agents live dashboard (`:Ade agents`).
+  local previous_running_agents = S.view.running_agents
+  if previous_running_agents and type(previous_running_agents.dispose) == "function" then
+    pcall(previous_running_agents.dispose, previous_running_agents)
+  end
+  S.view.running_agents = RunningAgents.new({
+    state = function()
+      return S
+    end,
+    config = cfg,
+    notify = notify,
+    presenter = manager_presenter,
+    resolve_cwd = ctx.resolve_cwd,
+    new_session = function(opts)
+      return ctx.new_session(opts)
+    end,
+    focus = function(row)
+      local current_agent = S.config and S.config.agent
+      if
+        row
+        and type(row.agent) == "string"
+        and row.agent ~= current_agent
+        and S.config
+        and S.config.agents
+        and S.config.agents[row.agent]
+      then
+        ctx.pick_agent(row.agent)
+        return
+      end
+      -- Wave 2: jump to the bound thread here; Wave 1 focuses the panel.
+      ctx.open()
+    end,
+    open_installer = function()
+      ctx.manage_agents()
+    end,
+    stop_local = function(_, force)
+      local client = S.conn.client
+      if not client then
+        return
+      end
+      if force then
+        pcall(client.shutdown, client, true)
+      else
+        ctx.disconnect()
+      end
     end,
   })
 
