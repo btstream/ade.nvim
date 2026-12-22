@@ -295,6 +295,9 @@ M.defaults = {
     wrap = true,
     -- Number of recent user messages the composer can recall. 0 disables it.
     input_history_limit = 50,
+    -- Number of recently selected models shown at the top of the model picker.
+    -- 0 disables the Recent section.
+    recent_models = 5,
     paste_preview = {
       enabled = true,
       min_lines = 4,
@@ -1122,6 +1125,10 @@ function M.validate(cfg, raw)
   check_number(cfg.ui.input_history_limit, 0, 10000, "ui.input_history_limit")
   if cfg.ui.input_history_limit % 1 ~= 0 then
     fail("ui.input_history_limit must be an integer")
+  end
+  check_number(cfg.ui.recent_models, 0, 100, "ui.recent_models")
+  if cfg.ui.recent_models % 1 ~= 0 then
+    fail("ui.recent_models must be an integer")
   end
   local paste = cfg.ui.paste_preview
   if type(paste) ~= "table" or type(paste.enabled) ~= "boolean" then

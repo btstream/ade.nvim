@@ -265,6 +265,110 @@ return function(t)
       t.eq("github-copilot/three", calls[1].value)
     end)
 
+    t.it("shows recently selected models in a Recent group at the top while keeping provider groups", function()
+      local recent_models = require("ade.storage.recent_models")
+      local original_dir = recent_models.dir
+      local dir = string.format("/tmp/opencode/ade-recent-ctrl-%d-%d", vim.uv.os_getpid(), math.random(1, 1000000))
+      recent_models.dir = function()
+        return dir
+      end
+      t.cleanup(function()
+        recent_models.dir = original_dir
+        pcall(vim.fn.delete, dir, "rf")
+      end)
+
+      local session, calls = state.new("s", "/tmp"), {}
+      session.agent_name = "opencode"
+      session:configure({
+        configOptions = {
+          {
+            id = "model",
+            category = "model",
+            type = "select",
+            currentValue = "one",
+            options = {
+              { value = "one", name = "github-copilot/One" },
+              { group = "anthropic", name = "Anthropic", options = { { value = "two", name = "Two" } } },
+              { value = "github-copilot/three", name = "Three" },
+              { group = "github-copilot", name = "GitHub Copilot", options = { { value = "four", name = "Four" } } },
+              { value = "unknown", name = "Unknown" },
+            },
+          },
+        },
+      })
+      local recent_limit = 5
+      local fail_write = false
+      local options = stub_options(session, calls)
+      options.config = function()
+        return { agent = "opencode", ui = { icons = false, recent_models = recent_limit } }
+      end
+      local raw_client = options.get_client()
+      local raw_set = raw_client.set_config_option
+      raw_client.set_config_option = function(self, session_id, config_id, value)
+        if fail_write then
+          return false, { message = "quota exceeded" }
+        end
+        return raw_set(self, session_id, config_id, value)
+      end
+
+      -- No recent history yet: no Recent items.
+      local first = capture(function()
+        options:pick_model()
+      end)
+      t.eq(
+        { "one", "github-copilot/three", "four", "two", "unknown" },
+        vim.tbl_map(function(i)
+          return i.value
+        end, first.items)
+      )
+
+      -- Failed model switch must not record into Recent.
+      fail_write = true
+      first.on_choice("two")
+      t.eq({}, recent_models.get("opencode", 5))
+      fail_write = false
+
+      -- Successful switches record in MRU order.
+      first.on_choice("two")
+      first.on_choice("unknown")
+      first.on_choice("github-copilot/three")
+
+      -- Also inject a stale model ID that is no longer offered by the agent.
+      recent_models.record("opencode", "removed/model", 5)
+
+      local second = capture(function()
+        options:pick_model()
+      end)
+      local ids = vim.tbl_map(function(i)
+        return i.value
+      end, second.items)
+      -- Top 3 are valid recent models (stale one filtered out), followed by full provider groups.
+      t.eq({ "github-copilot/three", "unknown", "two", "one", "github-copilot/three", "four", "two", "unknown" }, ids)
+      t.truthy(second.items[1].label:find("Recent /", 1, true), second.items[1].label)
+      t.truthy(second.items[1].label:find("GitHub Copilot / Three", 1, true), second.items[1].label)
+      t.truthy(second.items[2].label:find("Recent /", 1, true), second.items[2].label)
+      t.truthy(second.items[2].label:find("Unknown", 1, true), second.items[2].label)
+      t.falsy(second.items[2].label:find("Other /", 1, true), second.items[2].label)
+      t.truthy(second.items[3].label:find("Recent /", 1, true), second.items[3].label)
+      t.truthy(second.items[3].label:find("Anthropic / Two", 1, true), second.items[3].label)
+
+      -- Selecting from Recent still sends the original model ID.
+      second.on_choice(second.items[3].value)
+      t.eq("two", calls[#calls].value)
+
+      -- ui.recent_models = 0 hides the Recent section.
+      recent_limit = 0
+      local disabled = capture(function()
+        options:pick_model()
+      end)
+      t.eq(
+        { "one", "github-copilot/three", "four", "two", "unknown" },
+        vim.tbl_map(function(i)
+          return i.value
+        end, disabled.items)
+      )
+    end)
+
     t.it("switches pi thinking levels through set_config_option", function()
       local S = setup("pi")
       t.truthy(S.sess.current.controls.model)

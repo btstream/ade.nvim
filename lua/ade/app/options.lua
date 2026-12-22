@@ -6,7 +6,18 @@
 -- `session/set_config_option` for config options.
 local presenter = require("ade.app.presenter")
 local controls_mod = require("ade.session.controls")
+local recent_models = require("ade.storage.recent_models")
 local Icons = require("ade.ui.icons")
+
+---@param cfg table|nil
+---@return integer
+local function recent_model_limit(cfg)
+  local ui = type(cfg) == "table" and cfg.ui
+  if type(ui) == "table" and type(ui.recent_models) == "number" then
+    return ui.recent_models
+  end
+  return recent_models.DEFAULT_LIMIT
+end
 
 local Options = {}
 Options.__index = Options
@@ -174,6 +185,8 @@ function Options:write(control, value, change, session, on_finally)
       pcall(change.cb, ok, err)
     end
   end
+  local is_model = (session.controls and control == session.controls.model)
+    or (type(control.option) == "table" and control.option.category == "model")
   self.run("control:" .. session.id, change.client, session, function(task)
     local ok, result
     if control.source == "modes" then
@@ -202,6 +215,11 @@ function Options:write(control, value, change, session, on_finally)
         control.option.currentValue = value
       end
       session:refresh_controls()
+    end
+    if is_model and not change.unattended and type(value) == "string" and value ~= "" then
+      local cfg = self.config()
+      local agent_name = session.agent_name or (type(cfg) == "table" and cfg.agent) or nil
+      recent_models.record(agent_name, value, recent_model_limit(cfg))
     end
     session._toolbar_labels = nil
     self.on_changed()
@@ -272,6 +290,7 @@ function Options:pick_control(control, title, client, generation, session)
   local items = {}
   local is_model = session.controls and control == session.controls.model
   local groups, order, ungrouped = {}, {}, {}
+  local by_value = {}
   for _, entry in ipairs(control.options or {}) do
     local marked = entry.value == control.current and ic.check_circle or ic.tool_pending
     local name = entry.name or tostring(entry.value)
@@ -287,6 +306,7 @@ function Options:pick_control(control, title, client, generation, session)
       )
     end
     local bucket = items
+    local group_ref
     if is_model then
       local id, label, explicit
       id, label, name, explicit = model_group(control, entry)
@@ -299,18 +319,44 @@ function Options:pick_control(control, title, client, generation, session)
         if explicit then
           groups[key].name = label
         end
+        group_ref = groups[key]
         bucket = groups[key].items
       else
         bucket = ungrouped
       end
     end
+    local marked_prefix = marked ~= "" and (marked .. " ") or ""
     bucket[#bucket + 1] = {
-      label = (marked ~= "" and marked .. " " or "") .. (mode_icon and mode_icon .. " " or "") .. name,
+      label = marked_prefix .. (mode_icon and mode_icon .. " " or "") .. name,
       description = entry.description,
       value = entry.value,
     }
+    if is_model and entry.value ~= nil and by_value[entry.value] == nil then
+      by_value[entry.value] = {
+        marked_prefix = marked_prefix,
+        name = name,
+        description = entry.description,
+        value = entry.value,
+        group = group_ref,
+      }
+    end
   end
   if is_model then
+    local limit = recent_model_limit(cfg)
+    if limit > 0 then
+      local agent_name = session.agent_name or (type(cfg) == "table" and cfg.agent) or nil
+      for _, recent_id in ipairs(recent_models.get(agent_name, limit)) do
+        local info = by_value[recent_id]
+        if info then
+          local suffix = info.group and (info.group.name .. " / " .. info.name) or info.name
+          items[#items + 1] = {
+            label = "Recent / " .. info.marked_prefix .. suffix,
+            description = info.description,
+            value = info.value,
+          }
+        end
+      end
+    end
     for _, group in ipairs(order) do
       for _, item in ipairs(group.items) do
         item.label = group.name .. " / " .. item.label

@@ -37,6 +37,11 @@ local last_sessions_dir, case_index = last_sessions.dir(), 1
 last_sessions.dir = function()
   return last_sessions_dir .. "/" .. case_index
 end
+local recent_models = require("ade.storage.recent_models")
+local recent_models_dir = recent_models.dir()
+recent_models.dir = function()
+  return recent_models_dir .. "/" .. case_index
+end
 local setup_calls, torn_down = 0, 0
 local raw_setup = controller.setup
 controller.setup = function(...)
@@ -90,6 +95,7 @@ require("tests.spec_auth_flow")(t)
 require("tests.spec_auth_retry")(t)
 require("tests.spec_controls")(t)
 require("tests.spec_controls_flow")(t)
+require("tests.spec_recent_models")(t)
 require("tests.spec_close_agent")(t)
 require("tests.spec_presentation")(t)
 require("tests.spec_inline_safety")(t)

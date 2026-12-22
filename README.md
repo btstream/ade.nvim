@@ -1194,6 +1194,7 @@ require("ade").setup({
     wrap = true,
     picker = "vim",       -- "vim" = vim.ui.select（推荐）| "internal" = 内置浮窗
     session_picker = "snacks", -- "snacks"（可用时）| "internal"
+    recent_models = 5,    -- 模型选择器顶部展示的最近使用数量，0 表示关闭
     highlights = {},      -- 覆盖任意高亮组，见「外观」
     title = { placement = "auto" },   -- "auto" | "winbar" | "off"
     toolbar = {

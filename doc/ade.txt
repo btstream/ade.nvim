@@ -248,6 +248,7 @@ picker、会话浏览器等自绘浮窗内部的按键不在 keymaps 管辖范�
         },
         picker = "vim",       -- "vim" | "internal"
         session_picker = "snacks", -- "snacks" | "internal"
+        recent_models = 5,    -- 模型选择器顶部 Recent 展示数量，0 关闭
         highlights = {},      -- 覆盖任意高亮组
         title = { placement = "auto" },
         toolbar = { placement = "auto", show_usage = false },
