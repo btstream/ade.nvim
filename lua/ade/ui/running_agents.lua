@@ -44,8 +44,8 @@ local function define_highlights()
   end
 end
 
-local function dw(text)
-  return vim.api.nvim_strwidth(tostring(text or ""))
+local function one_line(value)
+  return (tostring(value or ""):gsub("[\r\n]+", " "))
 end
 
 local function pad_right(text, width)
@@ -90,7 +90,7 @@ local function threads_text(row)
     parts[#parts + 1] = string.format("sessions %d", row.sessions)
   end
   if type(row.team) == "string" and row.team ~= "" then
-    parts[#parts + 1] = "team " .. row.team
+    parts[#parts + 1] = "team " .. one_line(row.team)
   end
   if #parts == 0 then
     return "-"
@@ -134,7 +134,7 @@ function M.render(view, width)
     local text, col = "", 0
     local l0 = #lines
     for _, chunk in ipairs(chunks) do
-      local piece = chunk[1] or ""
+      local piece = (chunk[1] or ""):gsub("[\r\n]", " ")
       if piece ~= "" and chunk[2] then
         spans[#spans + 1] = { l0, col, col + #piece, chunk[2] }
       end
@@ -169,11 +169,14 @@ function M.render(view, width)
     { " close" },
   })
   if view.loading then
-    local glyph = ic.agent_refreshing ~= "" and ic.agent_refreshing or "⟳"
-    add_line({ { " " .. glyph .. " Loading...", HL.running } })
+    local glyph = ic.loading
+    if glyph == nil then
+      glyph = icons.glyph("loading", "⟳")
+    end
+    add_line({ { " " .. glyph .. (glyph ~= "" and " " or "") .. "Loading...", HL.running } })
   end
   if type(view.error) == "string" and view.error ~= "" then
-    add_line({ { " ⚠ " .. view.error, HL.error } })
+    add_line({ { " ⚠ " .. one_line(view.error), HL.error } })
   end
   add_line({ { "" } })
 
@@ -213,15 +216,15 @@ function M.render(view, width)
     if status_text ~= "" then
       status_text = status_text .. " "
     end
-    status_text = status_text .. status
+    status_text = status_text .. one_line(status)
     local agent_icon = icons.chat_agent_icon(ic, view.icon_overrides, row.agent, row.profile or row.agent)
-    local agent_text = (agent_icon ~= "" and (agent_icon .. " ") or "") .. tostring(row.agent or "")
-    local cwd_text = truncate_left(model.short_path(row.cwd or ""), cols.cwd)
-    local pid_text = row.pid ~= nil and tostring(row.pid) or "-"
-    local turns_text = tostring(row.turns_running or 0)
-    local pending_text = tostring(row.pending_requests or 0)
+    local agent_text = (agent_icon ~= "" and (agent_icon .. " ") or "") .. one_line(row.agent)
+    local cwd_text = truncate_left(model.short_path(one_line(row.cwd or "")), cols.cwd)
+    local pid_text = row.pid ~= nil and one_line(row.pid) or "-"
+    local turns_text = one_line(row.turns_running or 0)
+    local pending_text = one_line(row.pending_requests or 0)
     local bound_text = truncate(threads_text(row), cols.threads)
-    local uptime_text = row.uptime ~= nil and row.uptime ~= "" and row.uptime or "-"
+    local uptime_text = row.uptime ~= nil and row.uptime ~= "" and one_line(row.uptime) or "-"
     local chunks = {
       { " " },
       { pad_right(truncate(status_text, cols.status), cols.status), status_hl(status) },
@@ -313,6 +316,9 @@ function M.open(view)
   end
 
   local function render()
+    if settled or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
     local rendered = M.render(state.view, width)
     lines = rendered.lines
     spans = rendered.spans
@@ -388,14 +394,11 @@ function M.open(view)
       end
     end)
   )
-  map(
-    "n",
-    with_row(function(row)
-      if type(state.view.on_new) == "function" then
-        state.view.on_new(row)
-      end
-    end)
-  )
+  map("n", function()
+    if type(state.view.on_new) == "function" then
+      state.view.on_new(current_row())
+    end
+  end)
   map(
     "x",
     with_row(function(row)
@@ -450,8 +453,14 @@ function M.open(view)
     finish(nil)
   end)
   map("<LeftMouse>", function()
+    if not vim.api.nvim_win_is_valid(win) then
+      return
+    end
     local pos = vim.fn.getmousepos()
-    local lnum = tonumber(pos and pos.line) or 0
+    if not pos or pos.winid ~= win then
+      return
+    end
+    local lnum = tonumber(pos.line) or 0
     if line_rows[lnum] then
       pcall(vim.api.nvim_win_set_cursor, win, { lnum, 0 })
     end

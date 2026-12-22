@@ -525,7 +525,7 @@ return function(t)
       ui:press("<CR>")
       t.falsy(ui:is_open())
       t.eq(1, #h.selections)
-      t.eq({ agent = "alpha", model = "m2", thinking = "high" }, h.selections[1])
+      t.eq({ agent = "alpha", model = "m2", thinking = "high", thinking_id = "thinking" }, h.selections[1])
       t.eq(2, #h.apply_calls)
       t.eq("model", h.apply_calls[1].id)
       t.eq("m2", h.apply_calls[1].value)
@@ -565,7 +565,7 @@ return function(t)
         t.eq("high", ui:thinking().value)
         ui:press("<CR>")
         t.eq(1, #h.selections)
-        t.eq({ agent = "alpha", model = "m1", thinking = "high" }, h.selections[1])
+        t.eq({ agent = "alpha", model = "m1", thinking = "high", thinking_id = "thinking" }, h.selections[1])
         t.eq(1, #h.apply_calls)
         t.eq("thinking", h.apply_calls[1].id)
         t.eq("high", h.apply_calls[1].value)
@@ -602,7 +602,7 @@ return function(t)
       ui:press("<CR>")
       t.eq(1, #h.switches)
       t.eq("claude", h.switches[1].target)
-      t.eq({ agent = "claude", model = "c2", thinking = "low" }, h.switches[1].selection)
+      t.eq({ agent = "claude", model = "c2", thinking = "low", thinking_id = "thinking" }, h.switches[1].selection)
       t.eq(1, #h.selections)
       t.eq("claude", h.selections[1].agent)
       t.eq(0, #h.apply_calls)
@@ -614,8 +614,211 @@ return function(t)
       app:open()
       local ui = app.ui
       load_service(app, { alpha = alpha_entry(), claude = claude_entry() })
+      ui:press("a")
+      t.eq("a", ui:query())
+      ui:press("q")
+      t.eq("aq", ui:query(), "q is a search character once filtering")
+      t.truthy(ui:is_open())
+      ui:press("<C-u>")
       ui:press("q")
       t.falsy(ui:is_open())
+    end)
+
+    t.it("matches uppercase queries and highlights them case-insensitively", function()
+      local picker = require("ade.ui.picker")
+      t.truthy(picker.fuzzy_ranges("Claude", "claude opus"))
+      t.truthy(picker.fuzzy_ranges("OPUS", "claude opus"))
+      t.eq(nil, picker.fuzzy_ranges("Claude", "codex"))
+
+      local connection = fake_connection()
+      local app, h = make_app({ connection = connection })
+      local entry = entry_for(
+        "alpha",
+        config_options({
+          { value = "m1", name = "Claude Opus 4" },
+          { value = "m2", name = "GPT-5 Codex" },
+        }, "m1", nil, nil)
+      )
+      app:open()
+      local ui = app.ui
+      load_service(h, { alpha = entry })
+      for _, char in ipairs({ "C", "l", "a", "u", "d", "e" }) do
+        ui:press(char)
+      end
+      t.eq("Claude", ui:query())
+      t.eq("m1", ui:selected().model)
+      local text = table.concat(ui:lines(), "\n")
+      t.match("Claude Opus 4", text)
+      t.falsy(text:find("no matching models", 1, true))
+      ui:press("<C-u>")
+      for _, char in ipairs({ "O", "P", "U", "S" }) do
+        ui:press(char)
+      end
+      t.eq("OPUS", ui:query())
+      t.eq("m1", ui:selected().model)
+    end)
+
+    t.it("upgrades a pending handshake to the service catalog without opening a second float", function()
+      local connection = fake_connection({ ensure_pending = true })
+      local app = make_app({ connection = connection })
+      app:open()
+      local first_ui = app.ui
+      t.truthy(first_ui and first_ui:is_open())
+      t.eq("direct", app.mode)
+      local hello
+      for _, fn in pairs(connection.hellos) do
+        hello = fn
+      end
+      t.truthy(hello, "pending open must register an on_hello listener")
+      if connection.ensure_cb then
+        connection.ensure_cb(true)
+      end
+      hello()
+      vim.wait(500, function()
+        return app.mode == "service"
+      end, 10)
+      t.eq("service", app.mode)
+      t.truthy(app.ui == first_ui, "the service upgrade must reuse the existing window")
+      t.truthy(first_ui:is_open())
+      local count = 0
+      for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "ade_model_switcher" then
+          count = count + 1
+        end
+      end
+      t.eq(1, count, "only one model switcher window may exist")
+      first_ui:press("<Esc>")
+    end)
+
+    t.it("sanitizes newlines in status, errors, descriptions and names", function()
+      local connection = fake_connection()
+      local app, h = make_app({ connection = connection })
+      app:open()
+      local ui = app.ui
+      local entry = alpha_entry()
+      entry.config_options[1].options[1].name = "Alpha\nOne"
+      entry.config_options[1].options[1].description = "first line\r\nsecond line"
+      local ok, err = pcall(function()
+        connection:reply("models.cached", true, { agents = { alpha = entry } })
+        connection:emit("models.updated", { agent = "alpha", entry = entry })
+        connection:reply("models.refresh", false, { code = -32091, message = "timeout\nsecond line" })
+      end)
+      t.truthy(ok, tostring(err))
+      local lines = ui:lines()
+      for _, line in ipairs(lines) do
+        t.falsy(line:find("[\r\n]"), "rendered line contains a newline")
+      end
+      local text = table.concat(lines, "\n")
+      t.match("Alpha One", text)
+      t.match("timeout second line", text)
+    end)
+
+    t.it("preserves a renamed thinking control across model_variants and ignores leaked modes", function()
+      local connection = fake_connection()
+      local variant_options = {
+        {
+          id = "model",
+          name = "Model",
+          category = "model",
+          type = "select",
+          currentValue = "m2",
+          options = {
+            { value = "m1", name = "Alpha One" },
+            { value = "m2", name = "Alpha Two" },
+            { value = "m3", name = "Alpha Three" },
+          },
+        },
+        {
+          id = "reasoning_effort",
+          name = "Reasoning",
+          category = "thought_level",
+          type = "select",
+          currentValue = "low",
+          options = {
+            { value = "low", name = "Low" },
+            { value = "high", name = "High" },
+          },
+        },
+      }
+      local entry = entry_for(
+        "alpha",
+        config_options({
+          { value = "m1", name = "Alpha One" },
+          { value = "m2", name = "Alpha Two" },
+          { value = "m3", name = "Alpha Three" },
+        }, "m1", nil, nil),
+        {
+          m2 = { config_options = variant_options },
+          -- Explicitly empty variant options must not fall back to entry.modes.
+          m3 = { config_options = {} },
+        }
+      )
+      entry.modes = {
+        currentModeId = "low",
+        availableModes = {
+          { id = "low", name = "Low" },
+          { id = "high", name = "High" },
+        },
+      }
+      local session = session_for("alpha", {
+        model = control("model", "model", "m1", {
+          { value = "m1", name = "Alpha One" },
+          { value = "m2", name = "Alpha Two" },
+          { value = "m3", name = "Alpha Three" },
+        }),
+        thinking = nil,
+        extras = {},
+      })
+      local app, h = make_app({
+        connection = connection,
+        session = session,
+        cfg = { agents = { alpha = { command = "alpha", args = {}, profile = "pi" } } },
+      })
+      app:open()
+      local ui = app.ui
+      load_service(h, { alpha = entry })
+      t.eq(nil, ui:thinking(), "m1 has no thinking controls")
+      ui:press("<Down>")
+      t.eq("m2", ui:selected().model)
+      local thinking = ui:thinking()
+      t.truthy(thinking)
+      t.eq("reasoning_effort", thinking.id)
+      t.eq("Reasoning", thinking.name)
+      ui:press("]")
+      local selection = ui:selected()
+      t.eq("high", selection.thinking)
+      t.eq("reasoning_effort", selection.thinking_id)
+      ui:press("<CR>")
+      t.eq(2, #h.apply_calls)
+      t.eq("model", h.apply_calls[1].id)
+      t.eq("m2", h.apply_calls[1].value)
+      t.eq("reasoning_effort", h.apply_calls[2].id)
+      t.eq("high", h.apply_calls[2].value)
+
+      local app2, h2 = make_app({
+        connection = fake_connection(),
+        session = session_for("alpha"),
+        cfg = { agents = { alpha = { command = "alpha", args = {}, profile = "pi" } } },
+      })
+      app2:open()
+      load_service(h2, { alpha = entry })
+      app2.ui:press("<Down>")
+      app2.ui:press("<Down>")
+      t.eq("m3", app2.ui:selected().model)
+      t.eq(nil, app2.ui:thinking(), "an explicit empty variant must not leak legacy modes")
+    end)
+
+    t.it("respects icon_overrides for refresh and loading glyphs", function()
+      local connection = fake_connection()
+      local app = make_app({
+        connection = connection,
+        cfg = { ui = { icon_overrides = { refresh = false, loading = false } } },
+      })
+      app:open()
+      local text = table.concat(app.ui:lines(), "\n")
+      t.falsy(text:find("↻", 1, true))
+      t.falsy(text:find("⟳", 1, true))
+      t.match("Loading%.%.%.", text)
     end)
   end)
 
@@ -632,6 +835,14 @@ return function(t)
       t.eq(true, connection.requests[2].params.force_probe)
       t.eq(1234, connection.requests[2].params.timeout_ms)
       t.eq(1, #connection.requests[2].params.agents)
+      local before_empty = #connection.requests
+      local empty_ok, empty_value
+      ServiceModels.refresh(connection, {}, function(ok, value)
+        empty_ok, empty_value = ok, value
+      end)
+      t.eq(before_empty, #connection.requests, "an empty agent list must not send a request")
+      t.eq(true, empty_ok)
+      t.eq({}, empty_value.agents)
       local seen
       ServiceModels.subscribe(connection, "test", function(payload)
         seen = payload

@@ -32,9 +32,10 @@ function M.fuzzy_ranges(needle, haystack)
     return ranges
   end
   local hay = haystack:lower()
+  local needle_lower = needle:lower()
   local pos = 1
-  for i = 1, #needle do
-    local found = hay:find(needle:sub(i, i), pos, true)
+  for i = 1, #needle_lower do
+    local found = hay:find(needle_lower:sub(i, i), pos, true)
     if not found then
       return nil
     end

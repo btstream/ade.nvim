@@ -340,6 +340,118 @@ return function(t)
       t.falsy(app2.ui and app2.ui:is_open())
     end)
 
+    t.it("starts a new chat with n even when the list is empty", function()
+      local app, h = make_app()
+      app:open()
+      h.connection:reply("agent.list", true, { instances = {} })
+      t.eq(0, #app:view().rows)
+      app.ui:press("n")
+      t.eq(1, #h.calls.new_sessions)
+      t.eq({ agent = "alpha", cwd = "/tmp/project" }, h.calls.new_sessions[1])
+      t.falsy(app.ui and app.ui:is_open())
+    end)
+
+    t.it("coalesces thread.updated bursts into one trailing agent.list refresh", function()
+      local app, h = make_app()
+      app:open()
+      load_instances(h)
+      t.eq(1, #h.connection:requests_of("agent.list"))
+      h.connection:emit("thread.updated", { thread = { thread_id = "th1" } })
+      h.connection:emit("thread.updated", { thread = { thread_id = "th2" } })
+      h.connection:emit("thread.updated", { thread = { thread_id = "th3" } })
+      t.eq(2, #h.connection:requests_of("agent.list"), "a burst must not overlap agent.list RPCs")
+      local updated = instances()
+      updated[1].turns_running = 0
+      h.connection:reply("agent.list", true, { instances = updated })
+      t.eq(3, #h.connection:requests_of("agent.list"), "one trailing refresh runs after the reply")
+      h.connection:reply("agent.list", true, { instances = updated })
+      local alpha
+      for _, row in ipairs(app:view().rows) do
+        if row.instance == "i-running" then
+          alpha = row
+        end
+      end
+      t.truthy(alpha)
+      t.eq(0, alpha.turns_running)
+    end)
+
+    t.it("falls back to the direct snapshot in auto mode when the service is unavailable", function()
+      local client = {
+        cwd = "/tmp/project",
+        is_ready = function()
+          return true
+        end,
+        proc = { pid = 888, instance = "inst-auto" },
+      }
+      local state = {
+        config = nil,
+        conn = {
+          phase = "ready",
+          client = client,
+          service = {
+            service_connection = function()
+              return nil
+            end,
+          },
+        },
+        sess = { current = nil, all = {} },
+      }
+      local app, h = make_app({
+        cfg = { backend = "auto" },
+        client = client,
+        state = state,
+        connection = nil,
+      })
+      state.config = h.cfg
+      app:open()
+      t.eq("direct", app.mode)
+      t.eq(1, #app:view().rows)
+      t.match("888", table.concat(app.ui:lines(), "\n"))
+      t.eq(0, #h.connection.requests)
+    end)
+
+    t.it("sanitizes newlines in errors, cwd, agent and team strings", function()
+      local UI = require("ade.ui.running_agents")
+      local view = {
+        mode = "service",
+        loading = true,
+        error = "first\nerror\r\nline",
+        use_icons = false,
+        icon_overrides = {},
+        rows = {
+          {
+            instance = "i1",
+            agent = "agent\nname",
+            profile = "generic",
+            cwd = "/tmp/project/\nleaf",
+            pid = 42,
+            status = "running",
+            turns_running = 1,
+            pending_requests = 0,
+            sessions = 1,
+            team = "team\nseven",
+            uptime = "12s\n",
+          },
+        },
+      }
+      local ok, handle = pcall(UI.open, view)
+      t.truthy(ok, tostring(handle))
+      for _, line in ipairs(handle:lines()) do
+        t.falsy(line:find("[\r\n]"), "rendered line contains a newline")
+      end
+      handle:close()
+
+      local app, h = make_app()
+      app:open()
+      local result = pcall(function()
+        h.connection:reply("agent.list", false, { code = -32000, message = "boom\nsecond line" })
+      end)
+      t.truthy(result)
+      for _, line in ipairs(app.ui:lines()) do
+        t.falsy(line:find("[\r\n]"), "error rendered a newline")
+      end
+    end)
+
     t.it("focuses the selected row with <CR>", function()
       local app, h = make_app()
       app:open()

@@ -13,12 +13,34 @@ local model_text = require("ade.ui.session_browser.model")
 local HL = highlights.picker
 local M = {}
 
+local function one_line(value)
+  return (tostring(value or ""):gsub("[\r\n]+", " "))
+end
+
 local function truncate(text, max)
-  return model_text.truncate(text, max)
+  return model_text.truncate(one_line(text), max)
 end
 
 local function dw(text)
   return vim.api.nvim_strwidth(tostring(text or ""))
+end
+
+local function icon_glyph(ic, overrides, key, alternate, fallback)
+  local explicit = icons.override(overrides, key)
+  if explicit == nil and alternate then
+    explicit = icons.override(overrides, alternate)
+  end
+  if explicit ~= nil then
+    return explicit == false and "" or explicit
+  end
+  local value = ic and ic[key]
+  if value == nil and alternate and ic then
+    value = ic[alternate]
+  end
+  if value ~= nil then
+    return value
+  end
+  return fallback or ""
 end
 
 local function model_key(agent, model)
@@ -121,11 +143,11 @@ function M.open(view)
     return nil
   end
 
-  local function compute_entries()
+  local function compute_entries(ic, overrides)
     local entries, selectable = {}, {}
     local agents = state.view.agents or {}
     local function note(text, hl)
-      entries[#entries + 1] = { type = "note", text = text, hl = hl or HL.description }
+      entries[#entries + 1] = { type = "note", text = one_line(text), hl = hl or HL.description }
     end
     if type(state.view.status) == "string" and state.view.status ~= "" then
       note("  ⚠ " .. model_text.error_text(state.view.status), HL.description)
@@ -164,13 +186,14 @@ function M.open(view)
       if not agent then
         note("  no agents configured", HL.empty)
       elseif agent.available == false then
-        note("  " .. agent.id .. " is unavailable", HL.description)
+        note("  " .. one_line(agent.id) .. " is unavailable", HL.description)
         if type(agent.reason) == "string" and agent.reason ~= "" then
-          note("  " .. agent.reason, HL.description)
+          note("  " .. one_line(agent.reason), HL.description)
         end
       else
         if agent.refreshing or agent.loading then
-          note("  ⟳ Loading...", HL.current_item)
+          local glyph = icon_glyph(ic, overrides, "loading", "agent_refreshing", "⟳")
+          note("  " .. glyph .. (glyph ~= "" and " " or "") .. "Loading...", HL.current_item)
         end
         if type(agent.error) == "string" and agent.error ~= "" then
           note("  ⚠ " .. model_text.error_text(agent.error), HL.description)
@@ -330,6 +353,7 @@ function M.open(view)
     selected = options[index].value
     return {
       key = key,
+      id = info.id,
       name = info.name or "Thinking",
       options = options,
       value = selected,
@@ -341,7 +365,7 @@ function M.open(view)
 
   local function commit_line(b)
     local l0 = #lines
-    lines[#lines + 1] = line_text(b)
+    lines[#lines + 1] = (line_text(b):gsub("[\r\n]", " "))
     for _, span in ipairs(b.spans) do
       region_rows._spans = region_rows._spans or {}
       region_rows._spans[#region_rows._spans + 1] = { l0, span.s, span.e, span.hl, span.priority }
@@ -352,16 +376,19 @@ function M.open(view)
   end
 
   local function render()
+    if settled or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
     local content_width = width
     local rail_width = math.max(14, math.min(22, math.floor(content_width * 0.24)))
     local main_width = math.max(20, content_width - rail_width - 2)
-    local entries, selectable, agents = compute_entries()
-    sync_selection(selectable, agents)
-    local row = highlighted()
-    local tstate = thinking_state(row)
     local use_icons = state.view.use_icons
     local overrides = state.view.icon_overrides
     local ic = icons.get(use_icons, overrides)
+    local entries, selectable, agents = compute_entries(ic, overrides)
+    sync_selection(selectable, agents)
+    local row = highlighted()
+    local tstate = thinking_state(row)
     lines = {}
     region_rows = {}
     local function add_region(line_no, kind, s, e, payload)
@@ -372,15 +399,15 @@ function M.open(view)
 
     -- Top search / filter bar.
     local top = new_line()
+    local refresh_text = icon_glyph(ic, overrides, "refresh", "agent_refreshing", "↻")
     if query == "" then
       add_chunk(top, " Search all models and agents...", HL.description, 5)
     else
-      local room = math.max(8, content_width - dw("↻") - 8)
+      local room = math.max(8, content_width - dw(refresh_text) - 8)
       add_chunk(top, " ", HL.prompt, 5)
       add_chunk(top, truncate(query, room), HL.prompt, 20)
     end
-    local refresh_text = "↻"
-    local pad = math.max(1, content_width - top.col - dw(refresh_text) - 1)
+    local pad = math.max(1, content_width - dw(line_text(top)) - dw(refresh_text) - 1)
     add_chunk(top, string.rep(" ", pad))
     local rs, re = add_chunk(top, refresh_text, HL.current, 12)
     add_region(1, "refresh", rs, re)
@@ -432,7 +459,7 @@ function M.open(view)
         end
         add_chunk(
           rail,
-          truncate(agent.id, max_name),
+          truncate(one_line(agent.id), max_name),
           agent.available == false and HL.description or (selected_rail and HL.current_item or HL.item),
           12
         )
@@ -461,10 +488,11 @@ function M.open(view)
           local active = a.id == state.view.current_agent and tostring(state.view.current_model) == tostring(m.id)
           local marker = active and "✓ " or "  "
           local icon_agent = entry.tag and icons.chat_agent_icon(ic, overrides, a.id, a.profile or a.id) or ""
+          local agent_name = one_line(a.id)
           local base_prefix = " "
             .. marker
-            .. (entry.tag and ((icon_agent ~= "" and (icon_agent .. " ") or "") .. a.id .. " · ") or "")
-          local desc = type(m.description) == "string" and m.description or ""
+            .. (entry.tag and ((icon_agent ~= "" and (icon_agent .. " ") or "") .. agent_name .. " · ") or "")
+          local desc = type(m.description) == "string" and one_line(m.description) or ""
           local desc_part = ""
           local available_room = math.max(6, main_width - dw(base_prefix) - 1)
           if desc ~= "" and available_room > 12 then
@@ -472,14 +500,14 @@ function M.open(view)
             desc_part = "  " .. truncate(desc, math.max(4, desc_room - 2))
           end
           local name_room = math.max(4, main_width - dw(base_prefix) - dw(desc_part) - 1)
-          local name_text = truncate(m.name or tostring(m.id), name_room)
+          local name_text = truncate(one_line(m.name or tostring(m.id)), name_room)
           add_chunk(b, " ")
           add_chunk(b, marker, active and HL.current or nil, 15)
           if entry.tag then
             if icon_agent ~= "" then
               add_chunk(b, icon_agent .. " ", HL.description, 6)
             end
-            add_chunk(b, a.id .. " · ", HL.meta, 6)
+            add_chunk(b, agent_name .. " · ", HL.meta, 6)
           end
           add_chunk(b, name_text, active and HL.current_item or HL.item, 12)
           if desc_part ~= "" then
@@ -505,7 +533,7 @@ function M.open(view)
         elseif entry.type == "header" then
           add_chunk(b, truncate(entry.text or "", main_width), HL.current_item, 8)
         else
-          add_chunk(b, truncate(entry.text or "", main_width), entry.hl or HL.description, 8)
+          add_chunk(b, truncate(one_line(entry.text), main_width), entry.hl or HL.description, 8)
         end
       end
       commit_line(b)
@@ -517,11 +545,11 @@ function M.open(view)
 
     -- Bottom thinking / reasoning effort bar.
     local thinking_line = new_line()
-    local label = tstate and tstate.name or "Thinking"
+    local label = tstate and one_line(tstate.name) or "Thinking"
     add_chunk(thinking_line, " " .. label .. "  ", HL.meta, 6)
     if tstate then
       for index, option in ipairs(tstate.options) do
-        local pill = " " .. tostring(option.name or option.value) .. " "
+        local pill = " " .. one_line(option.name or option.value) .. " "
         local selected = index == tstate.index
         local ps, pe =
           add_chunk(thinking_line, pill, selected and HL.current_item or HL.description, selected and 15 or 6)
@@ -548,7 +576,7 @@ function M.open(view)
       add_chunk(footer, truncate(" <CR> select  [ ] thinking  <C-r> refresh  Esc close", content_width), HL.footer, 6)
       commit_line(footer)
       local hint_line = new_line()
-      add_chunk(hint_line, truncate(" " .. hint, content_width), HL.description, 6)
+      add_chunk(hint_line, truncate(" " .. one_line(hint), content_width), HL.description, 6)
       commit_line(hint_line)
     else
       add_chunk(
@@ -640,6 +668,7 @@ function M.open(view)
       agent = row.agent.id,
       model = row.model.id,
       thinking = tstate and tstate.value or nil,
+      thinking_id = tstate and tstate.id or nil,
     }
   end
 
@@ -670,7 +699,8 @@ function M.open(view)
 
   local function backspace()
     if query ~= "" then
-      query = query:sub(1, -2)
+      local count = vim.fn.strchars(query)
+      query = vim.fn.strcharpart(query, 0, math.max(0, count - 1))
       render()
     end
   end
@@ -709,9 +739,15 @@ function M.open(view)
   end
 
   local function mouse_click()
+    if not vim.api.nvim_win_is_valid(win) then
+      return
+    end
     local pos = vim.fn.getmousepos()
-    local line = tonumber(pos and pos.line) or vim.api.nvim_win_get_cursor(win)[1]
-    local col = math.max(0, (tonumber(pos and pos.column) or 1) - 1)
+    if not pos or pos.winid ~= win then
+      return
+    end
+    local line = tonumber(pos.line) or 0
+    local col = math.max(0, (tonumber(pos.column) or 1) - 1)
     click_at(line, col)
   end
 

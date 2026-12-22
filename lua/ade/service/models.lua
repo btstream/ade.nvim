@@ -41,6 +41,12 @@ function M.refresh(connection, agents, cb, opts)
     local _, params = M.resolve_agents(cfg, cwd, type(opts) == "table" and opts or nil)
     agents = params
   end
+  if type(agents) ~= "table" or #agents == 0 then
+    if type(cb) == "function" then
+      cb(true, { agents = {} })
+    end
+    return
+  end
   local params = { agents = agents }
   if type(opts) == "table" then
     if opts.force_probe then

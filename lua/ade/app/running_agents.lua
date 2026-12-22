@@ -66,6 +66,8 @@ function M.new(deps)
     busy = false,
     round = 0,
     seq = 0,
+    list_inflight = false,
+    refresh_pending = false,
     subscribed = false,
     disposed = false,
   }, RunningAgents)
@@ -295,6 +297,8 @@ end
 function RunningAgents:release()
   self.round = self.round + 1
   self.loading = false
+  self.list_inflight = false
+  self.refresh_pending = false
   self:unsubscribe()
   self.connection = nil
 end
@@ -338,21 +342,31 @@ function RunningAgents:open()
   self.round = self.round + 1
   self.rows, self.raw = {}, {}
   self.loading, self.error, self.busy = false, nil, false
-  if (cfg.backend or "direct") == "direct" then
+  self.list_inflight, self.refresh_pending = false, false
+  local backend = cfg.backend or "direct"
+  if backend == "direct" then
     self.mode = "direct"
     self.connection = nil
     self.rows = self:direct_rows()
     self:open_window()
     return
   end
-  self.mode = "service"
   local connection = self:service_connection()
   if not connection then
+    if backend == "auto" then
+      self.mode = "direct"
+      self.connection = nil
+      self.rows = self:direct_rows()
+      self:open_window()
+      return
+    end
+    self.mode = "service"
     self.connection = nil
     self.error = "the service connection is unavailable"
     self:open_window()
     return
   end
+  self.mode = "service"
   self.connection = connection
   self:subscribe(connection, self.round)
   self.loading = true
@@ -370,31 +384,41 @@ function RunningAgents:refresh()
   if not connection then
     return
   end
+  if self.list_inflight then
+    self.refresh_pending = true
+    return
+  end
   local round = self.round
   self.seq = self.seq + 1
   local seq = self.seq
+  self.list_inflight = true
   self.loading = true
   self:refresh_view()
   connection:request("agent.list", {}, function(ok, value)
     if self.disposed or round ~= self.round or seq ~= self.seq or not self.connection then
       return
     end
+    self.list_inflight = false
     self.loading = false
     if not ok then
       self.error = "unable to list agents: " .. describe_error(value)
       self:refresh_view()
-      return
+    else
+      local instances = type(value) == "table" and value.instances or nil
+      if type(instances) ~= "table" then
+        self.error = "unable to list agents: the service returned no instance list"
+        self:refresh_view()
+      else
+        self.error = nil
+        self.raw = instances
+        self:rebuild_rows()
+        self:refresh_view()
+      end
     end
-    local instances = type(value) == "table" and value.instances or nil
-    if type(instances) ~= "table" then
-      self.error = "unable to list agents: the service returned no instance list"
-      self:refresh_view()
-      return
+    if self.refresh_pending and self.ui and not self.disposed then
+      self.refresh_pending = false
+      self:refresh()
     end
-    self.error = nil
-    self.raw = instances
-    self:rebuild_rows()
-    self:refresh_view()
   end)
 end
 
@@ -557,12 +581,15 @@ function RunningAgents:focus_row(row)
 end
 
 function RunningAgents:new_chat(row)
-  if type(row) ~= "table" then
-    return
+  local cfg = self:config() or {}
+  local agent = type(row) == "table" and row.agent or cfg.agent
+  local cwd = type(row) == "table" and row.cwd or nil
+  if type(cwd) ~= "string" or cwd == "" then
+    cwd = self.deps.resolve_cwd and self.deps.resolve_cwd() or cfg.cwd or vim.fn.getcwd()
   end
   self:close_window()
   if type(self.deps.new_session) == "function" then
-    pcall(self.deps.new_session, { agent = row.agent, cwd = row.cwd })
+    pcall(self.deps.new_session, { agent = agent, cwd = cwd })
   end
 end
 

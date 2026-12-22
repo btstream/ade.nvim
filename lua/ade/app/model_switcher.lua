@@ -151,9 +151,17 @@ local function controls_for(entry, model_id, profile)
   local variant = type(entry.model_variants) == "table" and entry.model_variants[model_id] or nil
   local proxy
   if type(variant) == "table" then
-    local config_options = type(variant.config_options) == "table" and variant.config_options or entry.config_options
-    local modes = variant.modes ~= nil and variant.modes or entry.modes
-    proxy = { config_options = config_options, modes = modes }
+    if variant.config_options ~= nil then
+      -- An explicit variant config option list is authoritative, even when it
+      -- is empty: legacy `modes` must not leak back in as a fallback.
+      proxy = {
+        config_options = type(variant.config_options) == "table" and variant.config_options or nil,
+        modes = nil,
+      }
+    else
+      local modes = variant.modes ~= nil and variant.modes or entry.modes
+      proxy = { config_options = entry.config_options, modes = modes }
+    end
   else
     proxy = { config_options = entry.config_options, modes = entry.modes }
   end
@@ -330,6 +338,10 @@ function Switcher:refresh_view()
 end
 
 function Switcher:open_window()
+  if self.ui and self.ui:is_open() then
+    self:refresh_view()
+    return
+  end
   local handle
   if self.deps.ui then
     handle = self.deps.ui.open(self:view())
@@ -631,12 +643,19 @@ function Switcher:apply_same_agent(selection)
     options:apply(model_control, selection.model, client, generation, session)
   end
   local thinking_control = controls.thinking or Controls.by_id(controls, "thinking")
-  if
-    thinking_control
-    and selection.thinking ~= nil
-    and (model_changed or tostring(thinking_control.current) ~= tostring(selection.thinking))
-  then
-    options:apply(thinking_control, selection.thinking, client, generation, session)
+  local thinking_id = selection.thinking_id
+  if selection.thinking ~= nil then
+    if model_changed and thinking_id then
+      -- The thinking control may not exist yet in the old snapshot (for
+      -- example a model variant that adds/renames `thought_level`). Queue by
+      -- id; Options:drain resolves it against the refreshed session controls
+      -- once the model write has completed.
+      options:apply({ id = thinking_id }, selection.thinking, client, generation, session)
+    elseif
+      thinking_control and (model_changed or tostring(thinking_control.current) ~= tostring(selection.thinking))
+    then
+      options:apply(thinking_control, selection.thinking, client, generation, session)
+    end
   end
 end
 
@@ -648,6 +667,7 @@ function Switcher:confirm(selection)
     agent = selection.agent,
     model = selection.model,
     thinking = selection.thinking,
+    thinking_id = selection.thinking_id,
   }
   self:close_window()
   local cfg = self:config() or {}
