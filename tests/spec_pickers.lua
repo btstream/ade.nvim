@@ -263,4 +263,73 @@ return function(t)
       pcall(vim.api.nvim_win_close, browser.win, true)
     end)
   end)
+
+  t.describe("shared picker highlight overrides", function()
+    t.it("leaves snacks select highlights untouched at defaults", function()
+      highlights.setup({})
+      t.eq(false, highlights.is_customized("AdePickerNormal"))
+      t.eq(false, highlights.is_customized("AdePickerBorder"))
+      t.eq(false, highlights.is_customized("AdePickerTitle"))
+      t.eq(false, highlights.is_customized("AdePickerItem"))
+      t.eq(nil, highlights.snacks_picker_winhl())
+      t.eq(nil, highlights.snacks_picker_config())
+
+      local seen_opts
+      local original = vim.ui.select
+      vim.ui.select = function(_, opts, cb)
+        seen_opts = opts
+        cb(nil)
+      end
+      local ok, err = pcall(function()
+        picker.select({
+          title = "Model",
+          items = { { label = "a", value = "a" } },
+          on_choice = function() end,
+        })
+      end)
+      vim.ui.select = original
+      if not ok then
+        error(err)
+      end
+      t.eq("ade_select", seen_opts.kind)
+      t.eq(nil, seen_opts.snacks, "default highlights must not inject snacks overrides")
+    end)
+
+    t.it("passes customized AdePicker chrome groups through vim.ui.select", function()
+      highlights.setup({
+        AdePickerBorder = { fg = "#ff0000" },
+        AdePickerTitle = { fg = "#00ff00" },
+      })
+      t.cleanup(function()
+        highlights.setup({})
+      end)
+
+      t.eq(true, highlights.is_customized("AdePickerBorder"))
+      t.eq(true, highlights.is_customized("AdePickerTitle"))
+      t.eq(false, highlights.is_customized("AdePickerNormal"))
+      local winhl = highlights.snacks_picker_winhl()
+      t.eq("AdePickerBorder", winhl.FloatBorder)
+      t.eq("AdePickerTitle", winhl.FloatTitle)
+      t.eq(nil, winhl.NormalFloat)
+
+      local seen_opts
+      local original = vim.ui.select
+      vim.ui.select = function(_, opts, cb)
+        seen_opts = opts
+        cb(nil)
+      end
+      local ok, err = pcall(function()
+        picker.select({
+          title = "Model",
+          items = { { label = "a", value = "a" } },
+          on_choice = function() end,
+        })
+      end)
+      vim.ui.select = original
+      if not ok then
+        error(err)
+      end
+      t.truthy(seen_opts.snacks and type(seen_opts.snacks.config) == "function")
+    end)
+  end)
 end

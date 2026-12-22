@@ -520,5 +520,184 @@ return function(t)
         end)
       end)
     end)
+
+    t.describe("session browser snacks highlights parity with select", function()
+      local highlights = require("ade.ui.highlights")
+      local ui_picker = require("ade.ui.picker")
+
+      local function sample_view()
+        return {
+          scopes = { "here" },
+          scope = "here",
+          entries = {
+            { agent = "opencode", sessionId = "a1", cwd = "/tmp", title = "Active", source = "live" },
+            { agent = "opencode", sessionId = "a2", cwd = "/tmp", title = "Plain", source = "live" },
+          },
+          agents = { "opencode" },
+          agent_state = {},
+          refreshing = {},
+          unavailable = {},
+          current_agent = "opencode",
+          current_id = "a1",
+          use_icons = true,
+          can_delete = function()
+            return true
+          end,
+          on_open = function() end,
+          on_delete = function(_, done)
+            done(true)
+          end,
+          on_refresh = function() end,
+          on_cycle_scope = function() end,
+          on_close = function() end,
+          is_dir = function()
+            return true
+          end,
+        }
+      end
+
+      t.it("inherits sources.select layout and winhighlight identically to model selection", function()
+        highlights.setup({})
+        local Snacks = require("snacks")
+        local picker_cfg = Snacks.config.picker
+        local prev_layouts = picker_cfg.layouts
+        local prev_sources = picker_cfg.sources
+        picker_cfg.layouts = vim.tbl_deep_extend("force", {}, prev_layouts or {}, {
+          test_ade_select = {
+            layout = {
+              backdrop = false,
+              relative = "editor",
+              width = 0.4,
+              min_width = 60,
+              height = 0.3,
+              min_height = 3,
+              box = "vertical",
+              border = "rounded",
+              title = "{title}",
+              title_pos = "center",
+              wo = {
+                winhighlight = "FloatBorder:TestSelectBorder,FloatTitle:TestSelectTitle",
+              },
+              {
+                win = "input",
+                height = 1,
+                border = "bottom",
+                wo = {
+                  winhighlight = "FloatBorder:TestSelectBorder,NormalFloat:Normal",
+                },
+              },
+              {
+                win = "list",
+                border = "none",
+                wo = {
+                  winhighlight = "NormalFloat:Normal",
+                },
+              },
+            },
+          },
+        })
+        picker_cfg.sources = vim.tbl_deep_extend("force", {}, prev_sources or {}, {
+          select = {
+            layout = { preset = "test_ade_select" },
+          },
+        })
+
+        local ok, err = pcall(function()
+          local model_picker = Snacks.picker.select({ { label = "gpt-5" } }, {
+            prompt = "Model",
+            format_item = function(item)
+              return item.label
+            end,
+            kind = "ade_select",
+          }, function() end)
+          vim.wait(50)
+          local model_root_hl = vim.wo[model_picker.layout.root.win].winhighlight
+          local model_input_hl = vim.wo[model_picker.layout.wins.input.win].winhighlight
+          local model_list_hl = vim.wo[model_picker.layout.wins.list.win].winhighlight
+          model_picker:close()
+
+          local handle = session_snacks.open(sample_view())
+          t.truthy(handle)
+          vim.wait(50)
+          local sess_picker = handle.picker
+          t.eq(model_root_hl, vim.wo[sess_picker.layout.root.win].winhighlight)
+          t.eq(model_input_hl, vim.wo[sess_picker.layout.wins.input.win].winhighlight)
+          t.eq(model_list_hl, vim.wo[sess_picker.layout.wins.list.win].winhighlight)
+
+          -- Non-current row label leaves hl_group nil by default so list
+          -- NormalFloat and CursorLine highlights are not clobbered by Normal.
+          local plain
+          for _, item in ipairs(sess_picker:items()) do
+            if item.session.sessionId == "a2" then
+              plain = item
+            end
+          end
+          t.truthy(plain)
+          local row = sess_picker.opts.format(plain, sess_picker)
+          t.eq("Plain", row[3][1])
+          t.eq(nil, row[3][2])
+          handle:close()
+        end)
+
+        picker_cfg.layouts = prev_layouts
+        picker_cfg.sources = prev_sources
+        if not ok then
+          error(err)
+        end
+      end)
+
+      t.it("applies customized AdePicker highlights consistently to both model and session snacks pickers", function()
+        highlights.setup({
+          AdePickerBorder = { fg = "#ff5555" },
+          AdePickerTitle = { fg = "#55ff55" },
+          AdePickerItem = { fg = "#5555ff" },
+        })
+        t.cleanup(function()
+          highlights.setup({})
+        end)
+
+        local Snacks = require("snacks")
+        local original_select = vim.ui.select
+        vim.ui.select = Snacks.picker.select
+        local ok, err = pcall(function()
+          ui_picker.select({
+            title = "Model",
+            items = { { label = "gpt-5", value = "gpt-5" } },
+            on_choice = function() end,
+          })
+          vim.wait(50)
+          local model_picker = current_snacks_picker()
+          t.truthy(model_picker)
+          local model_root_hl = vim.wo[model_picker.layout.root.win].winhighlight
+          t.truthy(model_root_hl:find("FloatBorder:AdePickerBorder", 1, true), model_root_hl)
+          t.truthy(model_root_hl:find("FloatTitle:AdePickerTitle", 1, true), model_root_hl)
+          model_picker:close()
+
+          local handle = session_snacks.open(sample_view())
+          t.truthy(handle)
+          vim.wait(50)
+          local sess_picker = handle.picker
+          local sess_root_hl = vim.wo[sess_picker.layout.root.win].winhighlight
+          t.truthy(sess_root_hl:find("FloatBorder:AdePickerBorder", 1, true), sess_root_hl)
+          t.truthy(sess_root_hl:find("FloatTitle:AdePickerTitle", 1, true), sess_root_hl)
+
+          -- Explicit AdePickerItem override is honoured on non-current rows.
+          local plain
+          for _, item in ipairs(sess_picker:items()) do
+            if item.session.sessionId == "a2" then
+              plain = item
+            end
+          end
+          t.truthy(plain)
+          local row = sess_picker.opts.format(plain, sess_picker)
+          t.eq("AdePickerItem", row[3][2])
+          handle:close()
+        end)
+        vim.ui.select = original_select
+        if not ok then
+          error(err)
+        end
+      end)
+    end)
   end
 end

@@ -1559,10 +1559,14 @@ Neovim 0.12+ 的工具栏区域继承背景；旧版本使用兼容语法，外�
 
 浮窗的边框、标题和背景通过 `winhighlight` 映射到前三个组，因此在
 `style = "minimal"` 的浮窗里也能单独改色，而不必动全局的 `NormalFloat`。
-`AdePickerItem` 链接到 `Normal`：浮窗里 `winhighlight` 已经把 `Normal` 映射到
-`AdePickerNormal`，而 snacks 列表里它仍然是列表自己的背景色，不会多出一层浮窗底色。
+`AdePickerItem` 默认链接到 `Normal`：内置浮窗里 `winhighlight` 已经把 `Normal`
+映射到 `AdePickerNormal`；snacks 列表里默认沿用列表自身的前景/背景与光标行，
+只有显式覆盖 `AdePickerItem` 时才会套用该组。
 
-snacks 后端只接管行内容：它的窗口沿用你已有的 snacks 主题，不套用上面三组。
+snacks 后端的会话浏览器默认沿用 snacks 的 `select` source（以及
+`sources.select.kinds.ade_select`），与通过 `vim.ui.select` 打开的模型/模式选择窗口
+保持相同的默认高亮与样式；当显式覆盖 `AdePickerNormal` / `AdePickerBorder` /
+`AdePickerTitle` 时，会同步应用到两类 snacks 选择窗口。
 
 `ui.icons = false` 为主要图标选择 ASCII 默认集，仍可用 `ui.icon_overrides` 覆盖。
 

@@ -795,10 +795,12 @@ AdeDiffAdd / AdeDiffDelete 是整行背景（链接 DiffAdd / DiffDelete），+/
 
 AdePickerNormal / AdePickerBorder / AdePickerTitle 通过 winhighlight 映射到浮窗
 的背景、边框和标题，所以能在 style = "minimal" 的浮窗里单独改色，不必修改全局的
-NormalFloat。AdePickerItem 链接到 Normal：浮窗里 Normal 已被 winhighlight 映射到
-AdePickerNormal，snacks 列表里它则保持列表自身的背景色。snacks 后端的会话浏览器只用行内的组
-（AdePickerItem / AdePickerCurrent / AdePickerCurrentItem /
-AdePickerDescription / AdePickerMeta），窗口外观沿用用户自己的 snacks 主题。
+NormalFloat。AdePickerItem 默认链接到 Normal：内置浮窗里 Normal 已被 winhighlight
+映射到 AdePickerNormal；snacks 列表里默认沿用列表自身的前景/背景与光标行，只有显式
+覆盖 AdePickerItem 时才会套用该组。snacks 后端的会话浏览器默认沿用 snacks 的 select
+source（及 sources.select.kinds.ade_select），与通过 vim.ui.select 打开的模型/模式选择
+窗口使用相同的默认高亮样式；若显式覆盖 AdePickerNormal / AdePickerBorder /
+AdePickerTitle，也会同步应用到两类 snacks 选择窗口。
 
 ade_chat 的标题栏（winbar）与正文共用同一个背景（AdeNormal），读起来是对话记录
 的页眉，而不是一条独立的色带。ade_input 的工具栏仍然用 StatusLine 的颜色，因为

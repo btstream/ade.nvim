@@ -399,6 +399,125 @@ M.picker = {
   footer = "AdePickerFooter",
 }
 
+---Whether a highlight group currently differs from its built-in default.
+---
+---External picker backends (such as snacks.nvim) inherit the user's `select`
+---picker theme by default, while still honouring explicit `AdePicker*`
+---overrides set through `ui.highlights` or `nvim_set_hl`.
+---@param name string
+---@return boolean
+function M.is_customized(name)
+  if overrides[name] ~= nil then
+    return true
+  end
+  local default_spec = M.groups[name]
+  if not default_spec then
+    return false
+  end
+  local ok, current = pcall(vim.api.nvim_get_hl, 0, { name = name, link = true })
+  if not ok or type(current) ~= "table" or next(current) == nil then
+    return false
+  end
+  if default_spec.link then
+    return current.link ~= default_spec.link
+  end
+  return false
+end
+
+---Merge extra `winhighlight` mappings on top of an existing string or table.
+---@param existing string|table|nil
+---@param extra table<string, string>
+---@return string
+local function merge_winhl(existing, extra)
+  local map = {}
+  if type(existing) == "string" then
+    for _, part in ipairs(vim.split(existing, ",", { trimempty = true })) do
+      local from, to = part:match("^%s*(.-):(.-)%s*$")
+      if from and to then
+        map[from] = to
+      end
+    end
+  elseif type(existing) == "table" then
+    for from, to in pairs(existing) do
+      map[from] = to
+    end
+  end
+  for from, to in pairs(extra) do
+    map[from] = to
+  end
+  local keys = vim.tbl_keys(map)
+  table.sort(keys)
+  local out = {}
+  for _, from in ipairs(keys) do
+    out[#out + 1] = from .. ":" .. map[from]
+  end
+  return table.concat(out, ",")
+end
+
+---`winhighlight` overrides for snacks pickers when `AdePicker*` chrome groups
+---were explicitly customized by the user; returns nil at defaults so snacks'
+---`select` source highlights stay untouched.
+---@return table<string, string>|nil
+function M.snacks_picker_winhl()
+  local extra = {}
+  if M.is_customized(M.picker.normal) then
+    extra.Normal = M.picker.normal
+    extra.NormalNC = M.picker.normal
+    extra.NormalFloat = M.picker.normal
+  end
+  if M.is_customized(M.picker.border) then
+    extra.FloatBorder = M.picker.border
+  end
+  if M.is_customized(M.picker.title) then
+    extra.FloatTitle = M.picker.title
+  end
+  if next(extra) == nil then
+    return nil
+  end
+  return extra
+end
+
+---Snacks picker `config` callback that applies customized `AdePicker*` chrome
+---groups onto every window of the picker without disturbing non-overridden
+---`sources.select` highlights. Returns nil when using default highlights.
+---@return fun(opts: table): table|nil
+function M.snacks_picker_config()
+  local extra = M.snacks_picker_winhl()
+  if not extra then
+    return nil
+  end
+  return function(opts)
+    local prev_on_show = opts.on_show
+    opts.on_show = function(picker)
+      if type(prev_on_show) == "function" then
+        prev_on_show(picker)
+      end
+      local layout = picker and picker.layout
+      if type(layout) ~= "table" then
+        return
+      end
+      local function patch(win_obj)
+        if type(win_obj) ~= "table" then
+          return
+        end
+        if type(win_obj.opts) == "table" and type(win_obj.opts.wo) == "table" then
+          win_obj.opts.wo.winhighlight = merge_winhl(win_obj.opts.wo.winhighlight, extra)
+        end
+        if win_obj.win and vim.api.nvim_win_is_valid(win_obj.win) then
+          vim.wo[win_obj.win].winhighlight = merge_winhl(vim.wo[win_obj.win].winhighlight, extra)
+        end
+      end
+      for _, win_obj in pairs(layout.box_wins or {}) do
+        patch(win_obj)
+      end
+      for _, win_obj in pairs(layout.wins or {}) do
+        patch(win_obj)
+      end
+    end
+    return opts
+  end
+end
+
 ---`winhighlight` string that maps a picker float's chrome onto the
 ---`AdePicker*` groups.
 ---

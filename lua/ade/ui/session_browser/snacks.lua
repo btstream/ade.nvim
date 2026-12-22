@@ -12,9 +12,10 @@ local Icons = require("ade.ui.icons")
 local highlights = require("ade.ui.highlights")
 local model = require("ade.ui.session_browser.model")
 
--- Only the rows are ours to colour: snacks owns the window chrome, so the
--- `AdePickerNormal`/`Border`/`Title` groups of the built-in pickers do not
--- apply here and the user's snacks theme keeps working.
+-- By default the snacks session browser inherits `sources.select` (and
+-- `sources.select.kinds.ade_select`) so its window chrome and highlights match
+-- the model/option pickers opened through `vim.ui.select`. Explicit
+-- `AdePicker*` overrides are layered on top so both pickers stay in sync.
 local HL = highlights.picker
 
 local M = {}
@@ -148,9 +149,9 @@ function M.open(view)
     end
   end
 
-  picker = Snacks.picker({
+  local picker_opts = {
+    source = "select",
     title = title_for(state, icon_set),
-    layout = { preset = "select" },
     preview = "preview",
     show_empty = true,
     format = function(item)
@@ -158,11 +159,12 @@ function M.open(view)
       local current = entry.agent == state.current_agent and entry.sessionId == state.current_id
       local marker = current and (icon_set.arrow_right .. " ") or "  "
       local when_text = model.short_time(entry.updatedAt or entry.createdAt)
+      local item_hl = highlights.is_customized(HL.item) and HL.item or nil
 
       local ret = {
         { marker, current and HL.current or HL.description },
         { tostring(entry.agent or "") .. "  ", HL.meta },
-        { model.label_of(entry), current and HL.current_item or HL.item },
+        { model.label_of(entry), current and HL.current_item or item_hl },
       }
       local cwd = model.short_path(entry.cwd)
       if cwd ~= "" then
@@ -296,7 +298,31 @@ function M.open(view)
         },
       },
     },
-  })
+  }
+
+  -- Match `vim.ui.select(..., { kind = "ade_select" })`: merge any user
+  -- `sources.select.kinds.ade_select` overrides while keeping our session
+  -- browser finder, formatter, actions and keymaps intact.
+  local ok_cfg, select_cfg = pcall(function()
+    return Snacks.picker.config.get({ source = "select" })
+  end)
+  local kind_opts = ok_cfg and type(select_cfg) == "table" and select_cfg.kinds and select_cfg.kinds.ade_select
+  if type(kind_opts) == "table" then
+    picker_opts = vim.tbl_deep_extend("force", {}, kind_opts, picker_opts)
+  end
+
+  local snacks_config = highlights.snacks_picker_config()
+  if snacks_config then
+    local prev_config = picker_opts.config
+    picker_opts.config = function(opts)
+      if type(prev_config) == "function" then
+        opts = prev_config(opts) or opts
+      end
+      return snacks_config(opts) or opts
+    end
+  end
+
+  picker = Snacks.picker(picker_opts)
 
   if not picker then
     return nil

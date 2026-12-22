@@ -421,11 +421,17 @@ function M.select(opts)
     return true
   end
 
-  vim.ui.select(items, {
+  local select_opts = {
     prompt = opts.title,
     format_item = format_item,
     kind = "ade_select",
-  }, function(item)
+  }
+  local snacks_config = highlights.snacks_picker_config()
+  if snacks_config then
+    select_opts.snacks = { config = snacks_config }
+  end
+
+  vim.ui.select(items, select_opts, function(item)
     if not settle() then
       return
     end
