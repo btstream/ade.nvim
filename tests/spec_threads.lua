@@ -625,6 +625,72 @@ return function(t)
       t.match("Mode: build", handoff_open)
     end)
 
+    t.it("waits for a newly attached client to become ready before using it", function()
+      local h = harness()
+      local codex = h.clients.codex
+      local ready = false
+      codex.is_ready = function()
+        return ready
+      end
+      h.state.conn.service.ensure_agent_client = function(_, agent, cwd, cb)
+        h.state.conn.clients[agent .. "\0" .. cwd] = codex
+        vim.defer_fn(function()
+          ready = true
+          cb(true, codex)
+        end, 10)
+        return codex
+      end
+      local result
+      require("ade.async").run(function()
+        local ok, client = h.threads:ensure_client("codex", "/tmp/project")
+        result = { ok = ok, client = client }
+      end)
+      t.truthy(vim.wait(1000, function()
+        return result ~= nil
+      end, 10))
+      t.truthy(result.ok)
+      t.eq(codex, result.client)
+      t.eq(true, ready, "ensure_client must not complete before the returned client is ready")
+    end)
+
+    t.it("records a promoted Draft Thread id in last_sessions", function()
+      local last_sessions = require("ade.storage.last_sessions")
+      local h = harness()
+      h.connection.handlers["thread.create"] = function(params)
+        return true,
+          {
+            thread = {
+              thread_id = "th_promoted",
+              cwd = params.cwd,
+              active_agent = "alpha",
+              active_model = "m1",
+              active_thinking = "low",
+              turn_seq = 0,
+              agents_used = {},
+            },
+            bindings = {},
+          }
+      end
+      h.connection.handlers["thread.bind_session"] = bind_handler()
+      h.connection.handlers["thread.prepare_turn"] = function(params)
+        return true,
+          {
+            turn_no = 1,
+            prompt_blocks = vim.deepcopy(params.user_blocks or {}),
+            handoff = nil,
+          }
+      end
+      h.connection.handlers["models.cached"] = function()
+        return true, { agents = {} }
+      end
+      h.threads:new_draft({ agent = "alpha" })
+      local session = h.state.sess.current
+      t.eq(nil, last_sessions.get("alpha", "/tmp/project"))
+      t.truthy(h.prompts:send(session, "first question", nil))
+      t.eq("th_promoted", session.thread_id)
+      t.eq("th_promoted", last_sessions.get("alpha", "/tmp/project"))
+    end)
+
     t.it("preserves last_synced_turn through session/resume", function()
       local h = harness()
       local session = h.state.sess.runtime:create("thread-session-resume", "/tmp/project", {})
@@ -2038,6 +2104,165 @@ return function(t)
       t.eq(nil, block.awaiting)
       t.eq(nil, block.interaction_id)
       t.truthy(responded)
+    end)
+
+    t.it("never saves draft ids and restores shared threads through thread.open", function()
+      local last_sessions = require("ade.storage.last_sessions")
+      local Restore = require("ade.app.restore")
+      local Window = require("ade.app.window")
+      local cwd = string.format("/tmp/opencode/ade-thread-restore-%d-%d", vim.uv.os_getpid(), math.random(1, 1000000))
+      vim.fn.mkdir(cwd, "p", 448)
+      t.cleanup(function()
+        vim.fn.delete(cwd, "rf")
+      end)
+
+      local state = {
+        conn = { phase = "ready", client = { created = true } },
+        sess = { current = nil, runtime = { select = function() end } },
+        view = {},
+      }
+      local window = Window.new({
+        state = function()
+          return state
+        end,
+        config = function()
+          return config({ service = { restore_on_restart = true } })
+        end,
+        actions = {},
+        refresh_chrome = function() end,
+        prune_sessions = function() end,
+      })
+      window:select_session({ id = "draft-alpha-1", draft_thread = true, cwd = cwd, status = "idle", queue = {} })
+      t.eq(nil, last_sessions.get("alpha", cwd), "a Draft Thread is never persisted")
+      window:select_session({ id = "draft-alpha-2", cwd = cwd, status = "idle", queue = {} })
+      t.eq(nil, last_sessions.get("alpha", cwd), "a draft-* id is never persisted even without the flag")
+      window:select_session({
+        id = "th_saved",
+        thread_id = "th_saved",
+        cwd = cwd,
+        status = "idle",
+        queue = {},
+      })
+      t.eq("th_saved", last_sessions.get("alpha", cwd), "a persisted Shared Thread records its thread id")
+      last_sessions.forget("alpha", cwd, "th_saved")
+
+      -- A stale draft pointer from an older version is forgotten and never
+      -- passed to session/load on restart.
+      last_sessions.set("alpha", cwd, "draft-alpha-9")
+      local loaded, created, notes = {}, 0, {}
+      local restore = Restore.new({
+        config = function()
+          return config()
+        end,
+        cwd = function()
+          return cwd
+        end,
+        supported = function()
+          return true
+        end,
+        load = function(id)
+          loaded[#loaded + 1] = id
+        end,
+        create = function()
+          created = created + 1
+        end,
+        notify = function(message)
+          notes[#notes + 1] = message
+        end,
+      })
+      t.falsy(restore:after_ready({ created = true, sessions = {} }))
+      t.eq({}, loaded, "a stale draft pointer must not reach session/load")
+      t.eq(0, created)
+      t.eq(nil, last_sessions.get("alpha", cwd), "the stale draft pointer is forgotten")
+
+      -- A persisted th_* id restores through thread.open, not ACP load.
+      last_sessions.set("alpha", cwd, "th_live")
+      local opened, loaded2, created2, notes2 = nil, {}, 0, {}
+      local restore_thread = Restore.new({
+        config = function()
+          return config()
+        end,
+        cwd = function()
+          return cwd
+        end,
+        supported = function()
+          return false
+        end,
+        load = function(id)
+          loaded2[#loaded2 + 1] = id
+        end,
+        create = function()
+          created2 = created2 + 1
+        end,
+        notify = function(message)
+          notes2[#notes2 + 1] = message
+        end,
+        threads = function()
+          return {
+            is_enabled = function()
+              return true
+            end,
+            open_thread = function(_, id, opts, cb)
+              opened = { id = id, opts = opts }
+              if cb then
+                cb(true, { id = id })
+              end
+              return true
+            end,
+          }
+        end,
+      })
+      t.truthy(restore_thread:after_ready({ created = true, sessions = {} }))
+      t.truthy(opened)
+      t.eq("th_live", opened.id)
+      t.eq(cwd, opened.opts.cwd)
+      t.eq({}, loaded2, "a Shared Thread must not go through ACP session/load")
+      t.eq(0, created2)
+      t.match("restored session th_live", table.concat(notes2, "\n"))
+
+      -- A missing thread (-32080) is forgotten and falls back to a fresh Draft Thread.
+      last_sessions.set("alpha", cwd, "th_gone")
+      local missing_id, loaded3, created3, notes3 = nil, {}, 0, {}
+      local restore_missing = Restore.new({
+        config = function()
+          return config()
+        end,
+        cwd = function()
+          return cwd
+        end,
+        supported = function()
+          return true
+        end,
+        load = function(id)
+          loaded3[#loaded3 + 1] = id
+        end,
+        create = function()
+          created3 = created3 + 1
+        end,
+        notify = function(message)
+          notes3[#notes3 + 1] = message
+        end,
+        threads = function()
+          return {
+            is_enabled = function()
+              return true
+            end,
+            open_thread = function(_, id, _, cb)
+              missing_id = id
+              if cb then
+                cb(false, { code = -32080, message = "unknown thread" })
+              end
+              return true
+            end,
+          }
+        end,
+      })
+      t.truthy(restore_missing:after_ready({ created = true, sessions = {} }))
+      t.eq("th_gone", missing_id)
+      t.eq({}, loaded3)
+      t.eq(nil, last_sessions.get("alpha", cwd), "a missing Shared Thread pointer is forgotten")
+      t.eq(1, created3, "a missing thread falls back to a fresh Draft Thread")
+      t.match("no longer exists", table.concat(notes3, "\n"))
     end)
 
     t.it("opens bound threads from :Ade agents <CR> and creates a Draft Thread with n", function()

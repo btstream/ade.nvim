@@ -104,6 +104,50 @@ function M.session_missing(err, id)
   return false
 end
 
+---Whether an error means a shared thread no longer exists.
+---@param err any
+---@param id string|nil
+---@return boolean
+function M.thread_missing(err, id)
+  if type(err) == "table" and err.code == -32080 then
+    return true
+  end
+  local text = type(err) == "table" and (err.message or "") or tostring(err or "")
+  if type(text) == "string" and text:lower():find("unknown thread", 1, true) then
+    return true
+  end
+  return M.session_missing(err, id)
+end
+
+local function draft_id(id)
+  return type(id) == "string" and id:match("^draft%-") ~= nil
+end
+
+local function shared_thread_id(id)
+  return type(id) == "string" and id:match("^th_") ~= nil
+end
+
+local function threads_provider(deps)
+  local threads = deps and deps.threads
+  if type(threads) == "function" then
+    local ok, value = pcall(threads)
+    threads = ok and value or nil
+  end
+  return threads
+end
+
+local function threads_enabled(threads)
+  if type(threads) ~= "table" then
+    return false
+  end
+  local check = threads.is_enabled or threads.enabled
+  if type(check) ~= "function" then
+    return false
+  end
+  local ok, value = pcall(check, threads)
+  return ok and value == true
+end
+
 function Restore:after_restart(session)
   local cfg = self.deps.config()
   if not (cfg.service and cfg.service.restore_on_restart) then
@@ -113,8 +157,56 @@ function Restore:after_restart(session)
   if type(cwd) ~= "string" or cwd == "" or type(cfg.agent) ~= "string" then
     return false
   end
-  local id = session and session.id or last_sessions.get(cfg.agent, cwd)
+  local stored_id = last_sessions.get(cfg.agent, cwd)
+  local id = session and session.id or stored_id
+  if session and (session.draft_thread == true or draft_id(id)) then
+    if draft_id(stored_id) then
+      last_sessions.forget(cfg.agent, cwd, stored_id)
+    end
+    return false
+  end
   if not id then
+    return false
+  end
+  id = tostring(id)
+  if draft_id(id) then
+    if stored_id == id then
+      last_sessions.forget(cfg.agent, cwd, id)
+    end
+    return false
+  end
+  if shared_thread_id(id) then
+    local threads = threads_provider(self.deps)
+    if threads_enabled(threads) and type(threads.open_thread) == "function" then
+      local ok_call, started = pcall(threads.open_thread, threads, id, { cwd = cwd }, function(ok_open, value)
+        if ok_open then
+          self.deps.notify("restored session " .. id .. " after service restart", vim.log.levels.INFO)
+          return
+        end
+        if M.thread_missing(value, id) then
+          last_sessions.forget(cfg.agent, cwd, id)
+          self:report("last session " .. id .. " no longer exists", vim.log.levels.WARN)
+          if type(self.deps.current) == "function" then
+            local current = self.deps.current()
+            if current and current.id ~= id then
+              return
+            end
+          end
+          self.deps.create()
+          return
+        end
+        local message = type(value) == "table" and (value.message or vim.inspect(value)) or tostring(value)
+        self.deps.notify(
+          "could not reopen the last session: " .. message .. "; open ADE again to retry",
+          vim.log.levels.WARN
+        )
+      end)
+      if not ok_call then
+        log.info("shared thread restore failed: %s", tostring(started))
+        return false
+      end
+      return started ~= false
+    end
     return false
   end
   if not self.deps.supported(true) then
