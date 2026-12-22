@@ -33,10 +33,12 @@ use crate::thread_store::ThreadStore;
 mod catalog;
 mod models;
 mod teams;
+mod threads;
 
 use catalog::{Catalog, CatalogResult};
 use models::Models;
 use teams::{PendingWorktree, ServiceCall, TeamResult};
+use threads::{ThreadResult, Threads};
 
 /// How long a suspended team is kept (18.15); tests shorten it.
 fn team_ttl_ms() -> u64 {
@@ -589,6 +591,10 @@ pub struct Hub {
     /// `None` in unit-test hubs; `Hub::run` opens an in-memory fallback off the
     /// reactor thread.
     thread_store: Option<Arc<ThreadStore>>,
+    /// Shared threads state and active turn slots (PROTOCOL.md 22).
+    threads: Threads,
+    thread_result_sender: mpsc::UnboundedSender<ThreadResult>,
+    thread_results: mpsc::UnboundedReceiver<ThreadResult>,
 }
 
 impl Hub {
@@ -603,6 +609,7 @@ impl Hub {
         let (load_sender, load_results) = mpsc::unbounded_channel::<LoadResult>();
         let (team_sender, team_results) = mpsc::unbounded_channel::<TeamResult>();
         let (catalog, catalog_results) = Catalog::new();
+        let (thread_result_sender, thread_results) = mpsc::unbounded_channel::<ThreadResult>();
         #[cfg(unix)]
         let (install_event_sender, install_events) = mpsc::unbounded_channel::<InstallEvent>();
         Self {
@@ -664,6 +671,9 @@ impl Hub {
             catalog_results,
             models: Models::new(),
             thread_store: None,
+            threads: Threads::new(),
+            thread_result_sender,
+            thread_results,
         }
     }
 
@@ -788,7 +798,10 @@ impl Hub {
                 }
             },
         };
-        self.models.init(store).await;
+        self.models.init(Arc::clone(&store)).await;
+        self.threads
+            .init(store, self.thread_result_sender.clone())
+            .await;
         // Held locally so the select arm borrows this receiver, not `self`
         // (handler bodies take `&mut self`).
         #[cfg(unix)]
@@ -811,7 +824,8 @@ impl Hub {
             let catalog_timer = tokio::time::sleep_until(
                 self.catalog
                     .next_deadline()
-                    .min(self.models.next_deadline()),
+                    .min(self.models.next_deadline())
+                    .min(self.threads.next_deadline()),
             );
             tokio::select! {
                 command = self.commands.recv() => {
@@ -840,6 +854,11 @@ impl Hub {
                     self.finish_catalog_result(result);
                     self.update_busy();
                 }
+                result = self.thread_results.recv() => {
+                    let Some(result) = result else { return };
+                    self.finish_thread_result(result);
+                    self.update_busy();
+                }
                 _ = expiry.tick() => {
                     self.expire_teams();
                     self.update_busy();
@@ -847,6 +866,7 @@ impl Hub {
                 _ = catalog_timer => {
                     self.expire_catalog();
                     self.expire_models();
+                    self.threads_expire_prepared();
                     self.update_busy();
                 }
                 _ = board_tick.tick() => {
@@ -959,6 +979,7 @@ impl Hub {
                 self.drop_pending_enables_of(conn);
                 self.catalog_connection_closed(conn);
                 self.models_connection_closed(conn);
+                self.threads_connection_closed(conn);
                 if let Some(token) = self.conn_tokens.get(&conn).cloned() {
                     if let Some(identity) = self.teams.session_identity(&token) {
                         let before = self.session_states(std::slice::from_ref(&identity));
@@ -1193,6 +1214,13 @@ impl Hub {
             return;
         }
 
+        if method.starts_with("thread.") {
+            if is_request {
+                self.handle_thread_method(conn, &method, &params, &id);
+            }
+            return;
+        }
+
         if method.starts_with("team.") || method == "session.teams" {
             if !self.event_log {
                 // Teams are advertised only together with "log"; without it
@@ -1243,6 +1271,7 @@ impl Hub {
                         .map(|(id, instance)| {
                             let mut summary =
                                 instance_summary(instance, self.log_bytes(&instance.log_key));
+                            summary["threads"] = json!(self.threads_for_instance(id));
                             if let Some((team, participant)) = self.teams.membership(id) {
                                 summary["team"] = json!(team);
                                 summary["participant"] = json!(participant);
@@ -2237,6 +2266,17 @@ impl Hub {
         // the frame is answered locally (PROTOCOL.md 10).
         let events = action.events().to_vec();
         self.record_events(instance_id, events);
+        if forwarded && method.as_deref() == Some("session/prompt") {
+            if let (Some(session), Some(agent_id)) = (
+                session.as_deref(),
+                action
+                    .forwarded()
+                    .and_then(|frame| frame.get("id"))
+                    .and_then(Value::as_u64),
+            ) {
+                self.threads_on_prompt_start(instance_id, conn, session, agent_id);
+            }
+        }
         match action {
             FrontendAction::Forward(frame) => {
                 self.send_to_agent(conn, instance_id, frame, message_id);
@@ -2741,6 +2781,7 @@ impl Hub {
         for capture in &outcome.model_captures {
             self.capture_models_passive(instance_id, capture);
         }
+        self.threads_on_agent_line(instance_id, &value);
         // A successful `session/delete` removes the catalog row for the
         // instance's agent (PROTOCOL.md 21.4).
         if let Some(session) = outcome.deleted_session.clone() {
@@ -2758,6 +2799,13 @@ impl Hub {
         let retractions = outcome.retractions.clone();
         for retraction in &retractions {
             self.send_cancel_request(instance_id, retraction);
+        }
+        if value.get("method").is_none() {
+            if let Some(request) = &outcome.frontend_request {
+                if request.method == "session/prompt" {
+                    self.threads_on_prompt_response(instance_id, &value, request);
+                }
+            }
         }
         let service_response = matches!(outcome.action, Some(AgentAction::ServiceResponse { .. }));
         let finished_turn = outcome.finished_turn.clone();
@@ -2938,6 +2986,7 @@ impl Hub {
         self.cleanup_instance_pending(instance_id);
         self.catalog_instance_exited(instance_id);
         self.models_instance_exited(instance_id);
+        self.threads_instance_exited(instance_id);
         let Some(instance) = self.instances.remove(instance_id) else {
             return;
         };
@@ -3009,6 +3058,7 @@ impl Hub {
         let busy = self.teams.has_active()
             || self.catalog.busy()
             || self.models.busy()
+            || self.threads.busy()
             || self.instances.values().any(|instance| {
                 instance.relay.turns_running() > 0 || instance.relay.pending_requests() > 0
             })

@@ -13,6 +13,7 @@
 // `rand` dependency. See "Nightly features" in service/README.md.
 #![feature(random)]
 
+pub mod handoff;
 pub mod hub;
 #[cfg(unix)]
 pub mod install;

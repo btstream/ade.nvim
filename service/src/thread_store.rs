@@ -332,6 +332,53 @@ impl ThreadStore {
         Ok(thread)
     }
 
+    /// Every stored thread, ordered by `updated_at DESC, thread_id DESC`.
+    pub fn get_all_threads(&self) -> Result<Vec<Thread>> {
+        let sql = format!(
+            "SELECT {THREAD_COLUMNS} FROM threads ORDER BY updated_ms DESC, thread_id DESC"
+        );
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(&sql)
+            .context("preparing the full thread load")?;
+        let rows = statement
+            .query_map([], row_to_thread)
+            .context("loading threads")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("collecting threads")
+    }
+
+    /// Every stored binding as `(thread_id, binding)`, ordered by thread and
+    /// agent.
+    pub fn get_all_bindings(&self) -> Result<Vec<(String, Binding)>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT thread_id, agent, acp_session_id, last_synced_turn, last_model, \
+                 last_thinking, last_mode, updated_ms FROM thread_bindings \
+                 ORDER BY thread_id, agent",
+            )
+            .context("preparing the full binding load")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Binding {
+                        agent: row.get(1)?,
+                        acp_session_id: row.get(2)?,
+                        last_synced_turn: row.get(3)?,
+                        last_model: row.get(4)?,
+                        last_thinking: row.get(5)?,
+                        last_mode: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    },
+                ))
+            })
+            .context("loading bindings")?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .context("collecting bindings")
+    }
+
     /// List threads ordered by `updated_at DESC`, optionally filtered by `cwd`.
     /// Returns the page and an opaque cursor for the next page.
     pub fn list_threads(
@@ -610,6 +657,29 @@ impl ThreadStore {
         summary_json: Option<&str>,
         finished_ms: i64,
     ) -> Result<()> {
+        self.finish_turn_with_sync(
+            thread_id,
+            turn_no,
+            status,
+            summary_json,
+            finished_ms,
+            status == "completed",
+        )
+    }
+
+    /// Like [`Self::finish_turn`], with an explicit choice whether the used
+    /// agent binding's `last_synced_turn` advances (a successful/cancelled or
+    /// mid-turn error response from a live agent does; an instance exit does
+    /// not).
+    pub fn finish_turn_with_sync(
+        &self,
+        thread_id: &str,
+        turn_no: i64,
+        status: &str,
+        summary_json: Option<&str>,
+        finished_ms: i64,
+        sync_binding: bool,
+    ) -> Result<()> {
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -646,7 +716,7 @@ impl ThreadStore {
         .context("preparing the thread turn_seq update")?
         .execute(params![thread_id, turn_no, finished_ms])
         .context("updating the thread turn_seq")?;
-        if status == "completed" {
+        if sync_binding {
             tx.prepare_cached(
                 "UPDATE thread_bindings SET \
                  last_synced_turn = CASE WHEN last_synced_turn < ?2 THEN ?2 ELSE last_synced_turn END, \
@@ -1405,12 +1475,18 @@ fn quarantine(path: &Path, detail: &str) -> Result<()> {
         .unwrap_or_else(|| "threads.sqlite3".to_string());
     let mut target = path.with_file_name(format!("{name}.corrupt-{stamp}"));
     for attempt in 1..1000 {
-        if fs::symlink_metadata(&target).is_err() {
+        if matches!(
+            fs::symlink_metadata(&target),
+            Err(error) if error.kind() == ErrorKind::NotFound
+        ) {
             break;
         }
         target = path.with_file_name(format!("{name}.corrupt-{stamp}-{attempt}"));
     }
-    if fs::symlink_metadata(&target).is_ok() {
+    if !matches!(
+        fs::symlink_metadata(&target),
+        Err(error) if error.kind() == ErrorKind::NotFound
+    ) {
         return Err(anyhow::anyhow!(
             "cannot find a free quarantine path for {}",
             path.display()

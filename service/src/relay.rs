@@ -295,14 +295,18 @@ pub fn merge_config_options(existing: Option<&Value>, incoming: Option<Value>) -
     existing_usable.cloned().unwrap_or_else(|| json!([]))
 }
 
-/// Merge a partial modes update: explicit `null` never clears known modes.
+/// Merge a partial modes update: explicit `null` or an empty `{}` never
+/// clears known non-empty modes.
 pub fn merge_modes(existing: Option<&Value>, incoming: Option<Value>) -> Value {
+    let existing_usable = existing
+        .filter(|value| !value.is_null())
+        .filter(|value| !value.as_object().is_some_and(|map| map.is_empty()))
+        .cloned();
     match incoming {
-        Some(value) if !value.is_null() => value,
-        _ => existing
-            .filter(|value| !value.is_null())
-            .cloned()
-            .unwrap_or(Value::Null),
+        Some(value) if !value.is_null() && !value.as_object().is_some_and(|map| map.is_empty()) => {
+            value
+        }
+        _ => existing_usable.unwrap_or(Value::Null),
     }
 }
 
@@ -3267,5 +3271,17 @@ mod tests {
         assert_eq!(relay.session_summaries().len(), 0);
         assert!(relay.latest_controls().is_none());
         assert!(!relay.tracks_session("probe_session"));
+    }
+
+    #[test]
+    fn merge_modes_does_not_clear_known_modes_with_null_or_empty() {
+        let existing = json!({"currentModeId": "ask", "availableModes": [{"id": "ask"}]});
+        assert_eq!(merge_modes(Some(&existing), Some(Value::Null)), existing);
+        assert_eq!(merge_modes(Some(&existing), Some(json!({}))), existing);
+        assert_eq!(
+            merge_modes(None, Some(json!({}))),
+            Value::Null,
+            "empty incoming with nothing known stays null"
+        );
     }
 }
