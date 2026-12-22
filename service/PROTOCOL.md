@@ -1,4 +1,4 @@
-# nvim_ade_server protocol (api_version 9, service 0.10.0)
+# nvim_ade_server protocol (api_version 10, service 0.11.0)
 
 This is the contract between the Neovim front end (`lua/ade/service/`) and the
 service (`service/src/`). Both sides implement it as written; a deviation is a
@@ -39,9 +39,11 @@ they do not change what is written here.
 `-> {token, client, client_version, api_version}`
 `<- {server_version, api_version, features}`
 
-`api_version` is `9`. `features` contains `"tunnel"`, `"policy"` (section 17),
+`api_version` is `10`. `features` contains `"tunnel"`, `"policy"` (section 17),
 `"teams"` (section 18), `"sessions"` and `"sessions.delete"` (section 21),
-`"install"` on unix (section 16), and `"log"` when the event log is enabled (section 10). Errors are unchanged:
+`"threads"` (section 22) and `"models"` (section 23), `"install"` on unix
+(section 16), and `"log"` when the event log is enabled (section 10). `"threads"`
+and `"models"` are present with or without the event log. Errors are unchanged:
 `-32001` bad token (connection closed), `-32002` incompatible api_version with
 `data = {server_api_version}`, `-32003` hello required.
 
@@ -123,7 +125,7 @@ sent after the process exited. All attached connections receive
 ```
 { instance, agent, command, args, cwd, pid, started_at /* unix ms */,
   initialized, attached, turns_running, pending_requests, stopping,
-  sessions /* count */, log_bytes }
+  sessions /* count */, log_bytes, threads: string[], team: string | null }
 ```
 
 - `turns_running`: pending `session/prompt` requests (sent by a front end,
@@ -131,6 +133,10 @@ sent after the process exited. All attached connections receive
 - `pending_requests`: agent-to-client requests not yet answered by a front end
   (section 5.4).
 - `stopping`: true while an `agent.stop` is in progress for this instance.
+- `threads`: active `thread_id`s currently bound to sessions on this instance
+  (section 22; empty until threads are bound).
+- `team`: team id when this instance is a team worker or leader, else `null`
+  (section 18). Team members also carry `participant`.
 
 ### 3.6 `tunnel.send` (notification, `->`)
 
@@ -190,6 +196,8 @@ unsupported shape, agent line too long).
 | -32050 | invalid policy rule set (section 17) |
 | -32060 to -32066 | teams, sections 18.10 and 18.16 |
 | -32070 to -32074 | session catalog, section 21.6 |
+| -32080 to -32086 | shared threads, section 22.7 |
+| -32090 to -32093 | agent model catalog, section 23.5 |
 | -32601, -32700, -32600, -32602 | standard JSON-RPC errors |
 
 ## 5. Relay rules (per instance)
@@ -287,6 +295,7 @@ The service exits when **all** hold for `idle_timeout` seconds (default 1800,
 - no instance has `pending_requests > 0`.
 - no install job is running (section 16.3).
 - no team is active (section 18; suspended teams do not count).
+- no model catalog refresh is running (section 23).
 
 On exit it stops all agents (section 6) and removes its socket.
 An instance with a running turn or a pending request keeps the service alive
@@ -2326,3 +2335,358 @@ still finishes (and updates the catalog); its reply is dropped.
 without it there is no catalog row to remove). `api_version` becomes `9`
 (`lua/ade/service/version.lua` and `service/src/lib.rs` together) and the
 service version `0.10.0`.
+
+## 22. Shared threads across agents (feature `"threads"`, api_version 10)
+
+A **thread** is a logical conversation that outlives any one agent session:
+the person can switch agents mid-conversation while the transcript and
+structured handoff context stay in the service. Persistent state lives in
+`<state_dir>/threads.sqlite3` and `state_dir` is resolved as:
+
+1. `NVIM_ADE_SERVER_STATE_DIR` (explicit override);
+2. `NVIM_ADE_SERVER_DIR` when explicitly set (so tests stay isolated);
+3. Unix: `$XDG_STATE_HOME/ade` then `$HOME/.local/state/ade`; Windows:
+   `%LOCALAPPDATA%\ade`.
+
+A default directory is created mode `0700`; files are `0600`; symlinks are
+refused. `threads.sqlite3` is independent of `--event-log off` and is never
+cleared by a service restart.
+
+### 22.1 Data shapes
+
+```jsonc
+thread = {
+  "thread_id":       "th_...",
+  "cwd":             "/abs/path",
+  "title":           "string?",
+  "active_agent":    "claude",
+  "active_model":    "string?",
+  "active_thinking": "string?",
+  "active_mode":     "string?",
+  "turn_seq":        0,
+  "running_turn":    null | integer,
+  "agents_used":     ["claude", "codex"],
+  "created_at":      integer, // unix ms
+  "updated_at":      integer  // unix ms
+}
+
+binding = {
+  "agent":            "codex",
+  "acp_session_id":   "ses_..." | null,
+  "last_synced_turn": 0,
+  "last_model":       "string?" | null,
+  "last_thinking":    "string?" | null,
+  "last_mode":        "string?" | null,
+  "updated_at":       integer
+}
+
+handoff_meta = {
+  "from_turn":  integer,
+  "to_turn":    integer,
+  "bytes":      integer,
+  "truncated":  boolean,
+  "spill_path": "string" | null
+}
+```
+
+`running_turn` is derived from the thread's non-terminal turn row;
+`thread_turns.status` is one of `prepared`, `running`, `completed`,
+`cancelled`, `error` or `rolled_back`.
+
+### 22.2 RPC methods
+
+1. `thread.create { cwd, agent, model?, thinking?, mode?, title? }` ->
+   `{ thread, bindings }`
+2. `thread.list { cwd?, limit?, cursor? }` -> `{ threads: thread[], next_cursor?: string }`
+   - Ordered `updated_at DESC`; default `limit = 200`, maximum `1000`.
+3. `thread.open { thread_id, after_seq? }` ->
+   `{ thread, bindings, events: [{ seq, turn_no, agent, model?, kind, message }], last_seq, truncated_before_turn? }`
+   - Subscribes the calling connection to `thread.updated` and `thread.event`
+     for `thread_id`.
+   - At most **32 MiB** of events are returned; whole earliest turns are
+     trimmed and `truncated_before_turn` names the first retained turn.
+   - Synthetic notifications inside `events`:
+     - `_ade/thread_turn_start`: `{ sessionId?, thread_id, turn_no, agent, model?, thinking?, handoff?: handoff_meta }`
+     - Synthetic `user_message_chunk` (clean `user_blocks`, never the handoff
+       preamble)
+     - Agent `session/update` notifications verbatim (excluding the echoed
+       `user_message_chunk`)
+     - `_ade/thread_turn_end`: `{ sessionId?, thread_id, turn_no, status: "completed"|"cancelled"|"error", error?: string }`
+4. `thread.close { thread_id }` -> `{}`
+   - Unsubscribes the connection; does not delete data or stop agents.
+5. `thread.select_target { thread_id, agent, model?, thinking?, mode? }` ->
+   `{ thread, binding, pending_handoff: { from_turn, to_turn, turn_count } | null }`
+   - Rejects with `-32082` when `running_turn != null`; `-32085` when the
+     active session leads an active team.
+   - Updates metadata only; no switch event is written until a turn starts.
+6. `thread.bind_session { thread_id, agent, instance, acp_session_id, reset_sync? }`
+   -> `{ binding }`
+   - Changing `acp_session_id` (unless `reset_sync == false` on an identical
+     id) resets `last_synced_turn = 0`; `reset_sync: true` always sets
+     `last_synced_turn = 0`.
+7. `thread.prepare_turn { thread_id, agent, instance, acp_session_id, model?, thinking?, user_blocks, supports_resource_link?, handoff_budget_bytes? }`
+   -> `{ turn_no, prompt_blocks, handoff: handoff_meta | null }`
+   - Registers a prepared slot `(instance, acp_session_id) -> (thread_id, turn_no, conn_id)`
+     with a 15 s expiry if no `session/prompt` arrives or the connection drops.
+   - When the connection sends `session/prompt` for `acp_session_id`, the
+     relay transitions the slot to active, records `_ade/thread_turn_start` +
+     clean `user_blocks`, mirrors non-`user_message_chunk` `session/update`
+     frames into `thread_events`, and broadcasts `thread.event` to other
+     subscribers of `thread_id`.
+   - On a `session/prompt` success response: writes `_ade/thread_turn_end`,
+     computes/persists `summary_json`, sets `last_synced_turn = turn_no`,
+     `turn_seq = turn_no`, `running_turn = null`, updates `agents_used`, and
+     emits `thread.updated`.
+   - On an immediate JSON-RPC error response (e.g. `-32000` auth required) with
+     zero agent events recorded: **rolls back** the empty turn (`turn_seq`
+     unchanged, `running_turn = null`, `last_synced_turn` unchanged) so login
+     retry re-runs `prepare_turn` cleanly.
+   - On a mid-turn error/exit after agent events occurred: finalizes the turn
+     as `status = "error"` with partial `summary_json` and `running_turn = null`.
+8. `thread.abort_prepared { thread_id, turn_no }` -> `{}`
+   - Idempotent cleanup if a local error happens before `session/prompt`.
+9. `thread.promote { cwd, agent, acp_session_id, instance?, title?, model?, seed_turns? }`
+   -> `{ thread, bindings }`
+   - Converts an existing single-agent native session into a persistent
+     `Thread` with `bindings[agent].last_synced_turn = turn_seq`.
+10. `thread.rename { thread_id, title }` -> `{ thread }`
+11. `thread.delete { thread_id, force? }` -> `{}`
+    - Rejects with `-32082` if running unless `force: true`; cascades SQLite
+      rows and removes `<state_dir>/threads/<thread_id>/`.
+
+### 22.3 Server notifications
+
+- `thread.updated { thread }`
+- `thread.event { thread_id, seq, turn_no, agent, model?, kind, message }`
+  - Sent to subscribed connections other than the originating turn's connection.
+
+### 22.4 Deterministic handoff and spillover
+
+Handoff compiles the missing turns `(last_synced_turn + 1)..=(turn_no - 1)`
+deterministically with a default budget of 24 KiB (clamped to
+`[4096, 131072]`):
+
+- Keep user text and attachment metadata, assistant final text, write/exec
+  tool summaries (name, title, paths, status, exit code, ≤512 B key/error
+  output) and the latest plan.
+- Omit `thought` by default and drop bulky read/search file bodies (keep paths
+  and queries only).
+- Over budget: keep recent turns full, condense older turns to a skeleton, and
+  atomically write `<state_dir>/threads/<thread_id>/transcript.md` mode `0600`
+  (temp file + rename, symlink check). Mention its path in
+  `<shared_conversation_handoff>` and append an ACP `resource_link` when
+  `supports_resource_link == true`.
+
+### 22.5 A → B → A native session recovery chain
+
+1. Reuse a live session in a running instance → preserve `last_synced_turn`.
+2. `sessionCapabilities.resume` → `session/resume` → preserve
+   `last_synced_turn`.
+3. `loadSession` → `session/load` with front-end `silent_recovery = true`
+   (consume `configOptions`/`modes` response, drop replayed `session/update`
+   frames so the UI does not duplicate blocks; the relay does not mirror into
+   `thread_events` because no `prepare_turn` slot is active) → preserve
+   `last_synced_turn`.
+4. Fallback → `session/new` + `thread.bind_session { reset_sync: true }` →
+   full handoff from Turn 1.
+
+### 22.6 Storage
+
+`<state_dir>/threads.sqlite3` has `user_version = 1`, WAL mode and
+`PRAGMA foreign_keys = ON`:
+
+```sql
+CREATE TABLE threads (
+  thread_id       TEXT PRIMARY KEY,
+  cwd             TEXT NOT NULL,
+  title           TEXT,
+  active_agent    TEXT NOT NULL,
+  active_model    TEXT,
+  active_thinking TEXT,
+  active_mode     TEXT,
+  turn_seq        INTEGER NOT NULL DEFAULT 0,
+  agents_used     TEXT NOT NULL DEFAULT '[]',
+  created_ms      INTEGER NOT NULL,
+  updated_ms      INTEGER NOT NULL
+);
+CREATE INDEX idx_threads_cwd_updated ON threads(cwd, updated_ms DESC);
+CREATE INDEX idx_threads_updated     ON threads(updated_ms DESC);
+
+CREATE TABLE thread_bindings (
+  thread_id        TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+  agent            TEXT NOT NULL,
+  acp_session_id   TEXT,
+  last_synced_turn INTEGER NOT NULL DEFAULT 0,
+  last_model       TEXT,
+  last_thinking    TEXT,
+  last_mode        TEXT,
+  updated_ms       INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, agent)
+);
+
+CREATE TABLE thread_turns (
+  thread_id      TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+  turn_no        INTEGER NOT NULL,
+  agent          TEXT NOT NULL,
+  model          TEXT,
+  thinking       TEXT,
+  acp_session_id TEXT,
+  status         TEXT NOT NULL,
+  user_json      TEXT NOT NULL,
+  handoff_json   TEXT,
+  summary_json   TEXT,
+  started_ms     INTEGER NOT NULL,
+  finished_ms    INTEGER,
+  PRIMARY KEY (thread_id, turn_no)
+);
+
+CREATE TABLE thread_events (
+  thread_id  TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+  seq        INTEGER NOT NULL,
+  turn_no    INTEGER NOT NULL,
+  agent      TEXT NOT NULL,
+  model      TEXT,
+  kind       INTEGER NOT NULL,
+  message    TEXT NOT NULL,
+  ts_ms      INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, seq)
+);
+CREATE INDEX idx_thread_events_turn ON thread_events(thread_id, turn_no, seq);
+
+CREATE TABLE model_catalog (
+  agent      TEXT PRIMARY KEY,
+  json       TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+```
+
+A corrupt or unsupported database is moved aside to
+`<path>.corrupt-<unix-seconds>` and recreated, like the event log.
+
+### 22.7 Error codes
+
+| Code | Meaning |
+|---|---|
+| -32080 | unknown `thread_id` |
+| -32081 | invalid thread params or state (e.g. `cwd` mismatch) |
+| -32082 | turn currently running (`running_turn != null`) |
+| -32083 | `(instance, acp_session_id)` already bound to another active thread |
+| -32084 | prepared turn slot missing or expired |
+| -32085 | session leads an active team (agent switching blocked) |
+| -32086 | persistent thread store or spillover file I/O error |
+
+## 23. Agent model and control catalog (feature `"models"`, api_version 10)
+
+The service caches what each agent reports about its models and controls
+(`configOptions`, `modes`) in `threads.sqlite3`, both from explicit probes and
+from passive observation of live sessions. `"models"` is present with or
+without the event log.
+
+### 23.1 Data shape
+
+```jsonc
+agent_controls_entry = {
+  "agent":          "antigravity",
+  "config_options": [ ... ],
+  "modes":          { ... } | null,
+  "model_variants": { "<model_id>": { "config_options": [ ... ] } },
+  "updated_at":     integer,
+  "source":         "live" | "probe",
+  "error":          { "code": integer, "message": string } | null
+}
+```
+
+### 23.2 `models.cached`
+
+`-> {}` `<- {agents: {<agent>: agent_controls_entry}}`
+
+Answered immediately from the thread store's `model_catalog` table, no agent
+is contacted. An empty catalog answers `{agents: {}}` (`agents` is always a
+JSON object). Unreadable rows are dropped with a log line.
+
+### 23.3 `models.refresh`
+
+```
+-> {agents: [{
+      agent:   string,
+      command: string,
+      args:    string[],
+      cwd:     string,             // absolute
+      env:     object<string,string>?,
+      launch:  object?,
+    }],
+    force_probe?: boolean,         // default false
+    timeout_ms?: integer}          // default 30000, clamped to [1000, 120000]
+<- {agents: {<agent>: {ok: true} | {ok: false, error: {code, message}}}}
+```
+
+Invalid params (missing fields, wrong types, duplicate `agent` ids) are
+`-32602`. `agents` may be empty (answer `{agents: {}}`). For every agent,
+independently and concurrently:
+
+1. **Live reuse.** When `force_probe` is false and a running, non-stopping
+   instance of the same `agent`, `command` and `args` tracks a live session
+   with `configOptions` or `modes`, the service uses that session state as
+   source `"live"` without starting a process.
+2. **Probe.** Otherwise the service probes via a running initialized instance
+   with the same `agent`, `command` and `args` (reusing its cached
+   `initialize`) or an unlisted temporary instance of the same shape as
+   section 21.3, sending:
+   `initialize {protocolVersion: 1, clientCapabilities: {fs: {readTextFile: false,
+   writeTextFile: false}, terminal: false}}` when needed, then
+   `session/new {cwd, mcpServers: []}`.
+   - Capture `configOptions` and `modes` from the result.
+   - Clean the probe session up with `session/delete` when
+     `agentCapabilities.sessionCapabilities.delete` is present, else
+     `session/close` when `sessionCapabilities.close` is present.
+   - Stop the temporary instance when the probe ends (success, error or
+     timeout).
+3. **Timeout / exit / spawn.** If the agent has not finished within
+   `timeout_ms` from the start of its probe it fails with `-32091`; late
+   responses are ignored. An agent process that exits first fails with
+   `-32092`. A spawn failure is `-32022` with the OS error.
+4. **Result.** On success the controls are persisted in `model_catalog` as an
+   entry with `source: "probe"` (or `"live"` for live reuse),
+   `error: null`; model variants already learned are preserved. On failure the
+   previous controls are kept (or an empty entry is created) and `error` is
+   recorded.
+5. **Notifications and reply.** As soon as one agent finishes, the requesting
+   connection receives
+   `models.updated {agent, entry}` on success, or
+   `models.updated {agent, error: {code, message}}` on failure. When every
+   agent of the call has finished, the reply above is sent. Only the
+   requesting connection gets these notifications.
+
+**Joining.** If a refresh of the same `agent` id is already running (from any
+connection), a new call does not start a second one: it waits for the running
+one and receives the same `models.updated` and per-agent result.
+
+**Idle.** A running refresh counts as busy for idle exit (section 8). If the
+requesting connection closes, the refresh still finishes and updates the
+cache; its notifications and reply are dropped.
+
+### 23.4 Passive capture
+
+The relay automatically updates `model_catalog` from live sessions (with or
+without the event log):
+
+- a successful `session/new` or `session/load` response containing
+  `configOptions` or `modes`;
+- a successful `session/set_config_option` response containing
+  `configOptions` (when the switched option is the `model` category, the
+  response's `configOptions` are also recorded under
+  `model_variants[model_id].config_options`);
+- a `session/update` with `sessionUpdate == "config_option_update"` containing
+  `configOptions` or `modes`.
+
+Passive entries use `source: "live"`, clear `error`, preserve known
+`model_variants`, and update `updated_at`.
+
+### 23.5 Error codes
+
+| Code | Meaning |
+|---|---|
+| -32090 | probe `session/new` (or initialize) failed without controls |
+| -32091 | model catalog refresh timed out |
+| -32092 | agent process exited during model refresh |
+| -32093 | agent reported no models or controls |

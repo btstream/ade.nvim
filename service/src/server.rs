@@ -18,6 +18,7 @@ use crate::protocol::{self, Local};
 use crate::recorder::Recorder;
 use crate::runtime::StopTimeouts;
 use crate::team::{self, SharedTokens};
+use crate::thread_store::ThreadStore;
 use crate::transport::{self, Listener, Stream};
 use crate::{token, API_VERSION};
 
@@ -179,6 +180,18 @@ pub async fn serve(options: ServeOptions) -> Result<ServeStatus> {
         Recorder::disabled()
     };
 
+    prepare_state_dir(&paths)?;
+    let threads_db = paths.threads_db_path();
+    let thread_store = tokio::task::spawn_blocking(move || ThreadStore::open(&threads_db))
+        .await
+        .context("waiting for the thread store to open")?
+        .with_context(|| {
+            format!(
+                "opening the thread store {}",
+                paths.threads_db_path().display()
+            )
+        })?;
+
     let mut listener = Listener::bind(paths.socket())
         .with_context(|| format!("binding socket {}", socket_string(&paths)))?;
     let socket = socket_string(&paths);
@@ -205,7 +218,8 @@ pub async fn serve(options: ServeOptions) -> Result<ServeStatus> {
     )
     .with_limits(crate::hub::Limits::from_env())
     .with_teams(Arc::clone(&tokens))
-    .with_event_log(options.event_log, options.event_log_max_mb, recorder);
+    .with_event_log(options.event_log, options.event_log_max_mb, recorder)
+    .with_thread_store(Arc::new(thread_store));
     let hub_task = tokio::spawn(hub.run());
 
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<ConnectionEvent>();
@@ -624,12 +638,47 @@ fn parse_error() -> Value {
 /// `NVIM_ADE_SERVER_DIR`) is tightened when the service created it, or when it
 /// holds nothing but the service's own files; a shared directory the user
 /// pointed at by accident (for example `/tmp`) is left alone.
+fn check_directory(path: &std::path::Path, label: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("{label} {} is a symlink", path.display());
+        }
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => bail!("{label} {} is not a directory", path.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            Err(error).with_context(|| format!("reading metadata of {} {}", label, path.display()))
+        }
+    }
+}
+
 fn prepare_dir(paths: &Paths) -> Result<()> {
     let dir = paths.dir();
-    let existed = dir.exists();
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("creating service directory {}", dir.display()))?;
+    let existed = check_directory(dir, "service directory")?;
+    if !existed {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating service directory {}", dir.display()))?;
+    }
     if !existed || paths.private_dir() || contains_only_service_files(dir) {
+        set_dir_permissions(dir)?;
+    }
+    Ok(())
+}
+
+/// Prepare the persistent state directory (PROTOCOL.md 22): create it, and
+/// tighten it to 0700 when it comes from a default location.
+fn prepare_state_dir(paths: &Paths) -> Result<()> {
+    let dir = paths.state_dir();
+    if dir == paths.dir() {
+        // The service directory was already prepared above.
+        return Ok(());
+    }
+    let existed = check_directory(dir, "state directory")?;
+    if !existed {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating state directory {}", dir.display()))?;
+    }
+    if !existed || paths.private_state_dir() {
         set_dir_permissions(dir)?;
     }
     Ok(())
@@ -645,6 +694,10 @@ fn contains_only_service_files(dir: &std::path::Path) -> bool {
         crate::paths::TOKEN_FILE_NAME,
         crate::paths::LOCK_FILE_NAME,
         "nvim_ade_server.token.tmp",
+        "threads",
+        "threads.sqlite3",
+        "threads.sqlite3-wal",
+        "threads.sqlite3-shm",
         crate::logging::LOG_NAME,
         crate::logging::ROTATED_NAME,
     ];
@@ -810,5 +863,62 @@ mod tests {
     fn empty_idle_timeout_env_is_ignored() {
         let timeout = idle_timeout_from(None, env(&[(IDLE_TIMEOUT_ENV, "  ")])).expect("default");
         assert_eq!(timeout, DEFAULT_IDLE_TIMEOUT);
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "nvim-ade-server-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    #[test]
+    fn contains_only_service_files_accepts_threads_state_entries() {
+        let dir = temp_dir("service-files");
+        std::fs::create_dir_all(dir.join("threads")).expect("threads dir");
+        std::fs::write(dir.join(crate::paths::TOKEN_FILE_NAME), b"t").expect("token");
+        std::fs::write(dir.join(crate::paths::LOCK_FILE_NAME), b"l").expect("lock");
+        std::fs::write(dir.join("threads.sqlite3"), b"").expect("threads db");
+        std::fs::write(dir.join("threads.sqlite3-wal"), b"").expect("wal");
+        std::fs::write(dir.join("threads.sqlite3-shm"), b"").expect("shm");
+        assert!(
+            contains_only_service_files(&dir),
+            "thread state entries must be recognised on restart"
+        );
+        std::fs::write(dir.join("unrelated"), b"").expect("unrelated");
+        assert!(!contains_only_service_files(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_state_dir_rejects_a_symlink() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("state-symlink");
+        let runtime = root.join("runtime");
+        let real_state = root.join("real-state");
+        std::fs::create_dir_all(&runtime).expect("runtime");
+        std::fs::create_dir_all(&real_state).expect("real state");
+        let state_link = root.join("state-link");
+        symlink(&real_state, &state_link).expect("state symlink");
+        let runtime_os = runtime.as_os_str().to_owned();
+        let state_os = state_link.as_os_str().to_owned();
+        let paths = Paths::resolve_from(move |key| match key {
+            "NVIM_ADE_SERVER_DIR" => Some(runtime_os.clone()),
+            "NVIM_ADE_SERVER_STATE_DIR" => Some(state_os.clone()),
+            _ => None::<OsString>,
+        })
+        .expect("resolve paths");
+        let error = prepare_state_dir(&paths).expect_err("symlink state dir refused");
+        assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
