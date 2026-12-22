@@ -274,9 +274,12 @@ end
 ---@param agent string
 ---@param cwd string
 ---@param cb fun(ok: boolean, client: table|nil, err: any|nil)
+---@param opts {activate?: boolean}|nil
 ---@return table|nil
-function Connection:ensure_agent_client(agent, cwd, cb)
+function Connection:ensure_agent_client(agent, cwd, cb, opts)
   cb = cb or function() end
+  opts = type(opts) == "table" and opts or {}
+  local activate = opts.activate ~= false
   local S = self.state()
   S.conn.clients = S.conn.clients or {}
   local cfg = self.config() or {}
@@ -289,14 +292,18 @@ function Connection:ensure_agent_client(agent, cwd, cb)
     and (active.cwd == nil or active.cwd == cwd)
   then
     S.conn.clients[key] = active
-    S.conn.client = active
+    if activate then
+      S.conn.client = active
+    end
     cb(true, active)
     return active
   end
   local pooled = S.conn.clients[key]
   if pooled and (type(pooled.is_ready) ~= "function" or pooled:is_ready()) then
-    S.conn.client = pooled
-    S.conn.phase = "ready"
+    if activate then
+      S.conn.client = pooled
+      S.conn.phase = "ready"
+    end
     cb(true, pooled)
     return pooled
   end
@@ -349,7 +356,8 @@ function Connection:ensure_agent_client(agent, cwd, cb)
         if current.conn.client == client and self.generation() == generation then
           self.on_event(name, payload, client)
         elseif
-          current.view
+          self.generation() == generation
+          and current.view
           and current.view.threads
           and type(current.view.threads.on_background_event) == "function"
         then
@@ -370,10 +378,26 @@ function Connection:ensure_agent_client(agent, cwd, cb)
       return
     end
     settled = true
+    if self.generation() ~= generation then
+      -- The connection was torn down or reconfigured while this attach ran.
+      -- Never let a stale background client become the active connection.
+      if S.conn.clients[key] == client then
+        S.conn.clients[key] = nil
+      end
+      pcall(function()
+        if client.leave then
+          client:leave(true)
+        end
+      end)
+      cb(false, nil, "the connection changed while attaching the agent")
+      return
+    end
     if ok then
-      S.conn.client = client
-      S.conn.phase = "ready"
-      self.on_changed()
+      if activate then
+        S.conn.client = client
+        S.conn.phase = "ready"
+        self.on_changed()
+      end
       cb(true, client)
     else
       if S.conn.clients[key] == client then
@@ -520,6 +544,14 @@ function Connection:connect()
       end,
     })
     S.conn.client = client
+  end
+
+  -- Keep the initial/active client in the pool too: background reuse,
+  -- Task:context_current() and teardown disposal all look at this table.
+  S.conn.clients = S.conn.clients or {}
+  local pooled_active = S.conn.client
+  if pooled_active and pooled_active.agent_id and type(pooled_active.cwd) == "string" then
+    S.conn.clients[self:pool_key(pooled_active.agent_id, pooled_active.cwd)] = pooled_active
   end
 
   if not S.conn.client:is_ready() then

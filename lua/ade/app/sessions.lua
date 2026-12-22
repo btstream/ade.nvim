@@ -464,12 +464,27 @@ function Sessions:replay(session_id, opts)
     self:prepare_team(client, cwd)
     local ok, result
     if opts.silent_recovery then
-      client.suppress_replay_updates = true
-      async.finally(function()
-        client.suppress_replay_updates = false
-      end)
-      ok, result = task:call("load_session", session_id, cwd, nil, { silent_recovery = true })
-      client.suppress_replay_updates = false
+      client.suppress_replay_sessions = client.suppress_replay_sessions or {}
+      client.suppress_replay_sessions[session_id] = (client.suppress_replay_sessions[session_id] or 0) + 1
+      local released = false
+      local function release_replay()
+        if released then
+          return
+        end
+        released = true
+        local sessions = client.suppress_replay_sessions
+        if type(sessions) == "table" then
+          local count = (sessions[session_id] or 0) - 1
+          if count <= 0 then
+            sessions[session_id] = nil
+          else
+            sessions[session_id] = count
+          end
+        end
+      end
+      async.finally(release_replay)
+      ok, result = task:call("load_session", session_id, cwd)
+      release_replay()
     else
       ok, result = task:call("load_session", session_id, cwd)
     end

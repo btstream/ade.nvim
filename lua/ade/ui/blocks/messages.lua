@@ -114,7 +114,6 @@ function M.render_assistant(block, ctx)
   local speaker = (ctx.show_speakers or block.show_speaker == true) and block.agent_name or nil
   local head
   local head_group_icon
-  local head_prefix_len = #prefix
   if speaker then
     local icons_mod = require("ade.ui.icons")
     local icon = icons_mod.chat_agent_icon(ic, ctx.icon_overrides, speaker, speaker)
@@ -124,7 +123,6 @@ function M.render_assistant(block, ctx)
     if model and model ~= "" then
       speaker_label = speaker_label .. " (" .. one_line(model) .. ")"
     end
-    head_prefix_len = #prefix
     head = prefix .. speaker_label .. " "
     head_group_icon = speaker_label
   else

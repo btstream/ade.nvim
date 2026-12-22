@@ -74,11 +74,55 @@ local function funct(a, b)
   return nil, a
 end
 
+---Normalize the Rust `bindings` field (always a JSON array on the wire) into
+---a canonical `{ [agent] = binding }` map. Older/mocked callers may already
+---return a map, so both shapes are accepted.
+---@param bindings any
+---@return table<string, table>
+local function normalize_bindings(bindings)
+  local out = {}
+  if type(bindings) ~= "table" then
+    return out
+  end
+  if vim.islist(bindings) then
+    for _, binding in ipairs(bindings) do
+      if type(binding) == "table" and type(binding.agent) == "string" and binding.agent ~= "" then
+        out[binding.agent] = binding
+      end
+    end
+  else
+    for agent, binding in pairs(bindings) do
+      if type(binding) == "table" then
+        if binding.agent == nil then
+          binding.agent = agent
+        end
+        out[agent] = binding
+      end
+    end
+  end
+  return out
+end
+
+---Wrap a thread callback so successful responses carry normalized bindings.
+---@param cb fun(ok: boolean, value: any)|nil
+---@return fun(ok: boolean, value: any)|nil
+local function with_bindings(cb)
+  if type(cb) ~= "function" then
+    return cb
+  end
+  return function(ok, value)
+    if ok and type(value) == "table" then
+      value.bindings = normalize_bindings(value.bindings)
+    end
+    cb(ok, value)
+  end
+end
+
 ---@param connection table
 ---@param params table
 ---@param cb fun(ok: boolean, value: any)
 function M.create(connection, params, cb)
-  send(connection, M.CREATE, params or {}, cb)
+  send(connection, M.CREATE, params or {}, with_bindings(cb))
 end
 
 ---@param connection table
@@ -105,7 +149,7 @@ function M.open(connection, thread_id_or_params, opts_or_cb, maybe_cb)
     params = identify(thread_id_or_params, type(opts_or_cb) == "table" and opts_or_cb or nil)
     cb = maybe_cb or (type(opts_or_cb) == "function" and opts_or_cb or nil)
   end
-  send(connection, M.OPEN, params, cb)
+  send(connection, M.OPEN, params, with_bindings(cb))
 end
 
 ---@param connection table
@@ -172,7 +216,7 @@ end
 ---@param params table
 ---@param cb fun(ok: boolean, value: any)|nil
 function M.promote(connection, params, cb)
-  send(connection, M.PROMOTE, params, cb)
+  send(connection, M.PROMOTE, params, with_bindings(cb))
 end
 
 ---@param connection table
@@ -235,5 +279,6 @@ end
 -- Keep a helper available to callers that need the callback form of a raw
 -- method; exposed for tests and feature-specific flows.
 M._funct = funct
+M.normalize_bindings = normalize_bindings
 
 return M

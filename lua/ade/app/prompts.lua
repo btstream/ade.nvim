@@ -49,6 +49,7 @@ function Prompts.new(opts)
     refresh_title = opts.refresh_title,
     prepare_thread = opts.prepare_thread,
     client_for = opts.client_for,
+    capability_client_for = opts.capability_client_for,
     notify = opts.notify,
   }, Prompts)
 end
@@ -158,9 +159,16 @@ function Prompts:send(session, text, attachments, hooks, retrying)
   -- An agent without `promptCapabilities.image` cannot take an `image` block.
   -- `to_prompt` degrades those to a resource link instead of failing the send,
   -- so a resource_link attachment still works on every agent.
+  local capability_client = client
+  if self.capability_client_for then
+    local target_client = self.capability_client_for(session)
+    if type(target_client) == "table" then
+      capability_client = target_client
+    end
+  end
   local blocks, block_err = context.to_prompt(text, attachments, cfg, {
     supports = function(name)
-      return capabilities.prompt(client, name)
+      return capabilities.prompt(capability_client, name)
     end,
   })
   if block_err then
@@ -222,7 +230,42 @@ function Prompts:send(session, text, attachments, hooks, retrying)
     local send_session_id = session.id
     local prompt_blocks = blocks
     local prepared_abort
+    local prepared_apply
+    local prepared_rollback
     local prepared_for_thread = false
+    local prompt_transmitted = false
+    local aborted_prepared = false
+    local blocks_before_prompt
+    local function abort_prepared()
+      if prepared_abort and not aborted_prepared then
+        aborted_prepared = true
+        pcall(prepared_abort)
+      end
+    end
+    local function no_agent_output()
+      if blocks_before_prompt == nil or #session.blocks < blocks_before_prompt then
+        return false
+      end
+      for index = blocks_before_prompt + 1, #session.blocks do
+        local block = session.blocks[index]
+        if block.kind ~= "notice" and block.kind ~= "error" then
+          return false
+        end
+      end
+      return true
+    end
+    async.finally(function()
+      -- Keep the prepared-turn abort armed until the prompt has actually been
+      -- transmitted; any local error in between must release the server slot
+      -- and roll back the local switch/handoff blocks when no output arrived.
+      if prepared_for_thread and not prompt_transmitted then
+        if prepared_rollback and no_agent_output() then
+          pcall(prepared_rollback)
+          prepared_rollback = nil
+        end
+        abort_prepared()
+      end
+    end)
     if self.prepare_thread and (session.draft_thread or session.thread_id ~= nil) then
       prepared_for_thread = true
       local prep_ok, prepared = async.await(function(done)
@@ -231,8 +274,9 @@ function Prompts:send(session, text, attachments, hooks, retrying)
         end)
       end)
       if session.turn ~= turn then
-        if prep_ok and type(prepared) == "table" and prepared.abort then
-          pcall(prepared.abort)
+        if prep_ok and type(prepared) == "table" then
+          prepared_abort = prepared.abort
+          abort_prepared()
         end
         return
       end
@@ -250,24 +294,39 @@ function Prompts:send(session, text, attachments, hooks, retrying)
       send_session_id = prepared.acp_session_id or session.acp_session_id or session.id
       prompt_blocks = prepared.prompt_blocks or blocks
       prepared_abort = prepared.abort
+      prepared_apply = prepared.apply_local
+      prepared_rollback = prepared.rollback_local
       task.client = send_client
       task.client_generation = send_client.generation
       local ok_check, check_err = pcall(task.check, task)
       if not ok_check then
-        if prepared_abort then
-          pcall(prepared_abort)
-        end
+        abort_prepared()
         error(check_err, 0)
       end
     end
     if prepared_for_thread and session.turn ~= turn then
-      if prepared_abort then
-        pcall(prepared_abort)
-      end
+      abort_prepared()
       return
     end
+    if prepared_apply then
+      local ok_apply, apply_err = pcall(prepared_apply)
+      if not ok_apply then
+        abort_prepared()
+        error(apply_err, 0)
+      end
+    end
+    blocks_before_prompt = #session.blocks
     prompt_sent = true
     local ok, result = task:call("prompt", send_session_id, prompt_blocks, turn)
+    prompt_transmitted = true
+    prepared_abort = nil
+    if not ok and prepared_rollback and no_agent_output() then
+      -- A prompt the server rolled back immediately (for example -32000 auth
+      -- required) must not leave the local switch/handoff blocks or turn flags
+      -- behind. Only roll back when the agent produced no output yet.
+      pcall(prepared_rollback)
+      prepared_rollback = nil
+    end
     if not ok and inline_policy then
       inline_policy:clear_inline(hooks.inline.session and hooks.inline.session.id or nil)
     end

@@ -232,15 +232,17 @@ return function(t)
       service_connection = function()
         return connection
       end,
-      ensure_agent_client = function(_, agent, cwd, cb)
+      ensure_agent_client = function(_, agent, cwd, cb, ensure_opts)
         local client = clients[agent]
         if not client then
           cb(false, nil, "no client for " .. agent)
           return nil
         end
         state.conn.clients[agent .. "\0" .. cwd] = client
-        state.conn.client = client
-        state.conn.phase = "ready"
+        if not (type(ensure_opts) == "table" and ensure_opts.activate == false) then
+          state.conn.client = client
+          state.conn.phase = "ready"
+        end
         cb(true, client)
         return client
       end,
@@ -324,6 +326,9 @@ return function(t)
       end,
       client_for = function(session)
         return threads:client_for(session)
+      end,
+      capability_client_for = function(session)
+        return threads:client_for(session, true)
       end,
       connection = function()
         return state.conn.phase
@@ -720,9 +725,9 @@ return function(t)
       end
       local codex = h.clients.codex
       codex.capabilities = { loadSession = true }
-      codex.on_load = function(_, id, _, opts)
+      codex.on_load = function(_, id)
         t.truthy(h.threads:is_silent_recovery(id))
-        t.eq(true, opts and opts.silent_recovery)
+        t.truthy((codex.suppress_replay_sessions or {})[id] ~= nil and (codex.suppress_replay_sessions or {})[id] > 0)
         h.events:dispatch("session_update", {
           sessionId = id,
           update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "replayed duplicate" } },
@@ -732,7 +737,7 @@ return function(t)
       t.truthy(h.prompts:send(session, "load me", nil))
       t.eq(0, #codex:calls_of("resume_session"))
       t.eq(1, #codex:calls_of("load_session"))
-      t.eq(true, codex:calls_of("load_session")[1].opts.silent_recovery)
+      t.eq(nil, codex:calls_of("load_session")[1].opts)
       t.eq(0, #codex:calls_of("new_session"))
       t.eq(false, binds[1].reset_sync)
       t.eq("ses_B", prepares[1].acp_session_id)
@@ -740,10 +745,31 @@ return function(t)
       for _, block in ipairs(session.blocks) do
         t.falsy(block.text and block.text:find("replayed duplicate", 1, true), "replayed updates must be dropped")
       end
-      t.eq(false, codex.suppress_replay_updates or false)
+      t.eq(nil, (codex.suppress_replay_sessions or {})["ses_B"])
+      t.eq(false, h.threads:is_silent_recovery("ses_B"))
+    end)
 
+    t.it("keeps silent session/load suppression per session and off the wire", function()
       local Client = require("ade.protocol.client")
-      local client = Client.new({ agent = {}, cwd = "/tmp", client_capabilities = {}, on_event = function() end })
+      local inbound = {}
+      local client = Client.new({
+        agent = {},
+        cwd = "/tmp",
+        client_capabilities = {},
+        on_event = function(name, payload)
+          if name == "session_update" then
+            inbound[#inbound + 1] = payload
+          end
+        end,
+      })
+      local handlers = {}
+      client.rpc = {
+        on_notification = function(_, method, fn)
+          handlers[method] = fn
+        end,
+        on_request = function() end,
+      }
+      client:install_handlers()
       local captured
       client.request = function(_, method, params)
         captured = { method = method, params = params }
@@ -751,7 +777,28 @@ return function(t)
       end
       client:load_session("ses_B", "/tmp", nil, { silent_recovery = true })
       t.eq("session/load", captured.method)
-      t.eq(true, captured.params.silent_recovery)
+      t.eq(nil, captured.params.silent_recovery)
+
+      client:suppress_replay("ses_B")
+      t.eq(1, client.suppress_replay_sessions["ses_B"])
+      local update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "x" } }
+      handlers["session/update"]({ sessionId = "ses_B", update = update })
+      t.eq(0, #inbound, "the recovering session's replayed updates are dropped")
+      handlers["session/update"]({ sessionId = "ses_sibling", update = update })
+      t.eq(1, #inbound, "a sibling session on the same pooled client keeps streaming")
+      t.eq("ses_sibling", inbound[1].sessionId)
+
+      client:suppress_replay("ses_B")
+      client:unsuppress_replay("ses_B")
+      t.eq(1, client.suppress_replay_sessions["ses_B"])
+      handlers["session/update"]({ sessionId = "ses_B", update = update })
+      t.eq(1, #inbound)
+      client:unsuppress_replay("ses_B")
+      t.eq(nil, client.suppress_replay_sessions["ses_B"])
+      handlers["session/update"]({ sessionId = "ses_B", update = update })
+      t.eq(2, #inbound)
+      handlers["session/update"]({ update = update })
+      t.eq(3, #inbound, "updates without a sessionId are not suppressed")
     end)
 
     t.it("falls back to session/new + bind_session reset_sync = true", function()
@@ -812,6 +859,21 @@ return function(t)
         text = "old answer",
         agent_name = "alpha",
       })
+      legacy:append({
+        id = "tool:tc-1",
+        kind = "tool",
+        title = "Read file",
+        name = "read",
+        tool_kind = "read",
+        status = "completed",
+        raw_input = { path = "a.txt" },
+      })
+      legacy:append({
+        id = "plan:1",
+        kind = "plan",
+        text = "",
+        entries = { { content = "step one", status = "pending" } },
+      })
       h.state.sess.current = legacy
       h.state.conn.client = h.clients.alpha
       local promote_calls, select_calls = {}, {}
@@ -821,7 +883,7 @@ return function(t)
           {
             thread = { thread_id = "th_legacy", turn_seq = 1, active_agent = "alpha", cwd = params.cwd },
             bindings = {
-              alpha = { agent = "alpha", acp_session_id = "ses_legacy", last_synced_turn = 1 },
+              { agent = "alpha", acp_session_id = "ses_legacy", last_synced_turn = 1 },
             },
           }
       end
@@ -842,9 +904,23 @@ return function(t)
       t.eq(1, #promote_calls)
       t.eq("ses_legacy", promote_calls[1].acp_session_id)
       t.eq("alpha", promote_calls[1].agent)
-      t.eq(1, #promote_calls[1].seed_turns, "both blocks belong to one seeded turn")
-      t.eq("old question", promote_calls[1].seed_turns[1].user)
-      t.eq("old answer", promote_calls[1].seed_turns[1].assistant)
+      t.eq(1, #promote_calls[1].seed_turns, "all blocks belong to one seeded turn")
+      local seed = promote_calls[1].seed_turns[1]
+      t.eq("old question", seed.user)
+      t.eq("old question", seed.user_blocks[1].text)
+      t.eq("old answer", seed.assistant)
+      t.eq("old answer", seed.assistant_text)
+      local saw_tool, saw_plan = false, false
+      for _, update in ipairs(seed.updates or {}) do
+        if update.sessionUpdate == "tool_call" then
+          saw_tool = update.toolCallId == "tc-1" and update.title == "Read file" and update.status == "completed"
+        elseif update.sessionUpdate == "plan" then
+          saw_plan = update.entries and update.entries[1] and update.entries[1].content == "step one"
+        end
+      end
+      t.truthy(saw_tool, "seed updates preserve tool calls")
+      t.truthy(saw_plan, "seed updates preserve plans")
+      t.eq("ses_legacy", legacy.thread_bindings.alpha.acp_session_id)
       t.eq(1, #select_calls)
       t.eq("th_legacy", legacy.thread_id)
       t.eq("codex", legacy.agent_name)
@@ -866,7 +942,7 @@ return function(t)
           seq = 1,
           turn_no = 1,
           agent = "alpha",
-          kind = "_ade/thread_turn_start",
+          kind = 5,
           message = notification_update("_ade/thread_turn_start", {
             thread_id = "th_open",
             turn_no = 1,
@@ -878,17 +954,21 @@ return function(t)
           seq = 2,
           turn_no = 1,
           agent = "alpha",
-          kind = "session/update",
+          kind = 1,
           message = notification_update("session/update", {
             sessionId = "ses_A",
-            update = { sessionUpdate = "user_message_chunk", content = { type = "text", text = "first" } },
+            update = {
+              sessionUpdate = "user_message_chunk",
+              messageId = "ade-thread-1-0",
+              content = { type = "text", text = "first" },
+            },
           }),
         },
         {
           seq = 3,
           turn_no = 1,
           agent = "alpha",
-          kind = "session/update",
+          kind = 1,
           message = notification_update("session/update", {
             sessionId = "ses_A",
             update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "A says" } },
@@ -898,7 +978,7 @@ return function(t)
           seq = 4,
           turn_no = 2,
           agent = "codex",
-          kind = "_ade/thread_turn_start",
+          kind = 5,
           message = notification_update("_ade/thread_turn_start", {
             thread_id = "th_open",
             turn_no = 2,
@@ -911,7 +991,21 @@ return function(t)
           seq = 5,
           turn_no = 2,
           agent = "codex",
-          kind = "session/update",
+          kind = 1,
+          message = notification_update("session/update", {
+            sessionId = "ses_B",
+            update = {
+              sessionUpdate = "user_message_chunk",
+              messageId = "ade-thread-2-0",
+              content = { type = "text", text = "handoff prompt" },
+            },
+          }),
+        },
+        {
+          seq = 6,
+          turn_no = 2,
+          agent = "codex",
+          kind = 1,
           message = notification_update("session/update", {
             sessionId = "ses_B",
             update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "B says" } },
@@ -969,27 +1063,58 @@ return function(t)
       t.eq("codex", agent_blocks[2].agent_name)
       t.eq("A says", agent_blocks[1].text)
       t.eq("B says", agent_blocks[2].text)
+      local user_texts = {}
+      for _, block in ipairs(session.blocks) do
+        if block.kind == "user" then
+          user_texts[#user_texts + 1] = block.text
+        end
+      end
+      t.eq({ "first", "handoff prompt" }, user_texts, "replayed synthetic handoff user chunks are kept")
 
       local before_blocks = #session.blocks
-      h.connection:emit("thread.event", {
-        thread_id = "th_open",
-        seq = 6,
-        turn_no = 3,
-        agent = "claude",
-        kind = "_ade/thread_turn_start",
-        message = notification_update("_ade/thread_turn_start", {
-          thread_id = "th_open",
-          turn_no = 3,
-          agent = "claude",
-          model = "m3",
-        }),
-      })
       h.connection:emit("thread.event", {
         thread_id = "th_open",
         seq = 7,
         turn_no = 3,
         agent = "claude",
-        kind = "session/update",
+        kind = 5,
+        message = notification_update("_ade/thread_turn_start", {
+          thread_id = "th_open",
+          turn_no = 3,
+          agent = "claude",
+          model = "m3",
+          handoff = { from_turn = 2, to_turn = 2, bytes = 256, truncated = false },
+        }),
+      })
+      h.connection:emit("thread.event", {
+        thread_id = "th_open",
+        seq = 8,
+        turn_no = 3,
+        agent = "claude",
+        kind = 1,
+        message = notification_update("session/update", {
+          sessionId = "ses_C",
+          update = {
+            sessionUpdate = "user_message_chunk",
+            messageId = "ade-thread-3-0",
+            content = { type = "text", text = "live synthetic" },
+          },
+        }),
+      })
+      t.truthy(session.suppress_user_echo)
+      h.events:dispatch("session_update", {
+        sessionId = session.id,
+        update = {
+          sessionUpdate = "user_message_chunk",
+          content = { type = "text", text = "live echo" },
+        },
+      })
+      h.connection:emit("thread.event", {
+        thread_id = "th_open",
+        seq = 9,
+        turn_no = 3,
+        agent = "claude",
+        kind = 1,
         message = notification_update("session/update", {
           sessionId = "ses_C",
           update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "C says" } },
@@ -1000,7 +1125,315 @@ return function(t)
       t.eq("C says", last.text)
       t.eq("claude", last.agent_name)
       t.eq("m3", last.model_name)
+      local live_user_texts = {}
+      for _, block in ipairs(session.blocks) do
+        if block.kind == "user" then
+          live_user_texts[#live_user_texts + 1] = block.text
+        end
+      end
+      t.eq({ "first", "handoff prompt", "live synthetic" }, live_user_texts)
       t.truthy(h.rendered() > 0)
+    end)
+
+    t.it("normalizes array bindings and recovers A -> B -> A after thread.open", function()
+      local ServiceThreads = require("ade.service.threads")
+      local created_value
+      ServiceThreads.create({
+        request = function(_, _, _, cb)
+          cb(true, {
+            thread = { thread_id = "th_create" },
+            bindings = { { agent = "claude", acp_session_id = "ses_cl", last_synced_turn = 0 } },
+          })
+        end,
+      }, { agent = "claude" }, function(_, value)
+        created_value = value
+      end)
+      t.eq("ses_cl", created_value.bindings.claude.acp_session_id)
+
+      local h = harness()
+      local binding_map = {
+        alpha = { agent = "alpha", last_synced_turn = 2 },
+        codex = { agent = "codex", last_synced_turn = 2 },
+      }
+      local prepare_calls, select_calls = {}, {}
+      h.connection.handlers["thread.open"] = function()
+        return true,
+          {
+            thread = {
+              thread_id = "th_aba",
+              cwd = "/tmp/project",
+              title = "ABA",
+              active_agent = "alpha",
+              active_model = "m1",
+              active_thinking = "low",
+              active_mode = "build",
+              turn_seq = 2,
+              agents_used = { "alpha", "codex" },
+              updated_at = 1,
+            },
+            bindings = {
+              { agent = "alpha", acp_session_id = "ses_A", last_synced_turn = 2 },
+              { agent = "codex", acp_session_id = "ses_B", last_synced_turn = 2 },
+            },
+            events = {},
+            last_seq = 0,
+          }
+      end
+      h.connection.handlers["thread.bind_session"] = bind_handler()
+      h.connection.handlers["thread.select_target"] = function(params)
+        select_calls[#select_calls + 1] = params
+        return true,
+          {
+            thread = {
+              thread_id = "th_aba",
+              active_agent = params.agent,
+              active_model = params.model or "m1",
+              active_thinking = params.thinking or "low",
+              turn_seq = 2,
+            },
+            binding = vim.deepcopy(binding_map[params.agent]),
+            pending_handoff = { from_turn = 1, to_turn = 2, turn_count = 2 },
+          }
+      end
+      h.connection.handlers["thread.prepare_turn"] = function(params)
+        prepare_calls[#prepare_calls + 1] = params
+        local turn_no = 2 + #prepare_calls
+        local handoff = #prepare_calls > 1 and { from_turn = 1, to_turn = 2, turn_count = 2 } or nil
+        return true,
+          {
+            turn_no = turn_no,
+            prompt_blocks = vim.deepcopy(params.user_blocks or {}),
+            handoff = handoff,
+          }
+      end
+      h.connection.handlers["models.cached"] = function()
+        return true, { agents = {} }
+      end
+      local alpha, codex = h.clients.alpha, h.clients.codex
+      alpha.on_resume = function()
+        return true, { configOptions = config_options("m1", "low") }
+      end
+      codex.on_resume = function()
+        return true, { configOptions = config_options("m2", "high") }
+      end
+      t.truthy(h.threads:open_thread("th_aba", { cwd = "/tmp/project" }))
+      local session = h.state.sess.current
+      t.eq("ses_A", session.thread_bindings.alpha and session.thread_bindings.alpha.acp_session_id)
+      t.eq("ses_B", session.thread_bindings.codex and session.thread_bindings.codex.acp_session_id)
+
+      t.truthy(h.prompts:send(session, "turn a1", nil))
+      t.truthy(h.threads:switch_agent("codex", { model = "m2", thinking = "high" }))
+      t.eq("codex", select_calls[1].agent)
+      t.truthy(h.prompts:send(session, "turn b", nil))
+      -- Simulate the alpha process having exited between turns: recovery must
+      -- come from the binding loaded by thread.open, not from live state.
+      h.threads.live_sessions[h.clients.alpha] = nil
+      t.truthy(h.threads:switch_agent("alpha", { model = "m1", thinking = "low" }))
+      t.eq("alpha", select_calls[2].agent)
+      t.truthy(h.prompts:send(session, "turn a2", nil))
+
+      local alpha_resumes = alpha:calls_of("resume_session")
+      local codex_resumes = codex:calls_of("resume_session")
+      t.eq(2, #alpha_resumes)
+      t.eq("ses_A", alpha_resumes[1].id)
+      t.eq("ses_A", alpha_resumes[2].id)
+      t.eq(1, #codex_resumes)
+      t.eq("ses_B", codex_resumes[1].id)
+      t.eq(0, #alpha:calls_of("new_session"))
+      t.eq(0, #codex:calls_of("new_session"))
+    end)
+
+    t.it("orders live switch/handoff before the user block and rolls back on immediate prompt failure", function()
+      local h = harness()
+      h.threads:new_draft({ agent = "alpha" })
+      local session = h.state.sess.current
+      local prepare_n = 0
+      h.connection.handlers["thread.create"] = function(params)
+        return true,
+          {
+            thread = {
+              thread_id = "th_order",
+              cwd = params.cwd,
+              active_agent = "alpha",
+              active_model = "m1",
+              active_thinking = "low",
+              turn_seq = 0,
+              agents_used = {},
+            },
+            bindings = {},
+          }
+      end
+      h.connection.handlers["thread.bind_session"] = bind_handler()
+      h.connection.handlers["thread.select_target"] = function(params)
+        return true,
+          {
+            thread = {
+              thread_id = "th_order",
+              active_agent = params.agent,
+              active_model = params.model,
+              active_thinking = params.thinking,
+              turn_seq = 1,
+            },
+            binding = { agent = params.agent },
+            pending_handoff = { from_turn = 1, to_turn = 1, turn_count = 1 },
+          }
+      end
+      h.connection.handlers["thread.prepare_turn"] = function(params)
+        prepare_n = prepare_n + 1
+        if params.agent == "alpha" then
+          return true,
+            {
+              turn_no = 1,
+              prompt_blocks = vim.deepcopy(params.user_blocks or {}),
+              handoff = nil,
+            }
+        end
+        return true,
+          {
+            turn_no = 2,
+            prompt_blocks = vim.deepcopy(params.user_blocks or {}),
+            handoff = { from_turn = 1, to_turn = 1, bytes = 512, truncated = false },
+          }
+      end
+      h.connection.handlers["models.cached"] = function()
+        return true, { agents = {} }
+      end
+
+      t.truthy(h.prompts:send(session, "first question", nil))
+      t.truthy(h.threads:switch_agent("codex", { model = "m2", thinking = "high" }))
+      local pending_before = session.pending_handoff
+      t.truthy(pending_before)
+      local codex = h.clients.codex
+      codex.on_prompt = function()
+        return false, { code = -32000, message = "authentication required" }
+      end
+      h.prompts:send(session, "failed question", nil)
+
+      local function kinds()
+        local out = {}
+        for _, block in ipairs(session.blocks) do
+          out[#out + 1] = block.kind
+        end
+        return out
+      end
+      local after_failure = kinds()
+      t.falsy(vim.tbl_contains(after_failure, "agent_switch"), "failed prompt rolls back the switch divider")
+      t.falsy(vim.tbl_contains(after_failure, "handoff"), "failed prompt rolls back the handoff block")
+      t.eq("alpha", session.turn_agent)
+      t.eq(1, session.thread_turn_seq)
+      t.eq(pending_before, session.pending_handoff)
+      t.falsy(session.suppress_user_echo)
+      t.eq(nil, session.active_turn_handoff)
+      t.eq({ "alpha" }, session.agents_used)
+
+      codex.on_prompt = function(_, _, _)
+        h.events:dispatch("session_update", {
+          sessionId = "ses_codex",
+          update = { sessionUpdate = "agent_message_chunk", content = { type = "text", text = "B reply" } },
+        })
+        return true, { stopReason = "end_turn" }
+      end
+      t.truthy(h.prompts:send(session, "retry question", nil))
+      local last_switch, last_handoff, last_user, last_agent = 0, 0, 0, 0
+      for index, block in ipairs(session.blocks) do
+        if block.kind == "agent_switch" then
+          last_switch = index
+        elseif block.kind == "handoff" then
+          last_handoff = index
+        elseif block.kind == "user" then
+          last_user = index
+        elseif block.kind == "agent" then
+          last_agent = index
+        end
+      end
+      t.truthy(last_switch > 0)
+      t.truthy(last_handoff > 0)
+      t.truthy(last_agent > last_user)
+      t.truthy(last_handoff < last_user)
+      t.truthy(last_switch < last_handoff)
+      local switch_count, handoff_count = 0, 0
+      for _, block in ipairs(session.blocks) do
+        if block.kind == "agent_switch" then
+          switch_count = switch_count + 1
+        elseif block.kind == "handoff" then
+          handoff_count = handoff_count + 1
+        end
+      end
+      t.eq(1, switch_count)
+      t.eq(1, handoff_count)
+      t.eq("codex", session.turn_agent)
+      t.eq(2, session.thread_turn_seq)
+    end)
+
+    t.it("aborts a prepared thread turn when the local prompt path throws before transmit", function()
+      local h = harness()
+      h.threads:new_draft({ agent = "alpha" })
+      local session = h.state.sess.current
+      local aborts = {}
+      h.connection.handlers["thread.create"] = function(params)
+        return true,
+          {
+            thread = {
+              thread_id = "th_abort",
+              cwd = params.cwd,
+              active_agent = "alpha",
+              active_model = "m1",
+              active_thinking = "low",
+              turn_seq = 0,
+              agents_used = {},
+            },
+            bindings = {},
+          }
+      end
+      h.connection.handlers["thread.bind_session"] = bind_handler()
+      h.connection.handlers["thread.select_target"] = function(params)
+        return true,
+          {
+            thread = {
+              thread_id = "th_abort",
+              active_agent = params.agent,
+              active_model = params.model,
+              active_thinking = params.thinking,
+              turn_seq = 1,
+            },
+            binding = { agent = params.agent },
+            pending_handoff = { from_turn = 1, to_turn = 1, turn_count = 1 },
+          }
+      end
+      h.connection.handlers["thread.prepare_turn"] = function(params)
+        if params.agent == "alpha" then
+          return true, { turn_no = 1, prompt_blocks = vim.deepcopy(params.user_blocks or {}), handoff = nil }
+        end
+        return true,
+          {
+            turn_no = 2,
+            prompt_blocks = vim.deepcopy(params.user_blocks or {}),
+            handoff = { from_turn = 1, to_turn = 1, bytes = 512, truncated = false },
+          }
+      end
+      h.connection.handlers["thread.abort_prepared"] = function(params)
+        aborts[#aborts + 1] = params
+        return true, {}
+      end
+      h.connection.handlers["models.cached"] = function()
+        return true, { agents = {} }
+      end
+
+      t.truthy(h.prompts:send(session, "first question", nil))
+      t.truthy(h.threads:switch_agent("codex", { model = "m2", thinking = "high" }))
+      h.clients.codex.on_prompt = function()
+        error("local failure before transmit")
+      end
+      h.prompts:send(session, "second question", nil)
+      t.eq(1, #aborts)
+      t.eq("th_abort", aborts[1].thread_id)
+      t.eq(2, aborts[1].turn_no)
+      for _, block in ipairs(session.blocks) do
+        t.truthy(block.kind ~= "agent_switch" and block.kind ~= "handoff")
+      end
+      t.eq("alpha", session.turn_agent)
+      t.eq(1, session.thread_turn_seq)
+      t.falsy(session.suppress_user_echo)
     end)
   end)
 
@@ -1364,6 +1797,247 @@ return function(t)
       t.eq(1, created[1].left)
       t.eq(1, created[2].left)
       t.eq({}, state.conn.clients)
+    end)
+
+    t.it("keeps warm_agent off the active connection and settles dead background clients", function()
+      local h = harness()
+      local active = h.clients.alpha
+      h.state.conn.client = active
+      h.state.conn.phase = "ready"
+      h.state.conn.clients["alpha\0/tmp/project"] = active
+      h.threads:warm_agent("codex", "/tmp/project")
+      t.eq(active, h.state.conn.client, "a background warm must not replace the active client")
+      t.eq("ready", h.state.conn.phase)
+      t.eq(h.clients.codex, h.state.conn.clients["codex\0/tmp/project"])
+
+      local bg = h.state.sess.runtime:create("thread-bg", "/tmp/project", {})
+      bg.cwd = "/tmp/project"
+      bg.thread_id = "th_bg"
+      bg.draft_thread = false
+      bg.agent_name = "codex"
+      bg.profile = Agents.get(h.config.agents.codex, "codex")
+      bg.thread_bindings = {
+        codex = { agent = "codex", acp_session_id = "ses_bg", last_synced_turn = 0 },
+      }
+      bg.acp_session_id = "ses_bg"
+      bg.acp_agent = "codex"
+      bg.status = "running"
+      bg.suppress_user_echo = true
+      bg.active_turn_handoff = { from_turn = 1, to_turn = 1 }
+      local cancelled = false
+      bg.prompt_task = {
+        cancel = function()
+          cancelled = true
+        end,
+      }
+      h.clients.codex.sessions = { "ses_bg" }
+      h.threads:on_background_event(h.clients.codex, "exit", {})
+      t.eq(nil, h.state.conn.clients["codex\0/tmp/project"], "the dead background client is evicted")
+      t.eq(active, h.state.conn.client)
+      t.eq("idle", bg.status)
+      t.eq(nil, bg.prompt_task)
+      t.eq(nil, bg.suppress_user_echo)
+      t.eq(nil, bg.active_turn_handoff)
+      t.truthy(cancelled)
+      t.match("Background turn in codex failed", h.notifications[#h.notifications].message)
+    end)
+
+    t.it("registers the initial connect client and rejects stale attaches", function()
+      local Connection = require("ade.app.connection")
+      local client_mod = require("ade.protocol.client")
+      local original_new = client_mod.new
+      local created = {}
+      local pending_start = false
+      local start_waiters = {}
+      client_mod.new = function(opts)
+        local c = {
+          agent_id = opts.agent_id,
+          cwd = opts.cwd,
+          generation = 1,
+          left = 0,
+          stopped = 0,
+          ready = false,
+          handler = opts.on_event,
+        }
+        function c:is_ready()
+          return self.ready
+        end
+        function c:start(cb)
+          if pending_start then
+            start_waiters[#start_waiters + 1] = cb
+            return
+          end
+          self.ready = true
+          cb(true, nil)
+        end
+        function c:leave()
+          self.left = self.left + 1
+        end
+        function c:shutdown()
+          self.stopped = self.stopped + 1
+        end
+        created[#created + 1] = c
+        return c
+      end
+      t.cleanup(function()
+        client_mod.new = original_new
+      end)
+      local cfg = config({
+        backend = "direct",
+        agents = {
+          alpha = { command = "alpha", args = {}, profile = "generic", source = "external" },
+          codex = { command = "codex", args = {}, profile = "codex", source = "external" },
+        },
+      })
+      local state = Stores.new()
+      state.config = cfg
+      local current_generation = 0
+      local connection = Connection.new({
+        config = function()
+          return cfg
+        end,
+        resolve_cwd = function()
+          return "/tmp/project"
+        end,
+        state = function()
+          return state
+        end,
+        generation = function()
+          return current_generation
+        end,
+        reset_operations = function() end,
+        on_event = function() end,
+        notify = function() end,
+        on_changed = function() end,
+        on_ready = function() end,
+        on_start_failed = function() end,
+        runtime_lost = function() end,
+        reset_permissions = function() end,
+        stop_animation = function() end,
+        interactions = function() end,
+        on_render = function() end,
+        store = function()
+          return nil
+        end,
+        service = {
+          has_feature = function()
+            return false
+          end,
+          request = function() end,
+        },
+      })
+      connection:connect()
+      t.eq(1, #created)
+      t.eq(created[1], state.conn.client)
+      t.eq(created[1], state.conn.clients["alpha\0/tmp/project"], "the connect client is in the pool")
+
+      pending_start = true
+      local attach_ok, attach_client, attach_err = nil, nil, nil
+      local stale = connection:ensure_agent_client("codex", "/tmp/project", function(ok, client, err)
+        attach_ok, attach_client, attach_err = ok, client, err
+      end)
+      t.truthy(stale)
+      t.eq(2, #created)
+      current_generation = 1
+      t.eq(1, #start_waiters)
+      start_waiters[1](true, nil)
+      t.truthy(vim.wait(1000, function()
+        return attach_ok ~= nil
+      end, 10))
+      t.eq(false, attach_ok)
+      t.eq(nil, attach_client)
+      t.match("connection changed", attach_err)
+      t.eq(created[1], state.conn.client, "a stale attach cannot replace the active client")
+      t.eq(nil, state.conn.clients["codex\0/tmp/project"])
+      t.eq(1, stale.left, "the stale client is released")
+    end)
+
+    t.it("disposes pooled non-active clients when setup reconfigures", function()
+      local controller = require("ade.controller")
+      local setup_cfg = {
+        backend = "service",
+        agent = "alpha",
+        ui = { icons = false },
+        agents = {
+          alpha = { command = "alpha", args = {}, profile = "generic" },
+          codex = { command = "codex", args = {}, profile = "codex" },
+        },
+      }
+      controller.setup(vim.deepcopy(setup_cfg), { discard_queued = true })
+      local S = controller.state()
+      local active = { left = 0 }
+      function active:leave()
+        self.left = self.left + 1
+      end
+      local pooled = { left = 0 }
+      function pooled:leave()
+        self.left = self.left + 1
+      end
+      S.conn.client = active
+      S.conn.clients = {
+        ["alpha\0/tmp/project"] = active,
+        ["codex\0/tmp/project"] = pooled,
+      }
+      S.conn.service.terminate = function() end
+      controller.setup(vim.deepcopy(setup_cfg), { discard_queued = true })
+      t.eq(1, active.left)
+      t.eq(1, pooled.left, "pooled clients are disposed before the pool table is cleared")
+      t.eq({}, controller.state().conn.clients)
+    end)
+
+    t.it("marks shared-thread tool blocks awaiting when interactions resolve by ACP session id", function()
+      local controller = require("ade.controller")
+      controller.setup({
+        backend = "service",
+        agent = "alpha",
+        ui = { icons = false },
+        agents = {
+          alpha = { command = "alpha", args = {}, profile = "generic" },
+          codex = { command = "codex", args = {}, profile = "codex" },
+        },
+      }, { discard_queued = true })
+      local S = controller.state()
+      local session = S.sess.runtime:create("thread-interactions", "/tmp/project", {})
+      session.agent_name = "codex"
+      session.profile = Agents.get(S.config.agents.codex, "codex")
+      session.acp_session_id = "ses_thread_B"
+      session.thread_bindings = {
+        codex = { agent = "codex", acp_session_id = "ses_thread_B", last_synced_turn = 0 },
+      }
+      session:configure({ configOptions = config_options("m1", "low") })
+      reducer.apply(session, {
+        sessionUpdate = "tool_call",
+        toolCallId = "tc_shared",
+        title = "Read file",
+        status = "in_progress",
+      })
+      S.sess.current = session
+      local interactions = S.view.interactions
+      interactions.policies = {}
+      interactions.presenters = {
+        elicitation = {
+          present = function()
+            return true
+          end,
+          dismiss = function() end,
+        },
+      }
+      local responded = false
+      local interaction = interactions:open("elicitation", {
+        sessionId = "ses_thread_B",
+        toolCallId = "tc_shared",
+        elicitationId = "e1",
+      }, function()
+        responded = true
+      end, 42)
+      local block = session.tools["tc_shared"]
+      t.truthy(block)
+      t.eq("answer", block.awaiting)
+      t.eq(interaction.id, block.interaction_id)
+      t.truthy(interactions:answer(interaction.id, { action = "accept" }))
+      t.eq(nil, block.awaiting)
+      t.eq(nil, block.interaction_id)
+      t.truthy(responded)
     end)
 
     t.it("opens bound threads from :Ade agents <CR> and creates a Draft Thread with n", function()

@@ -198,7 +198,7 @@ function M.new(id, cwd, limits)
     desired_mode = nil,
     pending_handoff = nil,
     active_turn_handoff = nil,
-    suppress_user_echo = false,
+    suppress_user_echo = nil,
     agents_used = {},
     turn_agent = nil,
     turn_model = nil,
@@ -343,6 +343,8 @@ function Session:cancel_turn()
     return false
   end
   self.status = "cancelling"
+  self.active_turn_handoff = nil
+  self.suppress_user_echo = nil
   self:finish_thought()
   for _, block in ipairs(self.blocks) do
     if block.kind == "tool" and (block.status == "pending" or block.status == "in_progress") then
@@ -588,7 +590,7 @@ function Session:finish_turn(stop_reason)
   self.pending_user = nil
   self.stop_reason = stop_reason
   self.active_turn_handoff = nil
-  self.suppress_user_echo = false
+  self.suppress_user_echo = nil
 end
 
 ---Human explanation for a stop reason that ended the turn early.

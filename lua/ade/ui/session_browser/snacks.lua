@@ -76,11 +76,11 @@ local function render_preview(entry)
   if type(entry.cwd) == "string" and entry.cwd ~= "" then
     lines[#lines + 1] = "- **Directory**: `" .. entry.cwd .. "`"
   end
-  local updated = model.short_time(entry.updatedAt)
+  local updated = model.short_time(entry.updated_at or entry.updatedAt or entry.created_at or entry.createdAt)
   if updated ~= "" then
     lines[#lines + 1] = "- **Updated**: " .. updated
   end
-  local created = model.short_time(entry.createdAt)
+  local created = model.short_time(entry.created_at or entry.createdAt)
   if created ~= "" then
     lines[#lines + 1] = "- **Created**: " .. created
   end
@@ -189,7 +189,7 @@ function M.open(view)
       local current = entry.thread_id ~= nil and entry.thread_id == state.current_thread_id
         or (entry.thread_id == nil and entry.agent == state.current_agent and entry.sessionId == state.current_id)
       local marker = current and (icon_set.arrow_right .. " ") or "  "
-      local when_text = model.short_time(entry.updatedAt or entry.createdAt)
+      local when_text = model.short_time(entry.updated_at or entry.updatedAt or entry.created_at or entry.createdAt)
       local item_hl = highlights.is_customized(HL.item) and HL.item or nil
 
       local ret = {

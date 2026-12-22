@@ -367,6 +367,50 @@ local function error_reply(ident, code, message, data)
   return { jsonrpc = "2.0", id = ident, error = payload }
 end
 
+---The Rust backend stores bindings keyed by agent but serializes them as a
+---JSON array on the wire. Mirror that shape in replies so Lua normalization is
+---exercised by the tests.
+---@param bindings table|nil
+---@return table[]
+local function bindings_wire(bindings)
+  local list = {}
+  for agent, binding in pairs(bindings or {}) do
+    if type(binding) == "table" then
+      local item = vim.deepcopy(binding)
+      item.agent = item.agent or agent
+      list[#list + 1] = item
+    end
+  end
+  table.sort(list, function(a, b)
+    return tostring(a.agent) < tostring(b.agent)
+  end)
+  return list
+end
+
+---Mirror the Rust EventKind numeric values (1 = agent notification,
+---5 = synthetic).
+---@param events table[]|nil
+---@return table[]
+local function events_wire(events)
+  local list = {}
+  for _, event in ipairs(events or {}) do
+    local item = vim.deepcopy(event)
+    if type(item.kind) == "string" then
+      if item.kind == "session/update" then
+        item.kind = 1
+      elseif
+        item.kind == "_ade/thread_turn_start"
+        or item.kind == "_ade/thread_turn_end"
+        or item.kind == "synthetic"
+      then
+        item.kind = 5
+      end
+    end
+    list[#list + 1] = item
+  end
+  return list
+end
+
 ---Publish a `team.board_changed` notification (19.2).
 ---@param team_id string
 ---@param rev integer
@@ -1343,7 +1387,7 @@ function Server:dispatch(message, client)
       updated_at = now,
     }
     self.threads[id] = { thread = thread, bindings = {}, events = {}, last_seq = 0 }
-    return { jsonrpc = "2.0", id = ident, result = { thread = vim.deepcopy(thread), bindings = vim.empty_dict() } }
+    return { jsonrpc = "2.0", id = ident, result = { thread = vim.deepcopy(thread), bindings = {} } }
   end
   if method == "thread.list" then
     local list = {}
@@ -1370,8 +1414,8 @@ function Server:dispatch(message, client)
       id = ident,
       result = {
         thread = vim.deepcopy(record.thread),
-        bindings = vim.deepcopy(record.bindings),
-        events = vim.deepcopy(record.events or {}),
+        bindings = bindings_wire(record.bindings),
+        events = events_wire(record.events),
         last_seq = record.last_seq or 0,
       },
     }
@@ -1486,16 +1530,95 @@ function Server:dispatch(message, client)
       last_synced_turn = turn_seq,
       updated_at = now,
     }
+    local events = {}
+    local seq = 0
+    for index, turn in ipairs(type(params.seed_turns) == "table" and params.seed_turns or {}) do
+      local turn_no = index
+      local turn_agent = turn.agent or params.agent
+      local turn_model = turn.model or params.model
+      local session_id = params.acp_session_id or turn.acp_session_id or ""
+      local start = vim.json.encode({
+        jsonrpc = "2.0",
+        method = "_ade/thread_turn_start",
+        params = { thread_id = id, turn_no = turn_no, agent = turn_agent, model = turn_model },
+      })
+      seq = seq + 1
+      events[#events + 1] = {
+        seq = seq,
+        turn_no = turn_no,
+        agent = turn_agent,
+        model = turn_model,
+        kind = 5,
+        message = start,
+        ts_ms = now,
+      }
+      local blocks = type(turn.user_blocks) == "table" and turn.user_blocks
+        or { { type = "text", text = tostring(turn.user or "") } }
+      for block_index, block in ipairs(blocks) do
+        seq = seq + 1
+        events[#events + 1] = {
+          seq = seq,
+          turn_no = turn_no,
+          agent = turn_agent,
+          model = turn_model,
+          kind = 5,
+          message = vim.json.encode({
+            jsonrpc = "2.0",
+            method = "session/update",
+            params = {
+              sessionId = session_id,
+              update = {
+                sessionUpdate = "user_message_chunk",
+                messageId = string.format("ade-thread-%d-%d", turn_no, block_index - 1),
+                content = block,
+              },
+            },
+          }),
+          ts_ms = now,
+        }
+      end
+      for _, update in ipairs(type(turn.updates) == "table" and turn.updates or {}) do
+        seq = seq + 1
+        events[#events + 1] = {
+          seq = seq,
+          turn_no = turn_no,
+          agent = turn_agent,
+          model = turn_model,
+          kind = 1,
+          message = vim.json.encode({
+            jsonrpc = "2.0",
+            method = "session/update",
+            params = { sessionId = session_id, update = update },
+          }),
+          ts_ms = now,
+        }
+      end
+      local finish = vim.json.encode({
+        jsonrpc = "2.0",
+        method = "_ade/thread_turn_end",
+        params = { thread_id = id, turn_no = turn_no, status = turn.status or "completed" },
+      })
+      seq = seq + 1
+      events[#events + 1] = {
+        seq = seq,
+        turn_no = turn_no,
+        agent = turn_agent,
+        model = turn_model,
+        kind = 5,
+        message = finish,
+        ts_ms = now,
+      }
+    end
     self.threads[id] = {
       thread = thread,
       bindings = { [params.agent] = binding },
-      events = {},
-      last_seq = 0,
+      events = events,
+      last_seq = seq,
     }
     return {
       jsonrpc = "2.0",
       id = ident,
-      result = { thread = vim.deepcopy(thread), bindings = vim.deepcopy(self.threads[id].bindings) },
+      result = { thread = vim.deepcopy(thread), bindings = bindings_wire(self.threads[id].bindings) },
     }
   end
   if method == "thread.rename" then

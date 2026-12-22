@@ -368,7 +368,7 @@ end
 ---@param update table
 ---@param tx table|nil mutation journal
 ---@return boolean changed
-local function reduce(session, update, tx)
+local function reduce(session, update, tx, opts)
   if type(update) ~= "table" or type(update.sessionUpdate) ~= "string" then
     Log.warn("ignoring malformed session update")
     return false
@@ -381,7 +381,9 @@ local function reduce(session, update, tx)
   end
 
   if kind == "user_message_chunk" then
-    if session.suppress_user_echo then
+    local synthetic = type(update.messageId) == "string" and vim.startswith(update.messageId, "ade-thread-")
+    local replayed = type(opts) == "table" and (opts.replay == true or opts.thread_event == true)
+    if session.suppress_user_echo and not synthetic and not replayed then
       return false
     end
     local text = text_of(update.content)
@@ -743,7 +745,7 @@ local function reduce(session, update, tx)
       tx:set(session, "suppress_user_echo", true)
     else
       tx:set(session, "active_turn_handoff", nil)
-      tx:set(session, "suppress_user_echo", false)
+      tx:set(session, "suppress_user_echo", nil)
     end
     if prev_agent ~= nil and type(agent) == "string" and prev_agent ~= agent then
       local synced
@@ -786,7 +788,7 @@ local function reduce(session, update, tx)
   end
 
   if kind == "_ade/thread_turn_end" then
-    tx:set(session, "suppress_user_echo", false)
+    tx:set(session, "suppress_user_echo", nil)
     tx:set(session, "active_turn_handoff", nil)
     tx:set(session, "status", "idle")
     if type(update.turn_no) == "number" and update.turn_no > (session.thread_turn_seq or 0) then
@@ -868,9 +870,9 @@ local function reduce(session, update, tx)
   return false
 end
 
-function M.apply(session, update)
+function M.apply(session, update, opts)
   local tx = Tx.new()
-  local ok, changed = pcall(reduce, session, update, tx)
+  local ok, changed = pcall(reduce, session, update, tx, opts)
   if not ok then
     tx:rollback(session)
     local kind = type(update) == "table" and update.sessionUpdate or "?"

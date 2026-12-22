@@ -179,6 +179,7 @@ function M.build(ctx, opts, action)
   -- launch lease and stop the old heartbeat, or `:Ade uninstall` keeps
   -- reporting the replaced release as in use by this pid for the rest of the
   -- session.
+  local active_client = S.conn.client
   if S.conn.service then
     pcall(S.conn.service.terminate, S.conn.service)
   end
@@ -191,6 +192,12 @@ function M.build(ctx, opts, action)
     -- under the service backend, so leave rather than kill it.
     pcall(S.conn.client.leave, S.conn.client, true)
     S.conn.client = nil
+  end
+  -- Dispose every non-active pooled client before clearing the pool table: a
+  -- reconfigured setup replaces the Connection object, so nothing else could
+  -- release clients that were warmed in the background.
+  if S.conn.service and type(S.conn.service.dispose_pool) == "function" then
+    pcall(S.conn.service.dispose_pool, S.conn.service, false, active_client)
   end
   S.conn.clients = {}
   S.sess.current = nil
@@ -397,9 +404,38 @@ function M.build(ctx, opts, action)
       end
     end,
   })
+  local function session_for_interaction(id)
+    if type(id) ~= "string" then
+      return nil
+    end
+    local direct = S.sess.all and S.sess.all[id] or nil
+    if direct then
+      return direct
+    end
+    local threads = S.view.threads
+    if threads and type(threads.resolve_session_id) == "function" then
+      local ok, resolved = pcall(threads.resolve_session_id, threads, id)
+      if ok and type(resolved) == "string" and S.sess.all and S.sess.all[resolved] then
+        return S.sess.all[resolved]
+      end
+    end
+    for _, session in pairs(S.sess.all or {}) do
+      if session.acp_session_id == id then
+        return session
+      end
+      if type(session.thread_bindings) == "table" then
+        for _, binding in pairs(session.thread_bindings) do
+          if type(binding) == "table" and binding.acp_session_id == id then
+            return session
+          end
+        end
+      end
+    end
+    return nil
+  end
   S.view.interactions = Interactions.new({
     on_open = function(interaction)
-      local session = interaction.session_id and S.sess.all[interaction.session_id] or nil
+      local session = session_for_interaction(interaction.session_id)
       local block = session and interaction.tool_call_id and session.tools[interaction.tool_call_id] or nil
       if not block then
         return
@@ -412,7 +448,7 @@ function M.build(ctx, opts, action)
       end
     end,
     on_settle = function(interaction)
-      local session = interaction.session_id and S.sess.all[interaction.session_id] or nil
+      local session = session_for_interaction(interaction.session_id)
       local block = session and interaction.tool_call_id and session.tools[interaction.tool_call_id] or nil
       if not block then
         return
@@ -790,6 +826,12 @@ function M.build(ctx, opts, action)
         return S.view.threads:client_for(session)
       end
       return S.conn.client
+    end,
+    capability_client_for = function(session)
+      if S.view.threads and type(S.view.threads.client_for) == "function" then
+        return S.view.threads:client_for(session, true)
+      end
+      return nil
     end,
     notify = notify,
   })

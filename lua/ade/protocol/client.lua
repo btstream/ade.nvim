@@ -101,6 +101,10 @@ function M.new(opts)
     -- session id -> rpc id of a prompt cancelled locally whose agent-side
     -- turn has not ended yet. See `Client:cancel`.
     draining = {},
+    -- session id -> active silent-recovery suppression count. A pooled client
+    -- serves several sessions; replay suppression during a silent `session/load`
+    -- for one session must not drop a sibling session's live updates.
+    suppress_replay_sessions = {},
     settles = {},
     timeout_extensions = {},
     generation = 0,
@@ -594,7 +598,9 @@ function Client:install_handlers()
     })
   end)
   self:on_agent_notification("session/update", function(params)
-    if self.suppress_replay_updates then
+    local session_id = type(params) == "table" and params.sessionId or nil
+    local sessions = self.suppress_replay_sessions
+    if session_id ~= nil and type(sessions) == "table" and (sessions[session_id] or 0) > 0 then
       return
     end
     self:emit("session_update", params)
@@ -772,11 +778,36 @@ function Client:new_session(cwd, extra_mcp)
   }, request_timeout(self, "session_new", REQUEST_TIMEOUT))
 end
 
+---Suppress replayed `session/update` notifications for one session id.
+---@param session_id string
+function Client:suppress_replay(session_id)
+  if type(session_id) ~= "string" then
+    return
+  end
+  self.suppress_replay_sessions = self.suppress_replay_sessions or {}
+  self.suppress_replay_sessions[session_id] = (self.suppress_replay_sessions[session_id] or 0) + 1
+end
+
+---Release one silent-recovery suppression for one session id.
+---@param session_id string
+function Client:unsuppress_replay(session_id)
+  local sessions = self.suppress_replay_sessions
+  if type(session_id) ~= "string" or type(sessions) ~= "table" then
+    return
+  end
+  local count = (sessions[session_id] or 0) - 1
+  if count <= 0 then
+    sessions[session_id] = nil
+  else
+    sessions[session_id] = count
+  end
+end
+
 ---Load an existing session (replays history through session/update).
 ---@param session_id string
 ---@param cwd string
 ---@param extra_mcp table[]|nil
----@param opts {silent_recovery?: boolean}|nil
+---@param opts {silent_recovery?: boolean}|nil accepted for compatibility; silent recovery is client-side only
 ---@return boolean ok, any value
 function Client:load_session(session_id, cwd, extra_mcp, opts)
   local params = {
@@ -784,9 +815,6 @@ function Client:load_session(session_id, cwd, extra_mcp, opts)
     cwd = cwd,
     mcpServers = self:mcp_servers(extra_mcp),
   }
-  if type(opts) == "table" and opts.silent_recovery == true then
-    params.silent_recovery = true
-  end
   return self:request("session/load", params, request_timeout(self, "session_load", REQUEST_TIMEOUT), true)
 end
 

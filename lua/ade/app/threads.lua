@@ -48,7 +48,7 @@ function M.new(deps)
     acp_sessions = {},
     live_sessions = {},
     warming = {},
-    silent_recovery_id = nil,
+    silent_recoveries = {},
     disposed = false,
   }, Threads)
 end
@@ -169,8 +169,65 @@ function Threads:resolve_session_id(session_id)
   return nil
 end
 
+function Threads:generation()
+  local S = self:state()
+  local service = type(S) == "table" and S.conn and S.conn.service or nil
+  if type(service) == "table" and type(service.generation) == "function" then
+    local ok, value = pcall(service.generation, service)
+    if ok then
+      return value
+    end
+  end
+  return nil
+end
+
+function Threads:begin_silent_recovery(session_id)
+  if type(session_id) ~= "string" then
+    return
+  end
+  self.silent_recoveries = self.silent_recoveries or {}
+  self.silent_recoveries[session_id] = (self.silent_recoveries[session_id] or 0) + 1
+end
+
+function Threads:end_silent_recovery(session_id)
+  if type(session_id) ~= "string" or type(self.silent_recoveries) ~= "table" then
+    return
+  end
+  local count = (self.silent_recoveries[session_id] or 0) - 1
+  if count <= 0 then
+    self.silent_recoveries[session_id] = nil
+  else
+    self.silent_recoveries[session_id] = count
+  end
+end
+
 function Threads:is_silent_recovery(session_id)
-  return self.silent_recovery_id ~= nil and (session_id == nil or self.silent_recovery_id == session_id)
+  local recoveries = self.silent_recoveries or {}
+  if session_id == nil then
+    return next(recoveries) ~= nil
+  end
+  return (recoveries[session_id] or 0) > 0
+end
+
+local function suppress_client_replay(client, session_id)
+  if type(client) ~= "table" or type(session_id) ~= "string" then
+    return
+  end
+  client.suppress_replay_sessions = client.suppress_replay_sessions or {}
+  client.suppress_replay_sessions[session_id] = (client.suppress_replay_sessions[session_id] or 0) + 1
+end
+
+local function release_client_replay(client, session_id)
+  local sessions = type(client) == "table" and client.suppress_replay_sessions or nil
+  if type(sessions) ~= "table" or type(session_id) ~= "string" then
+    return
+  end
+  local count = (sessions[session_id] or 0) - 1
+  if count <= 0 then
+    sessions[session_id] = nil
+  else
+    sessions[session_id] = count
+  end
 end
 
 function Threads:session_by_thread(thread_id)
@@ -207,19 +264,64 @@ local function build_seed_turns(session, cfg)
   local turns = {}
   local current
   local number = 0
+  local function tool_call_update(block)
+    local tool_id = block.tool_call_id
+    if type(tool_id) ~= "string" or tool_id == "" then
+      local id = type(block.id) == "string" and block.id or ""
+      if vim.startswith(id, "tool:") then
+        tool_id = id:sub(6)
+      elseif id ~= "" then
+        tool_id = id
+      end
+    end
+    if type(tool_id) ~= "string" or tool_id == "" then
+      return nil
+    end
+    local update = {
+      sessionUpdate = "tool_call",
+      toolCallId = tool_id,
+      status = block.status or "completed",
+    }
+    if block.title ~= nil then
+      update.title = block.title
+    end
+    if block.name ~= nil then
+      update.name = block.name
+    end
+    if block.tool_kind ~= nil then
+      update.kind = block.tool_kind
+    end
+    if block.locations ~= nil then
+      update.locations = vim.deepcopy(block.locations)
+    end
+    if block.content ~= nil then
+      update.content = vim.deepcopy(block.content)
+    end
+    if block.raw_input ~= nil then
+      update.rawInput = vim.deepcopy(block.raw_input)
+    end
+    if block.raw_output ~= nil then
+      update.rawOutput = vim.deepcopy(block.raw_output)
+    end
+    return update
+  end
   for _, block in ipairs(session.blocks or {}) do
     if block.kind == "user" then
       number = number + 1
+      local text = block.text or ""
       current = {
         turn_no = number,
         agent = block.agent_name or session.agent_name or cfg.agent,
-        model = block.model_name,
-        user = block.text or "",
+        model = block.model_name or session.desired_model,
+        user = text,
+        user_blocks = { { type = "text", text = text } },
         assistant = "",
+        assistant_text = "",
         blocks = {},
+        updates = {},
       }
       turns[#turns + 1] = current
-    elseif current then
+    elseif current and block.kind ~= "agent_switch" and block.kind ~= "handoff" then
       current.blocks[#current.blocks + 1] = {
         kind = block.kind,
         text = block.text,
@@ -231,6 +333,28 @@ local function build_seed_turns(session, cfg)
           current.assistant = current.assistant .. "\n"
         end
         current.assistant = current.assistant .. (block.text or "")
+        current.assistant_text = current.assistant
+        if block.text and block.text ~= "" then
+          current.updates[#current.updates + 1] = {
+            sessionUpdate = "agent_message_chunk",
+            content = { type = "text", text = block.text },
+          }
+        end
+      elseif block.kind == "thought" and block.text and block.text ~= "" then
+        current.updates[#current.updates + 1] = {
+          sessionUpdate = "agent_thought_chunk",
+          content = { type = "text", text = block.text },
+        }
+      elseif block.kind == "tool" then
+        local update = tool_call_update(block)
+        if update then
+          current.updates[#current.updates + 1] = update
+        end
+      elseif block.kind == "plan" then
+        current.updates[#current.updates + 1] = {
+          sessionUpdate = "plan",
+          entries = vim.deepcopy(block.entries or {}),
+        }
       end
     end
   end
@@ -373,16 +497,34 @@ end
 
 function Threads:apply_draft_target(session, agent, model, thinking, mode, fetch)
   local cfg = self:config()
+  local same_agent = session.agent_name == agent
+  if not same_agent then
+    -- Do not carry one agent's selected model/thinking/mode (or its old
+    -- config option preview) onto a different target agent.
+    session.desired_model = nil
+    session.desired_thinking = nil
+    session.desired_mode = nil
+    session.config_options = {}
+    session.modes = nil
+    session.current_mode = nil
+    session.controls = nil
+  end
   session.agent_name = agent
   session.profile = Agents.get(cfg.agents and cfg.agents[agent], agent)
   if model ~= nil then
     session.desired_model = model
+  elseif not same_agent then
+    session.desired_model = nil
   end
   if thinking ~= nil then
     session.desired_thinking = thinking
+  elseif not same_agent then
+    session.desired_thinking = nil
   end
   if mode ~= nil then
     session.desired_mode = mode
+  elseif not same_agent then
+    session.desired_mode = nil
   end
   session.thread_turn_seq = 0
   session.draft_thread = true
@@ -444,9 +586,9 @@ function Threads:new_draft(opts)
       end
       return true
     end
-    local model = opts.model or current.desired_model
-    local thinking = opts.thinking or current.desired_thinking
-    local mode = opts.mode or current.desired_mode
+    local model = opts.model or (same_agent and current.desired_model or nil)
+    local thinking = opts.thinking or (same_agent and current.desired_thinking or nil)
+    local mode = opts.mode or (same_agent and current.desired_mode or nil)
     self:apply_draft_target(current, agent, model, thinking, mode, false)
     if self.deps.refresh_chrome then
       pcall(self.deps.refresh_chrome)
@@ -507,7 +649,7 @@ end
 ---Find an already pooled/ready client for `session`'s target agent.
 ---@param session table|nil
 ---@return table|nil
-function Threads:client_for(session)
+function Threads:client_for(session, exact)
   local S = self:state()
   if not session or not S or not S.conn then
     return nil
@@ -520,17 +662,32 @@ function Threads:client_for(session)
       return client
     end
   end
-  return S.conn.client
+  local active = S.conn.client
+  local active_matches = active
+    and (type(active.is_ready) ~= "function" or active:is_ready())
+    and (agent == nil or active.agent_id == nil or active.agent_id == agent)
+    and (cwd == nil or active.cwd == nil or active.cwd == cwd)
+  if exact then
+    return active_matches and active or nil
+  end
+  if active_matches then
+    return active
+  end
+  return active
 end
 
-function Threads:ensure_client(agent, cwd)
+function Threads:ensure_client(agent, cwd, opts)
+  opts = type(opts) == "table" and opts or {}
+  local activate = opts.activate ~= false
   return async.await(function(done)
     local S = self:state()
     if type(S.conn.clients) == "table" then
       local existing = S.conn.clients[agent .. "\0" .. cwd]
       if existing and (type(existing.is_ready) ~= "function" or existing:is_ready()) then
-        S.conn.client = existing
-        S.conn.phase = "ready"
+        if activate then
+          S.conn.client = existing
+          S.conn.phase = "ready"
+        end
         done(true, existing)
         return
       end
@@ -549,7 +706,7 @@ function Threads:ensure_client(agent, cwd)
           done(false, client or err or "unable to attach agent")
         end
       end
-      local ok, res = pcall(service.ensure_agent_client, service, agent, cwd, cb)
+      local ok, res = pcall(service.ensure_agent_client, service, agent, cwd, cb, opts)
       if not ok then
         done(false, tostring(res))
       elseif type(res) == "table" and res.is_ready then
@@ -571,21 +728,27 @@ function Threads:warm_agent(agent, cwd)
   if self.warming[key] then
     return
   end
+  local generation = self:generation()
   self.warming[key] = true
   async.run(function()
-    local ok, client = self:ensure_client(agent, cwd)
+    local ok, client = self:ensure_client(agent, cwd, { activate = false })
     self.warming[key] = nil
     if ok and type(client) ~= "table" then
       ok = false
     end
-    if not ok then
+    if not ok or self.disposed then
+      return
+    end
+    if generation ~= nil and self:generation() ~= generation then
       return
     end
     local S = self:state()
-    if S.conn then
-      S.conn.client = client
-      S.conn.phase = "ready"
+    if S.conn and type(S.conn.clients) == "table" and S.conn.clients[key] == nil then
+      if type(client.is_ready) ~= "function" or client:is_ready() then
+        S.conn.clients[key] = client
+      end
     end
+    -- A background warm must never replace the active connection/phase.
     if self.deps.refresh_chrome then
       pcall(self.deps.refresh_chrome)
     end
@@ -656,12 +819,13 @@ function Threads:select_persisted_target(session, target, selection)
     self:notify("the service connection is unavailable", vim.log.levels.WARN)
     return false
   end
+  local same_agent = session.agent_name == target
   local params = {
     thread_id = session.thread_id,
     agent = target,
     model = selection.model,
     thinking = selection.thinking,
-    mode = selection.mode or session.desired_mode,
+    mode = selection.mode or (same_agent and session.desired_mode or nil),
   }
   ServiceThreads.select_target(connection, params, function(ok, value)
     if not ok then
@@ -673,28 +837,44 @@ function Threads:select_persisted_target(session, target, selection)
     session.profile = Agents.get(cfg.agents and cfg.agents[target], target)
     if selection.model ~= nil then
       session.desired_model = selection.model
-    elseif type(value) == "table" and type(value.thread) == "table" and value.thread.active_model then
+    elseif same_agent and type(value) == "table" and type(value.thread) == "table" and value.thread.active_model then
       session.desired_model = value.thread.active_model
+    elseif not same_agent then
+      session.desired_model = nil
     end
     if selection.thinking ~= nil then
       session.desired_thinking = selection.thinking
-    elseif type(value) == "table" and type(value.thread) == "table" and value.thread.active_thinking then
+    elseif same_agent and type(value) == "table" and type(value.thread) == "table" and value.thread.active_thinking then
       session.desired_thinking = value.thread.active_thinking
+    elseif not same_agent then
+      session.desired_thinking = nil
     end
     if selection.mode ~= nil then
       session.desired_mode = selection.mode
-    elseif type(value) == "table" and type(value.thread) == "table" and value.thread.active_mode then
+    elseif same_agent and type(value) == "table" and type(value.thread) == "table" and value.thread.active_mode then
       session.desired_mode = value.thread.active_mode
+    elseif not same_agent then
+      session.desired_mode = nil
     end
     session.pending_handoff = type(value) == "table" and value.pending_handoff or nil
     if type(value) == "table" and type(value.binding) == "table" then
       session.thread_bindings = session.thread_bindings or {}
-      session.thread_bindings[target] = value.binding
-      session.last_synced_turn = value.binding.last_synced_turn or session.last_synced_turn or 0
-      if type(value.binding.acp_session_id) == "string" then
-        session.acp_session_id = value.binding.acp_session_id
+      local existing = session.thread_bindings[target]
+      local binding = vim.deepcopy(value.binding)
+      if type(existing) == "table" then
+        if binding.acp_session_id == nil and type(existing.acp_session_id) == "string" then
+          binding.acp_session_id = existing.acp_session_id
+        end
+        if binding.last_synced_turn == nil and existing.last_synced_turn ~= nil then
+          binding.last_synced_turn = existing.last_synced_turn
+        end
+      end
+      session.thread_bindings[target] = binding
+      session.last_synced_turn = binding.last_synced_turn or session.last_synced_turn or 0
+      if type(binding.acp_session_id) == "string" then
+        session.acp_session_id = binding.acp_session_id
         session.acp_agent = target
-        self.acp_sessions[value.binding.acp_session_id] = session
+        self.acp_sessions[binding.acp_session_id] = session
       end
     end
     if type(value) == "table" and type(value.thread) == "table" then
@@ -1001,15 +1181,20 @@ function Threads:prepare_turn_coro(session, blocks)
       end
     end
     if not recovered and capabilities.supports(caps, "loadSession") and type(client.load_session) == "function" then
-      self.silent_recovery_id = existing_id
-      client.suppress_replay_updates = true
-      async.finally(function()
-        client.suppress_replay_updates = false
-        self.silent_recovery_id = nil
-      end)
-      local ok, result = client:load_session(existing_id, cwd, nil, { silent_recovery = true })
-      client.suppress_replay_updates = false
-      self.silent_recovery_id = nil
+      local released = false
+      local function release_replay()
+        if released then
+          return
+        end
+        released = true
+        release_client_replay(client, existing_id)
+        self:end_silent_recovery(existing_id)
+      end
+      self:begin_silent_recovery(existing_id)
+      suppress_client_replay(client, existing_id)
+      async.finally(release_replay)
+      local ok, result = client:load_session(existing_id, cwd)
+      release_replay()
       if ok and type(result) == "table" then
         acp_session_id = existing_id
         last_synced_turn = binding.last_synced_turn or 0
@@ -1088,26 +1273,126 @@ function Threads:prepare_turn_coro(session, blocks)
     return nil, "thread.prepare_turn failed: " .. describe(prepared)
   end
   local turn_no = tonumber(prepared.turn_no) or ((session.thread_turn_seq or 0) + 1)
-  session.thread_turn_seq = turn_no
   local handoff = type(prepared.handoff) == "table" and prepared.handoff or nil
-  session.active_turn_handoff = handoff
-  session.suppress_user_echo = handoff ~= nil
-  -- Emit the local speaker/switch/handoff state immediately for a smooth live
-  -- transcript; the relay only broadcasts thread events to other connections.
-  reducer.apply(session, {
-    sessionUpdate = "_ade/thread_turn_start",
-    thread_id = session.thread_id,
-    turn_no = turn_no,
-    agent = target,
-    model = desired_model,
-    thinking = desired_thinking,
-    handoff = handoff,
-  })
-  if self.deps.refresh_chrome then
-    pcall(self.deps.refresh_chrome)
+  local applied_state = nil
+  local function apply_local()
+    if applied_state then
+      return
+    end
+    local anchor = session.pending_user
+    if not anchor then
+      for index = #session.blocks, 1, -1 do
+        if session.blocks[index].kind == "user" then
+          anchor = session.blocks[index]
+          break
+        end
+      end
+    end
+    local snapshot = {
+      turn_agent = session.turn_agent,
+      turn_model = session.turn_model,
+      agent_name = session.agent_name,
+      model_name = session.model_name,
+      profile = session.profile,
+      agents_used = vim.deepcopy(session.agents_used or {}),
+      thread_turn_seq = session.thread_turn_seq,
+      active_turn_handoff = session.active_turn_handoff,
+      suppress_user_echo = session.suppress_user_echo,
+      pending_handoff = session.pending_handoff,
+      last_switch = session.last_switch,
+      status = session.status,
+    }
+    local existing = {}
+    for _, block in ipairs(session.blocks) do
+      existing[block] = true
+    end
+    reducer.apply(session, {
+      sessionUpdate = "_ade/thread_turn_start",
+      thread_id = session.thread_id,
+      turn_no = turn_no,
+      agent = target,
+      model = desired_model,
+      thinking = desired_thinking,
+      handoff = handoff,
+    })
+    local inserted = {}
+    for _, block in ipairs(session.blocks) do
+      if not existing[block] then
+        inserted[#inserted + 1] = block
+      end
+    end
+    if #inserted > 0 and anchor and existing[anchor] then
+      local ordered = {}
+      local placed = false
+      for _, block in ipairs(session.blocks) do
+        if existing[block] then
+          if block == anchor and not placed then
+            for _, new_block in ipairs(inserted) do
+              ordered[#ordered + 1] = new_block
+            end
+            placed = true
+          end
+          ordered[#ordered + 1] = block
+        end
+      end
+      if not placed then
+        for _, new_block in ipairs(inserted) do
+          ordered[#ordered + 1] = new_block
+        end
+      end
+      for index, block in ipairs(ordered) do
+        block._index = index
+      end
+      session.blocks = ordered
+      session.version = (session.version or 0) + 1
+    end
+    applied_state = { snapshot = snapshot, inserted = inserted }
+    if self.deps.refresh_chrome then
+      pcall(self.deps.refresh_chrome)
+    end
+    if self.deps.render then
+      pcall(self.deps.render, session)
+    end
   end
-  if self.deps.render then
-    pcall(self.deps.render, session)
+  local function rollback_local()
+    if not applied_state then
+      return
+    end
+    local snapshot = applied_state.snapshot
+    local removed = {}
+    for _, block in ipairs(applied_state.inserted) do
+      removed[block] = true
+    end
+    local kept = {}
+    for _, block in ipairs(session.blocks) do
+      if not removed[block] then
+        kept[#kept + 1] = block
+      end
+    end
+    for index, block in ipairs(kept) do
+      block._index = index
+    end
+    session.blocks = kept
+    session.turn_agent = snapshot.turn_agent
+    session.turn_model = snapshot.turn_model
+    session.agent_name = snapshot.agent_name
+    session.model_name = snapshot.model_name
+    session.profile = snapshot.profile
+    session.agents_used = snapshot.agents_used
+    session.thread_turn_seq = snapshot.thread_turn_seq
+    session.active_turn_handoff = snapshot.active_turn_handoff
+    session.suppress_user_echo = snapshot.suppress_user_echo
+    session.pending_handoff = snapshot.pending_handoff
+    session.last_switch = snapshot.last_switch
+    session.status = snapshot.status
+    session.version = (session.version or 0) + 1
+    applied_state = nil
+    if self.deps.refresh_chrome then
+      pcall(self.deps.refresh_chrome)
+    end
+    if self.deps.render then
+      pcall(self.deps.render, session)
+    end
   end
   local abort_connection = connection
   local abort_thread_id = session.thread_id
@@ -1119,6 +1404,8 @@ function Threads:prepare_turn_coro(session, blocks)
     turn_no = turn_no,
     agent = target,
     instance = instance,
+    apply_local = apply_local,
+    rollback_local = rollback_local,
     abort = function()
       async.run(function()
         async.await(function(done)
@@ -1219,7 +1506,7 @@ local function event_update(event)
         update = vim.tbl_extend("force", {}, event)
       end
       if type(decoded) == "table" and type(decoded.params) == "table" then
-        vim.tbl_extend("force", update, decoded.params)
+        update = vim.tbl_extend("force", update, decoded.params)
       end
       update.sessionUpdate = kind
       update.message = nil
@@ -1235,9 +1522,113 @@ local function event_update(event)
   return nil
 end
 
+---Evict a dead background client and settle any turn that belonged to it.
+local function settle_background_client(threads, client)
+  local S = threads:state()
+  if not S or not S.conn then
+    return
+  end
+  local evicted = false
+  if type(S.conn.clients) == "table" then
+    for key, pooled in pairs(S.conn.clients) do
+      if pooled == client then
+        S.conn.clients[key] = nil
+        evicted = true
+      end
+    end
+  end
+  local live = threads.live_sessions and threads.live_sessions[client] or nil
+  local dead = {}
+  local function collect(list)
+    if type(list) ~= "table" then
+      return
+    end
+    for key, item in pairs(list) do
+      if type(key) == "string" and (item == true or type(item) == "table") then
+        dead[key] = true
+      end
+      if type(item) == "string" then
+        dead[item] = true
+      elseif type(item) == "table" and type(item.sessionId) == "string" then
+        dead[item.sessionId] = true
+      end
+    end
+  end
+  collect(client.sessions)
+  if type(client.proc) == "table" then
+    collect(client.proc.sessions)
+  end
+  collect(live)
+  if threads.live_sessions then
+    threads.live_sessions[client] = nil
+  end
+  local agent = client.agent_id
+  local instance = instance_of(client)
+  for _, session in pairs((S.sess and S.sess.all) or {}) do
+    local belongs = false
+    if type(session.thread_bindings) == "table" then
+      for _, binding in pairs(session.thread_bindings) do
+        if
+          type(binding) == "table"
+          and type(binding.acp_session_id) == "string"
+          and dead[binding.acp_session_id]
+          and (agent == nil or binding.agent == nil or binding.agent == agent)
+        then
+          belongs = true
+          break
+        end
+      end
+    end
+    if
+      not belongs
+      and type(session.acp_session_id) == "string"
+      and dead[session.acp_session_id]
+      and (agent == nil or session.acp_agent == nil or session.acp_agent == agent)
+    then
+      belongs = true
+    end
+    if
+      not belongs
+      and agent ~= nil
+      and session.agent_name == agent
+      and instance ~= nil
+      and session.instance == instance
+    then
+      belongs = true
+    end
+    if belongs and (session.status ~= "idle" or session.prompt_task ~= nil) then
+      local task = session.prompt_task
+      session.prompt_task = nil
+      if task and type(task.cancel) == "function" then
+        pcall(task.cancel, task)
+      end
+      session:finish_turn("error")
+      threads:notify(
+        string.format("Background turn in %s failed: agent exited", tostring(session.agent_name or agent or "thread")),
+        vim.log.levels.WARN
+      )
+      if S.sess.current == session then
+        if threads.deps.render then
+          pcall(threads.deps.render, session)
+        end
+        if threads.deps.refresh_chrome then
+          pcall(threads.deps.refresh_chrome)
+        end
+      end
+    end
+  end
+  if evicted and threads.deps.refresh_chrome then
+    pcall(threads.deps.refresh_chrome)
+  end
+end
+
 ---Apply an event from a background pooled client without touching the active
 ---panel session. Called by the connection's event guard for non-active clients.
-function Threads:on_background_event(_, name, payload)
+function Threads:on_background_event(client, name, payload)
+  if name == "exit" then
+    settle_background_client(self, client)
+    return
+  end
   if name ~= "session_update" or type(payload) ~= "table" then
     return
   end
@@ -1277,7 +1668,7 @@ function Threads:on_thread_event(payload)
       update.turn_no = payload.turn_no
     end
   end
-  local changed = reducer.apply(session, update)
+  local changed = reducer.apply(session, update, { thread_event = true })
   local S = self:state()
   if changed then
     if S.sess.current == session then
@@ -1316,7 +1707,12 @@ function Threads:on_thread_updated(payload)
     session.desired_thinking = thread.active_thinking
   end
   local S = self:state()
-  if session ~= S.sess.current and thread.running_turn == nil and session.status ~= "idle" then
+  if
+    session ~= S.sess.current
+    and thread.running_turn == nil
+    and session.status ~= "idle"
+    and not session.prompt_task
+  then
     session:finish_turn("end_turn")
     self:notify(
       string.format("Background turn finished in %s", tostring(thread.active_agent or session.agent_name or "thread"))
@@ -1407,7 +1803,7 @@ function Threads:open_thread(thread_id, opts, cb)
             update.turn_no = event.turn_no
           end
         end
-        reducer.apply(session, update)
+        reducer.apply(session, update, { replay = true })
       end
     end
     if session.turn_agent == nil and session.agent_name then
@@ -1420,7 +1816,7 @@ function Threads:open_thread(thread_id, opts, cb)
     if session.desired_model == nil and session.turn_model then
       session.desired_model = session.turn_model
     end
-    session.status = "idle"
+    session.status = thread.running_turn ~= nil and "running" or "idle"
     session.needs_load = false
     session:finish_thought()
     session.historical = false
