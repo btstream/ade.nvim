@@ -41,6 +41,9 @@ local Restore = require("ade.app.restore")
 local Reconnector = require("ade.app.reconnector")
 local ConnectionFlow = require("ade.app.connection_flow")
 local SessionBrowser = require("ade.app.session_browser")
+local ModelSwitcher = require("ade.app.model_switcher")
+local RunningAgents = require("ade.app.running_agents")
+local Threads = require("ade.app.threads")
 
 local M = {}
 
@@ -176,6 +179,7 @@ function M.build(ctx, opts, action)
   -- launch lease and stop the old heartbeat, or `:Ade uninstall` keeps
   -- reporting the replaced release as in use by this pid for the rest of the
   -- session.
+  local active_client = S.conn.client
   if S.conn.service then
     pcall(S.conn.service.terminate, S.conn.service)
   end
@@ -189,6 +193,13 @@ function M.build(ctx, opts, action)
     pcall(S.conn.client.leave, S.conn.client, true)
     S.conn.client = nil
   end
+  -- Dispose every non-active pooled client before clearing the pool table: a
+  -- reconfigured setup replaces the Connection object, so nothing else could
+  -- release clients that were warmed in the background.
+  if S.conn.service and type(S.conn.service.dispose_pool) == "function" then
+    pcall(S.conn.service.dispose_pool, S.conn.service, false, active_client)
+  end
+  S.conn.clients = {}
   S.sess.current = nil
   S.conn.skip_auto_restore = nil
   S.sess.all = {}
@@ -393,9 +404,38 @@ function M.build(ctx, opts, action)
       end
     end,
   })
+  local function session_for_interaction(id)
+    if type(id) ~= "string" then
+      return nil
+    end
+    local direct = S.sess.all and S.sess.all[id] or nil
+    if direct then
+      return direct
+    end
+    local threads = S.view.threads
+    if threads and type(threads.resolve_session_id) == "function" then
+      local ok, resolved = pcall(threads.resolve_session_id, threads, id)
+      if ok and type(resolved) == "string" and S.sess.all and S.sess.all[resolved] then
+        return S.sess.all[resolved]
+      end
+    end
+    for _, session in pairs(S.sess.all or {}) do
+      if session.acp_session_id == id then
+        return session
+      end
+      if type(session.thread_bindings) == "table" then
+        for _, binding in pairs(session.thread_bindings) do
+          if type(binding) == "table" and binding.acp_session_id == id then
+            return session
+          end
+        end
+      end
+    end
+    return nil
+  end
   S.view.interactions = Interactions.new({
     on_open = function(interaction)
-      local session = interaction.session_id and S.sess.all[interaction.session_id] or nil
+      local session = session_for_interaction(interaction.session_id)
       local block = session and interaction.tool_call_id and session.tools[interaction.tool_call_id] or nil
       if not block then
         return
@@ -408,7 +448,7 @@ function M.build(ctx, opts, action)
       end
     end,
     on_settle = function(interaction)
-      local session = interaction.session_id and S.sess.all[interaction.session_id] or nil
+      local session = session_for_interaction(interaction.session_id)
       local block = session and interaction.tool_call_id and session.tools[interaction.tool_call_id] or nil
       if not block then
         return
@@ -616,6 +656,34 @@ function M.build(ctx, opts, action)
     end
   end
 
+  local previous_threads = S.view.threads
+  if previous_threads and type(previous_threads.dispose) == "function" then
+    pcall(previous_threads.dispose, previous_threads)
+  end
+  S.view.threads = Threads.new({
+    state = function()
+      return S
+    end,
+    config = cfg,
+    notify = notify,
+    resolve_cwd = ctx.resolve_cwd,
+    activate = activate_session,
+    refresh_chrome = ctx.refresh_chrome,
+    render = function(session)
+      if S.view.chat and S.sess.current == session then
+        S.view.chat:schedule_render()
+      end
+    end,
+    focus_input = function()
+      if S.view.panel and not S.view.panel:is_visible() then
+        pcall(ctx.open)
+      end
+      if S.view.panel then
+        pcall(ctx.focus, "input")
+      end
+    end,
+  })
+
   S.sess.service = Sessions.new({
     config = cfg,
     runtime = function()
@@ -748,6 +816,23 @@ function M.build(ctx, opts, action)
     prune = ctx.prune_sessions,
     dispatch_queued = ctx.dispatch_queued,
     refresh_title = ctx.refresh_session_title,
+    prepare_thread = function(session, blocks, cb)
+      if S.view.threads then
+        S.view.threads:prepare_turn(session, blocks, cb)
+      end
+    end,
+    client_for = function(session)
+      if S.view.threads then
+        return S.view.threads:client_for(session)
+      end
+      return S.conn.client
+    end,
+    capability_client_for = function(session)
+      if S.view.threads and type(S.view.threads.client_for) == "function" then
+        return S.view.threads:client_for(session, true)
+      end
+      return nil
+    end,
     notify = notify,
   })
   S.view.auth = Auth.new({
@@ -923,7 +1008,8 @@ function M.build(ctx, opts, action)
         and S.view.agent_manager_service
         and S.view.agent_manager_service:store():state(id).status == "not_installed"
       then
-        message = message .. string.format(" — install it with :Ade install %s (or press i in :Ade agents)", id)
+        message = message
+          .. string.format(" — install it with :Ade install %s (or press i in :Ade agents install)", id)
       end
       notify("failed to start agent: " .. message, vim.log.levels.ERROR)
     end,
@@ -950,7 +1036,7 @@ function M.build(ctx, opts, action)
   S.conn.creating_session = false
 
   -- The manager service and its window. The window is created lazily on first
-  -- open, so a user who never runs `:Ade agents` pays nothing for it.
+  -- open, so a user who never runs `:Ade agents install` pays nothing for it.
   local manager_presenter = require("ade.app.presenter")
   local previous_service = S.view.agent_manager_service
   S.view.agent_manager_service = AgentManager.new({
@@ -1028,6 +1114,104 @@ function M.build(ctx, opts, action)
     catalog = S.sess.catalog,
     generation = function()
       return ctx.Operations.generation
+    end,
+    new_session = function(next_opts)
+      return ctx.new_session(next_opts or {})
+    end,
+  })
+
+  -- The unified Agent + Model + Thinking switcher (`:Ade model`, `<M-m>`,
+  -- toolbar click). A replaced switcher must drop its `models.updated`
+  -- listener and its in-flight refresh callbacks.
+  local previous_model_switcher = S.view.model_switcher
+  if previous_model_switcher and type(previous_model_switcher.dispose) == "function" then
+    pcall(previous_model_switcher.dispose, previous_model_switcher)
+  end
+  S.view.model_switcher = ModelSwitcher.new({
+    state = function()
+      return S
+    end,
+    config = cfg,
+    notify = notify,
+    presenter = manager_presenter,
+    resolve_cwd = ctx.resolve_cwd,
+    options = function()
+      return S.view.options
+    end,
+    client = function()
+      return S.conn.client
+    end,
+    generation = function()
+      return ctx.Operations.generation
+    end,
+    -- Wave 1 fallback for choosing a model on another agent: reuse the existing
+    -- agent switch; Wave 2 plugs the in-chat thread handoff in here.
+    on_switch_agent = function(target, selection)
+      local threads = S.view.threads
+      if threads and type(threads.enabled) == "function" and threads:enabled() then
+        threads:switch_agent(target, selection)
+        return
+      end
+      ctx.pick_agent(target)
+    end,
+  })
+
+  -- The Running Agents live dashboard (`:Ade agents`).
+  local previous_running_agents = S.view.running_agents
+  if previous_running_agents and type(previous_running_agents.dispose) == "function" then
+    pcall(previous_running_agents.dispose, previous_running_agents)
+  end
+  S.view.running_agents = RunningAgents.new({
+    state = function()
+      return S
+    end,
+    config = cfg,
+    notify = notify,
+    presenter = manager_presenter,
+    resolve_cwd = ctx.resolve_cwd,
+    new_session = function(opts)
+      return ctx.new_session(opts)
+    end,
+    focus = function(row)
+      local current_agent = S.config and S.config.agent
+      if
+        row
+        and type(row.agent) == "string"
+        and row.agent ~= current_agent
+        and S.config
+        and S.config.agents
+        and S.config.agents[row.agent]
+      then
+        ctx.pick_agent(row.agent)
+        return
+      end
+      ctx.open()
+    end,
+    open_thread = function(thread_id, row)
+      if S.view.threads and type(S.view.threads.open_thread) == "function" then
+        local cwd = row and row.cwd
+        if type(cwd) == "string" and cwd ~= "" and vim.fn.isdirectory(cwd) == 1 then
+          if vim.fs.normalize(cwd) ~= vim.fs.normalize(vim.fn.getcwd()) then
+            pcall(vim.cmd, "cd " .. vim.fn.fnameescape(cwd))
+          end
+        end
+        S.view.threads:open_thread(thread_id, { cwd = cwd })
+        ctx.open()
+      end
+    end,
+    open_installer = function()
+      ctx.manage_agents()
+    end,
+    stop_local = function(_, force)
+      local client = S.conn.client
+      if not client then
+        return
+      end
+      if force then
+        pcall(client.shutdown, client, true)
+      else
+        ctx.disconnect()
+      end
     end,
   })
 
@@ -1391,7 +1575,7 @@ function M.build(ctx, opts, action)
     if not session then
       return
     end
-    drafts.put(session.cwd, session.id, text, attachments, pastes)
+    drafts.put(session.cwd, key or session.id, text, attachments, pastes)
   end
   S.view.attachments:flush(S.view.input)
 
@@ -1423,10 +1607,16 @@ function M.build(ctx, opts, action)
   })
   S.view.panel:set_views(S.view.chat, S.view.input)
 
+  _G.AdeNewSession = function()
+    ctx.new_session()
+  end
+
   -- Re-attach the active session to the freshly created views.
   if S.sess.current then
-    S.view.chat:set_session(S.sess.current)
-    S.view.input:switch_session(S.sess.current.id, nil, S.sess.current)
+    local current = S.sess.current
+    local draft_key = current.thread_id or current.id
+    S.view.chat:set_session(current)
+    S.view.input:switch_session(draft_key, drafts.get(current.cwd, draft_key), current)
   end
 
   -- Click regions in the winbar only respond when the mouse is enabled. Say so

@@ -68,6 +68,11 @@ function M.manage_agents()
   ensure().manage_agents()
 end
 
+---Open the Running Agents live dashboard (`:Ade agents`).
+function M.running_agents()
+  ensure().running_agents()
+end
+
 ---Open the team pane. `kind` is "tree", "members" (default), "board", "files"
 ---or "all"; with no team the pane shows its empty state.
 ---@param kind string|nil
@@ -163,8 +168,10 @@ function M.focus(which)
   ensure().focus(which or "input")
 end
 
-function M.new_session()
-  ensure().new_session()
+---Start a new conversation (`:Ade new [agent]`, `:Ade new!`).
+---@param opts {agent?: string, pick?: boolean}|nil
+function M.new_session(opts)
+  ensure().new_session(opts)
 end
 
 ---Log in with whatever method the agent offered.

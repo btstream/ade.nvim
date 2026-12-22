@@ -5,6 +5,7 @@
 -- callbacks, so it never touches the panel or the composer directly.
 local capabilities = require("ade.protocol.capabilities")
 local log = require("ade.log")
+local async = require("ade.async")
 local last_sessions = require("ade.storage.last_sessions")
 
 local Sessions = {}
@@ -461,7 +462,32 @@ function Sessions:replay(session_id, opts)
   self.on_replaying(true)
   self.run("replay", client, entry, function(task)
     self:prepare_team(client, cwd)
-    local ok, result = task:call("load_session", session_id, cwd)
+    local ok, result
+    if opts.silent_recovery then
+      client.suppress_replay_sessions = client.suppress_replay_sessions or {}
+      client.suppress_replay_sessions[session_id] = (client.suppress_replay_sessions[session_id] or 0) + 1
+      local released = false
+      local function release_replay()
+        if released then
+          return
+        end
+        released = true
+        local sessions = client.suppress_replay_sessions
+        if type(sessions) == "table" then
+          local count = (sessions[session_id] or 0) - 1
+          if count <= 0 then
+            sessions[session_id] = nil
+          else
+            sessions[session_id] = count
+          end
+        end
+      end
+      async.finally(release_replay)
+      ok, result = task:call("load_session", session_id, cwd)
+      release_replay()
+    else
+      ok, result = task:call("load_session", session_id, cwd)
+    end
     if not ok then
       task.status = "failed"
       -- No rollback here: `on_finally` always runs and is the single cleanup

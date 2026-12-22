@@ -48,6 +48,8 @@ local glyphs = {
   review_original = "A",
   review_proposal = "B",
   tool_caret = "›",
+  refresh = "↻",
+  loading = "⟳",
 }
 
 local spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
@@ -140,6 +142,8 @@ function M.nerd()
     agent_error = "",
     agent_refreshing = "", -- refresh
     agent_unavailable = "–", -- en dash
+    refresh = "↻",
+    loading = "⟳",
   }
 end
 
@@ -199,6 +203,8 @@ function M.ascii()
     agent_error = "x",
     agent_refreshing = "~",
     agent_unavailable = "-",
+    refresh = "↻",
+    loading = "⟳",
   }
 end
 

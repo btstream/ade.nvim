@@ -62,6 +62,7 @@ M.actions = {
     { action = "pick_thinking", desc = "pick thinking level", modes = { "n", "i" }, handler = "on_pick_thinking" },
     { action = "pick_file", desc = "insert file mention", modes = { "n", "i" }, handler = "on_pick_file" },
     { action = "paste_image", desc = "paste image from clipboard", modes = { "n", "i" }, handler = "on_paste_image" },
+    { action = "new_session", desc = "new session", modes = { "n" }, handler = "on_new_session" },
     { action = "pick_session", desc = "sessions", modes = { "n" }, handler = "on_pick_session" },
     { action = "focus_choice", desc = "answer pending choice", modes = { "n", "i" }, handler = "on_focus_choice" },
   },

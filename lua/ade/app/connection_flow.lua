@@ -161,6 +161,41 @@ function M:pending_work()
   return queued, running
 end
 
+---Route a new-session request that targets another configured agent.
+---
+---Wave 1 falls back to the existing full agent switch; Wave 2 replaces this
+---with a thread handoff while keeping the same `{ agent, cwd }` entry point.
+---@param opts {agent?: string, cwd?: string}|nil
+---@return boolean handled
+function M:new_session_target(opts)
+  local S = self:state()
+  local cfg = S.config
+  local threads = S.view and S.view.threads
+  if threads and type(threads.enabled) == "function" and threads:enabled() then
+    if type(opts) ~= "table" then
+      opts = {}
+    end
+    if threads:new_draft(opts) then
+      return true
+    end
+  end
+  if type(opts) ~= "table" then
+    return false
+  end
+  local agent = type(opts.agent) == "string" and opts.agent ~= "" and opts.agent or nil
+  if not agent or (cfg and agent == cfg.agent) then
+    return false
+  end
+  if not (cfg and cfg.agents and cfg.agents[agent]) then
+    local names = vim.tbl_keys((cfg and cfg.agents) or {})
+    table.sort(names)
+    self:notify("unknown agent " .. agent .. "; configured: " .. table.concat(names, ", "), vim.log.levels.WARN)
+    return true
+  end
+  self:pick_agent(agent)
+  return true
+end
+
 ---Switch the agent, reusing the configuration for everything else.
 ---
 ---Switching tears down the connection and every session, so pending messages

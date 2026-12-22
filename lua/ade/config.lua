@@ -111,7 +111,7 @@ M.defaults = {
     -- Bytes of npm output kept per install for the log view.
     max_log_bytes = 1024 * 1024,
     -- Ask before installing/removing. Off by default: like Mason, pressing
-    -- `i` in `:Ade agents` (or running `:Ade install`) is the decision.
+    -- `i` in `:Ade agents install` (or running `:Ade install`) is the decision.
     confirm = false,
     -- Agents to install in the background after setup when missing, e.g.
     -- { "claude", "pi" }. Empty: nothing is downloaded unless asked.
@@ -394,6 +394,7 @@ M.defaults = {
           { "attachments", separator = { text = " ", hl = "AdeToolbar" } },
           "model",
           { "thinking", max_width = 12 },
+          { "handoff", max_width = 28 },
           {
             "context",
             cond = function(ctx)
@@ -471,6 +472,7 @@ M.defaults = {
       pick_mode = { n = "m", i = "<M-b>" },
       cycle_mode = "<S-Tab>",
       pick_thinking = { n = "gT", i = "<M-e>" },
+      new_session = "<C-n>",
       pick_session = "L",
       -- Moves the cursor into the pending question/permission card that floats
       -- over the bottom of the chat window.

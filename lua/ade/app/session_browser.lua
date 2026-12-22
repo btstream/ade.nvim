@@ -15,6 +15,7 @@
 local Resolve = require("ade.manager.resolve")
 local transport = require("ade.service.transport")
 local ServiceSessions = require("ade.service.sessions")
+local ServiceThreads = require("ade.service.threads")
 local last_sessions = require("ade.storage.last_sessions")
 local capabilities = require("ade.protocol.capabilities")
 
@@ -93,6 +94,10 @@ function M.new(deps)
     agent_states = {},
     refreshing = {},
     updated_agents = {},
+    threads_supported = false,
+    thread_entries = {},
+    threads_refreshing = false,
+    threads_subscribed = false,
     -- window
     scope = "here",
     scopes = {},
@@ -322,8 +327,66 @@ function Browser:start_catalog(connection)
     end
     self:on_updated(payload)
   end)
+  self.threads_supported = ServiceThreads.supported(connection)
+  if self.threads_supported then
+    self.threads_subscribed = true
+    ServiceThreads.subscribe_updated(connection, self.channel, function(payload)
+      if round ~= self.round then
+        return
+      end
+      self:on_thread_updated(payload)
+    end)
+  end
   self:request_cached(round)
   self:refresh_catalog()
+  if self.threads_supported then
+    self:refresh_threads()
+  end
+end
+
+---Fetch shared threads for the `all` scope when the service offers them.
+function Browser:refresh_threads()
+  local connection = self.connection
+  if not self.threads_supported or not connection then
+    return
+  end
+  local round = self.round
+  self.threads_refreshing = true
+  ServiceThreads.list(connection, vim.empty_dict(), function(ok, value)
+    if round ~= self.round or not self.connection then
+      return
+    end
+    self.threads_refreshing = false
+    if ok and type(value) == "table" and type(value.threads) == "table" then
+      self.thread_entries = value.threads
+    elseif not ok then
+      self.status = "shared thread refresh failed: " .. describe_error(value)
+    end
+    self:refresh_view()
+  end)
+  self:refresh_view()
+end
+
+function Browser:on_thread_updated(payload)
+  local thread = type(payload) == "table" and payload.thread or nil
+  if type(thread) == "table" and type(thread.thread_id) == "string" then
+    local kept, found = {}, false
+    for _, entry in ipairs(self.thread_entries or {}) do
+      if entry.thread_id == thread.thread_id then
+        kept[#kept + 1] = thread
+        found = true
+      else
+        kept[#kept + 1] = entry
+      end
+    end
+    if not found then
+      kept[#kept + 1] = thread
+    end
+    self.thread_entries = kept
+    self:refresh_view()
+    return
+  end
+  self:refresh_threads()
 end
 
 ---Keep only rows of agents that are still configured.
@@ -605,6 +668,10 @@ function Browser:view()
     unavailable = self.catalog_state == true and self.unavailable or {},
     current_agent = cfg.agent,
     current_id = current and current.id or nil,
+    current_thread_id = current and current.thread_id or nil,
+    thread_entries = self.scope == "all" and self.thread_entries or {},
+    threads_supported = self.threads_supported,
+    threads_refreshing = self.threads_refreshing,
     use_icons = type(cfg.ui) == "table" and cfg.ui.icons or nil,
     status = self.status,
     can_delete = function(entry)
@@ -612,6 +679,9 @@ function Browser:view()
     end,
     on_open = function(entry)
       self:open_row(entry)
+    end,
+    on_new = function()
+      self:new_chat()
     end,
     on_delete = function(entry, done)
       self:delete_row(entry, done)
@@ -648,6 +718,10 @@ function Browser:release()
   self.catalog_started = false
   if connection then
     ServiceSessions.unsubscribe(connection, self.channel)
+    if self.threads_subscribed then
+      ServiceThreads.unsubscribe(connection, self.channel)
+      self.threads_subscribed = false
+    end
   end
   -- An `open` waiting for the handshake must not fire after the window closed
   -- or the browser was replaced.
@@ -850,6 +924,9 @@ function Browser:refresh()
     self:fetch_live()
   elseif self.catalog_state == true then
     self:refresh_catalog()
+    if self.threads_supported then
+      self:refresh_threads()
+    end
   end
 end
 
@@ -880,6 +957,10 @@ end
 ---Open one row: live rows load on the panel, catalog rows use the manager path.
 ---@param entry table
 function Browser:open_row(entry)
+  if type(entry) == "table" and (entry.kind == "thread" or (entry.thread_id ~= nil and entry.sessionId == nil)) then
+    self:open_thread_row(entry)
+    return
+  end
   if type(entry) ~= "table" or type(entry.sessionId) ~= "string" then
     return
   end
@@ -898,6 +979,52 @@ function Browser:open_row(entry)
     return
   end
   self:load_catalog_row(entry)
+end
+
+---Open a persisted shared thread row, replaying its events on the panel.
+---@param entry table
+function Browser:open_thread_row(entry)
+  local cwd = entry.cwd
+  local is_dir = self.deps.is_dir or function(path)
+    return vim.fn.isdirectory(path) == 1
+  end
+  if type(cwd) ~= "string" or cwd == "" or not is_dir(cwd) then
+    self:notify(
+      "That thread's directory does not exist: " .. tostring(cwd ~= "" and cwd or "(none)"),
+      vim.log.levels.WARN
+    )
+    return
+  end
+  local cfg = self:config()
+  if type(cfg) ~= "table" then
+    return
+  end
+  if type(cfg.cwd) == "string" and cfg.cwd ~= "" and not same_dir(cfg.cwd, cwd) then
+    self:notify(
+      string.format("cwd is pinned to %s, so the session manager cannot switch folders", cfg.cwd),
+      vim.log.levels.WARN
+    )
+    return
+  end
+  local S = self:get_state()
+  local threads = S.view and S.view.threads
+  if not threads or type(threads.open_thread) ~= "function" then
+    self:notify("shared threads need the ade service", vim.log.levels.WARN)
+    return
+  end
+  self:close_window()
+  if not same_dir(vim.fn.getcwd(), cwd) then
+    pcall(vim.cmd, "cd " .. vim.fn.fnameescape(cwd))
+  end
+  threads:open_thread(entry.thread_id, { cwd = cwd })
+end
+
+---Start a new conversation from the browser.
+function Browser:new_chat()
+  self:close_window()
+  if type(self.deps.new_session) == "function" then
+    pcall(self.deps.new_session, {})
+  end
 end
 
 ---Delete one row, through the panel or the service (PROTOCOL.md 21.8).

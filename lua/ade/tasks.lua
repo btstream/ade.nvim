@@ -16,21 +16,30 @@ end
 ---store view when it exists, and falling back to the flat fields otherwise,
 ---keeps both working without leaking the store layout into `tasks`.
 ---@param state table
----@return table|null client, table sessions, table|null runtime
+---@return table|null client, table sessions, table|null runtime, table|nil pooled
 local function facts(state)
   local stores = require("ade.app.stores")
   if state.conn or state.sess then
     local split = stores.stores(state)
-    return split.connection.client, split.session.all, split.session.runtime
+    return split.connection.client, split.session.all, split.session.runtime, split.connection.clients
   end
-  return state.client, state.sessions or {}, state.runtime
+  return state.client, state.sessions or {}, state.runtime, state.clients
 end
 
 function Task:context_current()
-  local client = facts(self.scope.state())
+  local client, _, _, pooled = facts(self.scope.state())
+  local known_client = client == self.client
+  if not known_client and type(pooled) == "table" then
+    for _, candidate in pairs(pooled) do
+      if candidate == self.client then
+        known_client = true
+        break
+      end
+    end
+  end
   return self.generation == self.scope.generation
     and self.scope.active[self.key] == self
-    and client == self.client
+    and known_client
     and (not self.client or self.client.generation == self.client_generation)
 end
 

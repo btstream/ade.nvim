@@ -239,6 +239,210 @@ function Connection:release_lease()
   self.lease = nil
 end
 
+---Key for one pooled service client.
+---@param agent string
+---@param cwd string
+---@return string
+function Connection:pool_key(agent, cwd)
+  return tostring(agent) .. "\0" .. tostring(cwd)
+end
+
+---Make a ready pooled client the active one without rebuilding the panel.
+---@param client table|nil
+---@return table|nil
+function Connection:activate_client(client)
+  if type(client) ~= "table" then
+    return nil
+  end
+  local S = self.state()
+  if type(S.conn.clients) ~= "table" then
+    S.conn.clients = {}
+  end
+  if client.agent_id and type(client.cwd) == "string" then
+    S.conn.clients[self:pool_key(client.agent_id, client.cwd)] = client
+  end
+  S.conn.client = client
+  if type(client.is_ready) ~= "function" or client:is_ready() then
+    S.conn.phase = "ready"
+  end
+  return client
+end
+
+---Ensure a warm, initialized service client for `(agent, cwd)`, reusing the
+---active client or an existing pooled one when possible. Never calls
+---`session/new`; attaching only starts the agent process and initializes ACP.
+---@param agent string
+---@param cwd string
+---@param cb fun(ok: boolean, client: table|nil, err: any|nil)
+---@param opts {activate?: boolean}|nil
+---@return table|nil
+function Connection:ensure_agent_client(agent, cwd, cb, opts)
+  cb = cb or function() end
+  opts = type(opts) == "table" and opts or {}
+  local activate = opts.activate ~= false
+  local S = self.state()
+  S.conn.clients = S.conn.clients or {}
+  local cfg = self.config() or {}
+  local key = self:pool_key(agent, cwd)
+  local active = S.conn.client
+  if
+    active
+    and (type(active.is_ready) ~= "function" or active:is_ready())
+    and (active.agent_id == agent or (active.agent_id == nil and cfg.agent == agent))
+    and (active.cwd == nil or active.cwd == cwd)
+  then
+    S.conn.clients[key] = active
+    if activate then
+      S.conn.client = active
+    end
+    cb(true, active)
+    return active
+  end
+  local pooled = S.conn.clients[key]
+  if pooled and (type(pooled.is_ready) ~= "function" or pooled:is_ready()) then
+    if activate then
+      S.conn.client = pooled
+      S.conn.phase = "ready"
+    end
+    cb(true, pooled)
+    return pooled
+  end
+  if pooled then
+    S.conn.clients[key] = nil
+    pcall(function()
+      if pooled.shutdown then
+        pooled:shutdown(true)
+      end
+    end)
+  end
+  local service = self:service_connection()
+  if not service then
+    cb(false, nil, "the service is unavailable")
+    return nil
+  end
+  local launch, launch_err = Resolve.resolve(cfg, agent, cfg.launch_origin, self.store and self.store())
+  if not launch then
+    cb(false, nil, launch_err or "agent unavailable")
+    return nil
+  end
+  local generation = self.generation()
+  local manager_root = type(service.has_feature) == "function"
+      and service:has_feature("install")
+      and Resolve.manager_root(cfg)
+    or nil
+  local agent_cfg = type(cfg.agents) == "table" and cfg.agents[agent] or {}
+  local client
+  client = client_mod.new({
+    agent = vim.tbl_extend("force", {}, agent_cfg, {
+      command = launch.command,
+      args = launch.args,
+      env = launch.env or agent_cfg.env,
+    }),
+    launch = launch,
+    manager_root = manager_root,
+    cwd = cwd,
+    client_capabilities = build_client_capabilities(cfg),
+    mcp_servers = cfg.mcp_servers,
+    scheduler = work_scheduler.shared,
+    interactions = self.interactions and self.interactions() or nil,
+    limits = cfg.transport,
+    agent_id = agent,
+    keep_alive = self:service_keep_alive(cfg),
+    transport = service_transport,
+    connection = service,
+    on_event = function(name, payload)
+      local function dispatch()
+        local current = self.state()
+        if current.conn.client == client and self.generation() == generation then
+          self.on_event(name, payload, client)
+        elseif
+          self.generation() == generation
+          and current.view
+          and current.view.threads
+          and type(current.view.threads.on_background_event) == "function"
+        then
+          pcall(current.view.threads.on_background_event, current.view.threads, client, name, payload)
+        end
+      end
+      if name == "exit" then
+        vim.schedule(dispatch)
+      else
+        dispatch()
+      end
+    end,
+  })
+  S.conn.clients[key] = client
+  local settled = false
+  local function finish(ok, err)
+    if settled then
+      return
+    end
+    settled = true
+    if self.generation() ~= generation then
+      -- The connection was torn down or reconfigured while this attach ran.
+      -- Never let a stale background client become the active connection.
+      if S.conn.clients[key] == client then
+        S.conn.clients[key] = nil
+      end
+      pcall(function()
+        if client.leave then
+          client:leave(true)
+        end
+      end)
+      cb(false, nil, "the connection changed while attaching the agent")
+      return
+    end
+    if ok then
+      if activate then
+        S.conn.client = client
+        S.conn.phase = "ready"
+        self.on_changed()
+      end
+      cb(true, client)
+    else
+      if S.conn.clients[key] == client then
+        S.conn.clients[key] = nil
+      end
+      cb(false, nil, err)
+    end
+  end
+  local ok, start_err = pcall(function()
+    client:start(function(started, err)
+      vim.schedule(function()
+        finish(started == true, err)
+      end)
+    end)
+  end)
+  if not ok then
+    finish(false, start_err)
+  end
+  return client
+end
+
+---Detach or stop every pooled client except the one already handled by the
+---caller. Used by explicit disconnect, restart and setup teardown.
+---@param stop boolean|nil true stops the agents, false/omitted detaches
+---@param except table|nil active client already being handled
+function Connection:dispose_pool(stop, except)
+  local S = self.state()
+  local seen = { [except] = true }
+  for _, client in pairs(S.conn.clients or {}) do
+    if client and not seen[client] then
+      seen[client] = true
+      pcall(function()
+        if stop then
+          if client.shutdown then
+            client:shutdown(true)
+          end
+        elseif client.leave then
+          client:leave(true)
+        end
+      end)
+    end
+  end
+  S.conn.clients = {}
+end
+
 ---Open the panel's agent process, starting it when needed.
 function Connection:connect()
   local S = self.state()
@@ -342,6 +546,14 @@ function Connection:connect()
     S.conn.client = client
   end
 
+  -- Keep the initial/active client in the pool too: background reuse,
+  -- Task:context_current() and teardown disposal all look at this table.
+  S.conn.clients = S.conn.clients or {}
+  local pooled_active = S.conn.client
+  if pooled_active and pooled_active.agent_id and type(pooled_active.cwd) == "string" then
+    S.conn.clients[self:pool_key(pooled_active.agent_id, pooled_active.cwd)] = pooled_active
+  end
+
   if not S.conn.client:is_ready() then
     local client = S.conn.client
     local generation = self.generation()
@@ -392,6 +604,7 @@ function Connection:disconnect()
     -- `:Ade disconnect` is an explicit stop: never leave the agent running.
     client:shutdown()
   end
+  self:dispose_pool(true, client)
   self:release_lease()
   S.conn.phase = "stopped"
   self.stop_animation()
@@ -420,12 +633,14 @@ function Connection:restart()
   self.runtime_lost()
   self.reset_permissions()
   self.pending_reload = previous and previous.id or nil
-  if S.conn.client then
+  local previous_client = S.conn.client
+  if previous_client then
     -- A login changed credentials on disk, so the next attach must create a new
     -- process instead of reusing the old one: stop, never detach.
-    S.conn.client:shutdown(true)
+    previous_client:shutdown(true)
     S.conn.client = nil
   end
+  self:dispose_pool(true, previous_client)
   S.conn.phase = "stopped"
   self:connect()
 end
@@ -476,10 +691,12 @@ end
 ---the child exactly like the old `shutdown(true)` did.
 function Connection:terminate()
   local S = self.state()
-  if S.conn.client then
-    S.conn.client:leave(true)
+  local active = S.conn.client
+  if active then
+    active:leave(true)
     S.conn.client = nil
   end
+  self:dispose_pool(false, active)
   self:release_lease()
   log.debug("agent connection terminated")
 end

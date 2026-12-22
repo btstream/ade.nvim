@@ -111,7 +111,24 @@ end
 function M.render_assistant(block, ctx)
   local ic = ctx.icons
   local prefix = block.child and (ic.child .. " ") or ""
-  local head = prefix .. ic.assistant .. " "
+  local speaker = (ctx.show_speakers or block.show_speaker == true) and block.agent_name or nil
+  local head
+  local head_group_icon
+  if speaker then
+    local icons_mod = require("ade.ui.icons")
+    local icon = icons_mod.chat_agent_icon(ic, ctx.icon_overrides, speaker, speaker)
+    local model = type(block.model_name) == "string" and require("ade.ui.presenter").short_model_name(block.model_name)
+      or nil
+    local speaker_label = (icon ~= "" and (icon .. " ") or "") .. one_line(speaker)
+    if model and model ~= "" then
+      speaker_label = speaker_label .. " (" .. one_line(model) .. ")"
+    end
+    head = prefix .. speaker_label .. " "
+    head_group_icon = speaker_label
+  else
+    head = prefix .. ic.assistant .. " "
+    head_group_icon = ic.assistant
+  end
   block._md_agent = block._md_agent or {}
   -- Body lines are indented by two cells, so a table has to fit in what remains.
   -- One extra cell is left spare so a full-width table does not sit against the
@@ -125,7 +142,10 @@ function M.render_assistant(block, ctx)
   local starts_with_table = body[1] and body[1].table
   local out = {}
   if starts_with_table then
-    out[1] = { text = prefix .. ic.assistant, segments = { { s = 0, e = -1, group = "AdeAssistantIcon" } } }
+    out[1] = {
+      text = prefix .. head_group_icon,
+      segments = { { s = 0, e = -1, group = "AdeAssistantIcon" } },
+    }
     for _, line in ipairs(indent_lines(body, string.rep(" ", BODY_INDENT))) do
       out[#out + 1] = line
     end
@@ -134,7 +154,7 @@ function M.render_assistant(block, ctx)
     -- The header glyph belongs to the assistant highlight on the first line.
     if #out > 0 then
       out[1].segments =
-        vim.list_extend({ { s = 0, e = #prefix + #ic.assistant, group = "AdeAssistantIcon" } }, out[1].segments)
+        vim.list_extend({ { s = 0, e = #prefix + #head_group_icon, group = "AdeAssistantIcon" } }, out[1].segments)
       -- When the turn opens with a heading, that line names it: style it as the
       -- block title instead of a generic heading, so it can be themed apart
       -- from headings in the body.
@@ -144,7 +164,10 @@ function M.render_assistant(block, ctx)
         end
       end
     else
-      out[1] = { text = prefix .. ic.assistant, segments = { { s = 0, e = -1, group = "AdeAssistantIcon" } } }
+      out[1] = {
+        text = prefix .. head_group_icon,
+        segments = { { s = 0, e = -1, group = "AdeAssistantIcon" } },
+      }
     end
   end
   out[#out + 1] = { text = "", segments = nil }

@@ -42,6 +42,8 @@ local render_plan = notices.render_plan
 local render_notice = notices.render_notice
 local render_compaction = notices.render_compaction
 local render_error = notices.render_error
+local render_agent_switch = notices.render_agent_switch
+local render_handoff = notices.render_handoff
 
 ---Render the divider drawn between conversation turns.
 ---
@@ -171,6 +173,10 @@ local function render_block(block, ctx)
     return render_compaction(block, ctx)
   elseif kind == "error" then
     return render_error(block, ctx)
+  elseif kind == "agent_switch" then
+    return render_agent_switch(block, ctx)
+  elseif kind == "handoff" then
+    return render_handoff(block, ctx)
   elseif kind == "system" then
     -- System notices may span several lines; render them as such.
     block._md_system = block._md_system or {}

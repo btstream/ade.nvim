@@ -57,15 +57,32 @@ function M:install_defaults()
     deps.refresh_chrome()
   end
 
+  local function session_id_for(S, id)
+    if type(id) ~= "string" then
+      return id
+    end
+    local threads = S.view and S.view.threads
+    if threads and type(threads.resolve_session_id) == "function" then
+      if not (S.sess.all and S.sess.all[id]) then
+        return threads:resolve_session_id(id) or id
+      end
+    end
+    return id
+  end
+
   self.handlers.session_update = function(payload)
     local S = deps.state()
     local update = payload.update or {}
+    local threads = S.view and S.view.threads
+    if threads and type(threads.is_silent_recovery) == "function" and threads:is_silent_recovery(payload.sessionId) then
+      return
+    end
     -- Replaying a long history can take longer than the generic timeout: every
     -- update that arrives proves the agent is still working.
     if S.conn.replaying and S.conn.client and S.conn.client.touch_timeout then
       S.conn.client:touch_timeout("session/load")
     end
-    local session, changed, buffered = S.sess.runtime:apply(payload.sessionId, update)
+    local session, changed, buffered = S.sess.runtime:apply(session_id_for(S, payload.sessionId), update)
     if not session then
       if not buffered then
         log.debug("dropping update for unknown session %s", tostring(payload.sessionId))
@@ -87,7 +104,7 @@ function M:install_defaults()
     local S = deps.state()
     local client = S.conn.client
     S.view.interactions:open("permission", {
-      session_id = payload.session_id,
+      session_id = session_id_for(S, payload.session_id),
       toolCall = payload.tool_call,
       options = payload.options,
     }, function(response)
@@ -101,7 +118,9 @@ function M:install_defaults()
   self.handlers.elicitation_request = function(payload)
     local S = deps.state()
     local client = S.conn.client
-    S.view.interactions:open("elicitation", payload.request or {}, function(response)
+    local request = type(payload.request) == "table" and vim.tbl_extend("force", {}, payload.request) or {}
+    request.sessionId = session_id_for(S, request.sessionId or payload.session_id)
+    S.view.interactions:open("elicitation", request, function(response)
       if client then
         client:resolve_elicitation(payload.key, response)
       end
@@ -115,7 +134,7 @@ function M:install_defaults()
 
   self.handlers.prompt_finished = function(payload)
     local S = deps.state()
-    local session = S.sess.all[payload.session_id]
+    local session = S.sess.all[session_id_for(S, payload.session_id)]
     if session and session.prompt_task then
       return -- its scoped task owns settlement
     end

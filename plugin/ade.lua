@@ -16,7 +16,6 @@ local SUBCOMMANDS = {
   "reconnect",
   "login",
   "logout",
-  "agent",
   "close-agent",
   "agents",
   "install",
@@ -95,11 +94,18 @@ local function complete(arglead, cmdline)
           end
         end
       end
-    elseif sub == "agent" or sub == "close-agent" then
+    elseif sub == "close-agent" then
       local ok, config = pcall(require, "ade.config")
       local current = ok and (config.current or config.defaults) or {}
       candidates = vim.tbl_keys(current.agents or {})
       table.sort(candidates)
+    elseif sub == "new" or sub == "new!" then
+      local ok, config = pcall(require, "ade.config")
+      local current = ok and (config.current or config.defaults) or {}
+      candidates = vim.tbl_keys(current.agents or {})
+      table.sort(candidates)
+    elseif sub == "agents" then
+      candidates = { "install" }
     elseif sub == "service" then
       candidates = SERVICE_SUBCOMMANDS
     elseif sub == "sessions" then
@@ -168,8 +174,15 @@ local function setup()
         ade.hide()
       elseif sub == "toggle" then
         ade.toggle()
-      elseif sub == "new" then
-        ade.new_session()
+      elseif sub == "new" or sub == "new!" then
+        local opts = {}
+        if rest ~= "" then
+          opts.agent = rest
+        end
+        if sub == "new!" or args.bang == true then
+          opts.pick = true
+        end
+        ade.new_session(opts)
       elseif sub == "stop" or sub == "cancel" then
         ade.cancel()
       elseif sub == "sessions" then
@@ -189,9 +202,16 @@ local function setup()
       elseif sub == "logout" then
         ade.logout()
       elseif sub == "agent" then
-        ade.pick_agent(rest ~= "" and rest or nil)
+        vim.notify(
+          "ade.nvim: :Ade agent was removed; use :Ade model to switch agent/model or :Ade agents to view running agents",
+          vim.log.levels.WARN
+        )
       elseif sub == "agents" then
-        ade.manage_agents()
+        if rest == "install" then
+          ade.manage_agents()
+        else
+          ade.running_agents()
+        end
       elseif sub == "team" then
         -- `:Ade team` opens the team tree; `agents`/`board`/`files` open the
         -- members, board and files panes, `start [workflow]` starts a workflow
@@ -310,7 +330,7 @@ local function setup()
         vim.notify("ade.nvim: unknown subcommand " .. sub, vim.log.levels.WARN)
       end
     end,
-    "open|hide|toggle|new|stop|reconnect|login|logout|agent|close-agent|agents|team|workflows|install|update|uninstall|config|disconnect|permission|sessions|delete|model|mode|file|files|image|inline|inline-stop|inline-reset|diagnostics|service",
+    "open|hide|toggle|new|stop|reconnect|login|logout|close-agent|agents|team|workflows|install|update|uninstall|config|disconnect|permission|sessions|delete|model|mode|file|files|image|inline|inline-stop|inline-reset|diagnostics|service",
     true,
     complete
   )

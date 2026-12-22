@@ -62,6 +62,20 @@ function M.open_session_browser(state, backend)
   return require("ade.ui.session_browser.internal").open(state)
 end
 
+---Own the unified Agent + Model + Thinking switcher window.
+---@param state table model switcher view state
+---@return table|nil handle
+function M.open_model_switcher(state)
+  return require("ade.ui.model_switcher").open(state)
+end
+
+---Own the Running Agents live dashboard window.
+---@param state table running agents view state
+---@return table|nil handle
+function M.open_running_agents(state)
+  return require("ade.ui.running_agents").open(state)
+end
+
 ---Icons for the given mode, e.g. `check_circle`.
 ---@param enabled boolean|nil
 function M.icons(enabled)

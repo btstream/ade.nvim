@@ -44,6 +44,8 @@ function M.open(view)
   -- nil means "all agents"; only applies to the `all` scope.
   local agent_filter = nil
   local visible = {}
+  local visible_threads = {}
+  local line_entries = {}
   local settled = false
   local busy = false
   local status = ""
@@ -112,6 +114,40 @@ function M.open(view)
       agent_filter = nil
     end
     visible = model.visible(state.entries, query, agent_filter, state.scope)
+    visible_threads = {}
+    if state.scope == "all" and type(state.thread_entries) == "table" then
+      for _, entry in ipairs(state.thread_entries) do
+        local agents = type(entry.agents_used) == "table" and entry.agents_used or {}
+        local matches_agent = true
+        if agent_filter then
+          matches_agent = false
+          for _, agent in ipairs(agents) do
+            if agent == agent_filter then
+              matches_agent = true
+              break
+            end
+          end
+        end
+        if matches_agent then
+          local haystack = table.concat({
+            tostring(entry.title or entry.thread_id or ""),
+            tostring(entry.cwd or ""),
+            table.concat(agents, " "),
+          }, " ")
+          if query == "" or model.fuzzy(query, haystack) then
+            visible_threads[#visible_threads + 1] = entry
+          end
+        end
+      end
+      table.sort(visible_threads, function(a, b)
+        local aa = tonumber(a.updated_at or a.updatedAt) or 0
+        local bb = tonumber(b.updated_at or b.updatedAt) or 0
+        if aa == bb then
+          return tostring(a.thread_id or "") < tostring(b.thread_id or "")
+        end
+        return aa > bb
+      end)
+    end
   end
 
   ---@param entry table
@@ -136,7 +172,7 @@ function M.open(view)
   local function footer_text(content)
     local hints = "<CR> open  <C-d> delete  <C-r> refresh  <Tab> scope"
     if state.scope == "all" then
-      hints = hints .. "  <S-Tab> agent"
+      hints = hints .. "  <S-Tab> agent  n new"
     end
     hints = hints .. "  q close"
     local prefix = query ~= "" and ("Search: " .. query) or "Type to filter"
@@ -169,6 +205,7 @@ function M.open(view)
       string.rep("─", content),
     }
     local rows = {}
+    line_entries = {}
     local first_row_line = 4
 
     -- Stable columns: derived from every row, not only the filtered ones, so
@@ -204,8 +241,55 @@ function M.open(view)
       local title_text = model.truncate(model.label_of(entry), title_width)
       local line = left .. model.pad_right(title_text, math.max(0, remaining - time_width)) .. time_part
       line = model.truncate(line, content)
-      rows[#rows + 1] = row_meta(entry, line, #marker, #time_part)
       lines[#lines + 1] = line
+      local meta = row_meta(entry, line, #marker, #time_part)
+      meta.line_no = #lines
+      rows[#rows + 1] = meta
+      line_entries[#lines] = entry
+    end
+
+    if #visible_threads > 0 then
+      lines[#lines + 1] = "  Shared Threads"
+      for _, entry in ipairs(visible_threads) do
+        local current = entry.thread_id ~= nil and entry.thread_id == state.current_thread_id
+        local marker = current and (icon_set.arrow_right .. " ") or "  "
+        local agents = type(entry.agents_used) == "table" and entry.agents_used or {}
+        local agent_parts = {}
+        for _, agent in ipairs(agents) do
+          local icon = icons.chat_agent_icon(icon_set, nil, agent, agent)
+          agent_parts[#agent_parts + 1] = icon ~= "" and icon or agent
+        end
+        local agent_text = #agent_parts > 0 and table.concat(agent_parts, " ") or "shared"
+        local cwd_text = model.short_path(entry.cwd or "")
+        if is_missing(entry) then
+          cwd_text = cwd_text .. " (missing)"
+        end
+        local when_raw = entry.updated_at or entry.updatedAt
+        local when_text = ""
+        if type(when_raw) == "number" then
+          when_text = os.date("%Y-%m-%d %H:%M", math.floor(when_raw / 1000))
+        else
+          when_text = model.short_time(when_raw)
+        end
+        local left = marker
+          .. model.pad_right(model.truncate(agent_text, agent_width - 1), agent_width)
+          .. model.pad_right(model.truncate_left(cwd_text, cwd_width), cwd_width + 1)
+        local remaining = content - vim.fn.strdisplaywidth(left)
+        local time_part = when_text ~= "" and ("  " .. when_text) or ""
+        local time_width = vim.fn.strdisplaywidth(time_part)
+        local title_width = math.max(4, remaining - time_width)
+        local label = type(entry.title) == "string" and entry.title ~= "" and entry.title
+          or tostring(entry.thread_id or "")
+        local title_text = model.truncate(label, title_width)
+        local line = left .. model.pad_right(title_text, math.max(0, remaining - time_width)) .. time_part
+        line = model.truncate(line, content)
+        lines[#lines + 1] = line
+        local meta = row_meta(entry, line, #marker, #time_part)
+        meta.current = current
+        meta.line_no = #lines
+        rows[#rows + 1] = meta
+        line_entries[#lines] = entry
+      end
     end
 
     if #rows == 0 then
@@ -225,7 +309,24 @@ function M.open(view)
 
     local cursor_line
     if #rows > 0 then
-      cursor_line = math.max(first_row_line, math.min(vim.api.nvim_win_get_cursor(win)[1], first_row_line + #rows - 1))
+      local current_line = vim.api.nvim_win_get_cursor(win)[1]
+      local first_line, last_line = rows[1].line_no, rows[#rows].line_no
+      cursor_line = math.max(first_line, math.min(current_line, last_line))
+      local exact = false
+      for _, meta in ipairs(rows) do
+        if meta.line_no == cursor_line then
+          exact = true
+          break
+        end
+      end
+      if not exact then
+        for _, meta in ipairs(rows) do
+          if meta.line_no >= cursor_line then
+            cursor_line = meta.line_no
+            break
+          end
+        end
+      end
       pcall(vim.api.nvim_win_set_cursor, win, { cursor_line, 0 })
     else
       cursor_line = first_row_line
@@ -262,8 +363,8 @@ function M.open(view)
       })
     end
 
-    local function paint_row(index, meta)
-      local row = first_row_line + index - 1
+    local function paint_row(meta)
+      local row = meta.line_no
       vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
         end_row = row - 1,
         end_col = #meta.line,
@@ -316,8 +417,8 @@ function M.open(view)
       end
     end
 
-    for index, meta in ipairs(rows) do
-      paint_row(index, meta)
+    for _, meta in ipairs(rows) do
+      paint_row(meta)
     end
 
     vim.api.nvim_buf_set_extmark(buf, ns, #lines - 2, 0, {
@@ -342,18 +443,39 @@ function M.open(view)
   ---@return table|nil
   local function current_entry()
     local line = vim.api.nvim_win_get_cursor(win)[1]
-    return visible[line - 3]
+    return line_entries[line]
   end
 
   local function move(delta)
-    if busy or #visible == 0 then
+    if busy or #line_entries == 0 then
       return
     end
-    local line = vim.api.nvim_win_get_cursor(win)[1] + delta
-    if line >= 4 and line <= #visible + 3 then
-      vim.api.nvim_win_set_cursor(win, { line, 0 })
-      render()
+    local line = vim.api.nvim_win_get_cursor(win)[1]
+    local lines = {}
+    for lnum in pairs(line_entries) do
+      lines[#lines + 1] = lnum
     end
+    table.sort(lines)
+    if #lines == 0 then
+      return
+    end
+    local index = 1
+    for i, candidate in ipairs(lines) do
+      if candidate >= line then
+        index = i
+        if candidate == line then
+          index = math.max(1, math.min(#lines, i + delta))
+        end
+        break
+      end
+    end
+    if line < lines[1] then
+      index = 1
+    elseif line > lines[#lines] then
+      index = #lines
+    end
+    vim.api.nvim_win_set_cursor(win, { lines[index], 0 })
+    render()
   end
 
   ---Delete the session under the cursor, asking for confirmation first.
@@ -363,6 +485,11 @@ function M.open(view)
     end
     local entry = current_entry()
     if not entry then
+      return
+    end
+    if entry.kind == "thread" or (entry.thread_id ~= nil and entry.sessionId == nil) then
+      status = "shared threads cannot be deleted from this list"
+      render()
       return
     end
     local allowed = true
@@ -485,6 +612,18 @@ function M.open(view)
     end
   end, "next scope")
   map("<S-Tab>", cycle_agent, "filter by agent")
+  map("n", function()
+    if busy then
+      return
+    end
+    if query == "" and type(state.on_new) == "function" then
+      state.on_new()
+      return
+    end
+    query = query .. "n"
+    recompute()
+    render()
+  end, "new conversation")
   map("<Esc>", function()
     finish(nil)
   end, "close")
@@ -507,14 +646,26 @@ function M.open(view)
     move(-1)
   end, "previous")
   map("G", function()
-    if #visible > 0 then
-      vim.api.nvim_win_set_cursor(win, { #visible + 3, 0 })
+    local last
+    for lnum in pairs(line_entries) do
+      if not last or lnum > last then
+        last = lnum
+      end
+    end
+    if last then
+      vim.api.nvim_win_set_cursor(win, { last, 0 })
       render()
     end
   end, "last")
   map("gg", function()
-    if #visible > 0 then
-      vim.api.nvim_win_set_cursor(win, { 4, 0 })
+    local first
+    for lnum in pairs(line_entries) do
+      if not first or lnum < first then
+        first = lnum
+      end
+    end
+    if first then
+      vim.api.nvim_win_set_cursor(win, { first, 0 })
       render()
     end
   end, "first")
@@ -571,6 +722,9 @@ function M.open(view)
   function handle:visible()
     local out = {}
     for _, entry in ipairs(visible) do
+      out[#out + 1] = entry
+    end
+    for _, entry in ipairs(visible_threads) do
       out[#out + 1] = entry
     end
     return out

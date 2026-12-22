@@ -196,7 +196,7 @@ function Input:switch_session(key, restored, owner)
   self.image_marks = {}
   self.session_key = key
   self.draft_slot = slot
-  self.draft_owner = owner and { id = owner.id or key, cwd = owner.cwd } or nil
+  self.draft_owner = owner and { id = key or owner.id, cwd = owner.cwd } or nil
   -- Prefer the live draft: the persisted copy is trimmed for size, so using it
   -- while the full attachments are still in memory would send clipped text.
   local draft = (slot and self.drafts[slot]) or restored

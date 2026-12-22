@@ -346,6 +346,13 @@ function M.manage_agents()
   end
 end
 
+---Open the Running Agents live dashboard (`:Ade agents`).
+function M.running_agents()
+  if S.view.running_agents then
+    S.view.running_agents:open()
+  end
+end
+
 ---Open the team panes. `kind` is "tree", "members", "board" or "all";
 ---with no argument the members pane opens (the `:Ade team` command passes
 ---"tree" itself).
@@ -444,9 +451,13 @@ function M.pick_config()
   end
 end
 
----Create a new session with the current agent.
----@param opts {on_created: (fun(session: table)|nil)|nil, on_failed: (fun(err: string)|nil)|nil}|nil
+---Create a new session with the current agent, or target another configured agent.
+---@param opts {agent?: string, cwd?: string, on_created: (fun(session: table)|nil)|nil, on_failed: (fun(err: string)|nil)|nil}|nil
 function M.new_session(opts)
+  if S.conn.flow and S.conn.flow:new_session_target(opts or {}) then
+    return
+  end
+  opts = opts or {}
   if S.sess.service then
     -- A new session is the user's explicit choice: an interrupted session
     -- manager switch must not load its session on the connection this creates.
@@ -610,6 +621,9 @@ end
 
 for _, name in ipairs({ "pick_model", "pick_mode", "pick_thinking", "cycle_mode" }) do
   M[name] = function()
+    if name == "pick_model" and S.view.model_switcher then
+      return S.view.model_switcher:open()
+    end
     S.view.options[name](S.view.options)
   end
 end
