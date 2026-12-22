@@ -8,8 +8,9 @@
 //! and `model_catalog`.
 //!
 //! Like [`crate::store::Store`], every method blocks on a
-//! `Mutex<Connection>` and on file I/O; async code calls it from a blocking
-//! task or accepts that the hub waits for a short local write. Corrupt
+//! `Mutex<Connection>` and on file I/O; the hub reaches it through its
+//! background model-catalog writer so it never blocks the reactor task.
+//! Corrupt
 //! databases are quarantined (`<path>.corrupt-<unix-seconds>`) and recreated,
 //! never panicked on. Symlinks at the database or spillover paths are
 //! refused.
@@ -209,6 +210,7 @@ impl ThreadStore {
                 create_private_dir(parent)?;
             }
         }
+        reject_sidecar_symlinks(path)?;
         create_private_file(path)?;
 
         let mut quarantined = false;
@@ -411,6 +413,10 @@ impl ThreadStore {
     /// spillover directory if present. Returns whether the row existed.
     pub fn delete_thread(&self, thread_id: &str) -> Result<bool> {
         validate_thread_id(thread_id)?;
+        if let Some(root) = &self.threads_root {
+            check_spillover_root(root)?;
+            check_thread_dir(root, thread_id)?;
+        }
         let mut conn = self.lock()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -835,10 +841,13 @@ impl ThreadStore {
     // -- spillover transcript ----------------------------------------------
 
     /// Path of one thread's spillover transcript, when the store is on disk.
-    pub fn transcript_path(&self, thread_id: &str) -> Option<PathBuf> {
-        self.threads_root
+    /// Rejects ids that could escape `<state_dir>/threads/`.
+    pub fn transcript_path(&self, thread_id: &str) -> Result<Option<PathBuf>> {
+        validate_thread_id(thread_id)?;
+        Ok(self
+            .threads_root
             .as_ref()
-            .map(|root| root.join(thread_id).join("transcript.md"))
+            .map(|root| root.join(thread_id).join("transcript.md")))
     }
 
     /// Atomically write `<state_dir>/threads/<thread_id>/transcript.md` with
@@ -921,7 +930,8 @@ fn parse_cursor(cursor: &str) -> Result<(Option<i64>, Option<String>)> {
     Ok((Some(updated_at), Some(thread_id)))
 }
 
-fn validate_thread_id(thread_id: &str) -> Result<()> {
+/// Reject thread ids that are not a single safe path component.
+pub fn validate_thread_id(thread_id: &str) -> Result<()> {
     if thread_id.is_empty()
         || thread_id == "."
         || thread_id == ".."
@@ -934,17 +944,53 @@ fn validate_thread_id(thread_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_thread_dir(root: &Path, thread_id: &str) -> Result<()> {
-    validate_thread_id(thread_id)?;
+fn check_spillover_root(root: &Path) -> Result<()> {
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("thread spillover directory {} is a symlink", root.display());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            bail!(
+                "thread spillover path {} is not a directory",
+                root.display()
+            );
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("reading metadata of {}", root.display())),
+    }
+}
+
+fn check_thread_dir(root: &Path, thread_id: &str) -> Result<()> {
     let dir = root.join(thread_id);
     match fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            fs::remove_file(&dir)
-                .with_context(|| format!("removing spillover entry {}", dir.display()))?;
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("thread spillover directory {} is a symlink", dir.display());
         }
-        Ok(_) => {
+        Ok(metadata) if !metadata.is_dir() => {
+            bail!("thread spillover path {} is not a directory", dir.display());
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("reading metadata of {}", dir.display())),
+    }
+}
+
+fn remove_thread_dir(root: &Path, thread_id: &str) -> Result<()> {
+    validate_thread_id(thread_id)?;
+    check_spillover_root(root)?;
+    check_thread_dir(root, thread_id)?;
+    let dir = root.join(thread_id);
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("thread spillover directory {} is a symlink", dir.display());
+        }
+        Ok(metadata) if metadata.is_dir() => {
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("removing spillover directory {}", dir.display()))?;
+        }
+        Ok(_) => {
+            bail!("thread spillover path {} is not a directory", dir.display());
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => {
@@ -1069,7 +1115,10 @@ fn prepare_private_dir(dir: &Path) -> Result<()> {
 
 /// Create `dir` (and parents) with permission 0700 when it is created.
 fn create_private_dir(dir: &Path) -> Result<()> {
-    match fs::metadata(dir) {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("thread store directory {} is a symlink", dir.display());
+        }
         Ok(metadata) if metadata.is_dir() => return Ok(()),
         Ok(_) => bail!(
             "thread store directory {} is not a directory",
@@ -1092,13 +1141,18 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Create the database file with permission 0600 if it does not exist.
+///
+/// `OpenOptionsExt::mode(0o600)` applies at creation (unix), so there is no
+/// window where the database or its WAL files are readable by other users.
 fn create_private_file(path: &Path) -> Result<()> {
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
         Ok(file) => {
             tighten(path, 0o600)
                 .with_context(|| format!("setting permissions on {}", path.display()))?;
@@ -1112,18 +1166,54 @@ fn create_private_file(path: &Path) -> Result<()> {
     }
 }
 
-fn set_private_mode(path: &Path) -> Result<()> {
-    tighten(path, 0o600)?;
+fn reject_sidecar_symlinks(path: &Path) -> Result<()> {
     for suffix in ["-wal", "-shm"] {
         let sidecar = sidecar_path(path, suffix);
-        if sidecar.exists() {
-            tighten(&sidecar, 0o600)?;
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!("thread store sidecar {} is a symlink", sidecar.display());
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                bail!(
+                    "thread store sidecar {} is not a regular file",
+                    sidecar.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading metadata of {}", sidecar.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_private_mode(path: &Path) -> Result<()> {
+    tighten(path, 0o600)?;
+    reject_sidecar_symlinks(path)?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sidecar_path(path, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => tighten(&sidecar, 0o600)?,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading metadata of {}", sidecar.display()))
+            }
         }
     }
     Ok(())
 }
 
 fn tighten(path: &Path, mode: u32) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("path {} is a symlink", path.display());
+        }
+        _ => {}
+    }
     if current_mode(path)? == Some(mode) {
         return Ok(());
     }
@@ -1133,8 +1223,13 @@ fn tighten(path: &Path, mode: u32) -> Result<()> {
 #[cfg(unix)]
 fn current_mode(path: &Path) -> Result<Option<u32>> {
     use std::os::unix::fs::PermissionsExt;
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(Some(metadata.permissions().mode() & 0o777)),
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                bail!("path {} is a symlink", path.display());
+            }
+            Ok(Some(metadata.permissions().mode() & 0o777))
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => {
             Err(error).with_context(|| format!("reading permissions of {}", path.display()))
@@ -1310,10 +1405,16 @@ fn quarantine(path: &Path, detail: &str) -> Result<()> {
         .unwrap_or_else(|| "threads.sqlite3".to_string());
     let mut target = path.with_file_name(format!("{name}.corrupt-{stamp}"));
     for attempt in 1..1000 {
-        if !target.exists() {
+        if fs::symlink_metadata(&target).is_err() {
             break;
         }
         target = path.with_file_name(format!("{name}.corrupt-{stamp}-{attempt}"));
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(anyhow::anyhow!(
+            "cannot find a free quarantine path for {}",
+            path.display()
+        ));
     }
     fs::rename(path, &target).with_context(|| {
         format!(
@@ -1874,9 +1975,18 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).expect("read"), "first version");
         assert_eq!(
-            store.transcript_path("th_t").as_deref(),
+            store
+                .transcript_path("th_t")
+                .expect("valid thread id")
+                .as_deref(),
             Some(path.as_path())
         );
+        for invalid in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b"] {
+            assert!(
+                store.transcript_path(invalid).is_err(),
+                "thread id {invalid:?} must be rejected"
+            );
+        }
         // Rewriting replaces the old contents and leaves no temp file behind.
         store
             .write_transcript("th_t", "second version")
@@ -1902,6 +2012,106 @@ mod tests {
             assert_eq!(dir_mode, 0o700);
         }
         assert!(store.write_transcript("../escape", "bad").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_refused_for_the_state_dir_sidecars_and_threads_root() {
+        use std::os::unix::fs::symlink;
+
+        // A symlinked state directory (database parent) is rejected.
+        let dir = TestDir::new("state-symlink");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        let state_link = dir.path().join("state");
+        symlink(&outside, &state_link).expect("state symlink");
+        let error = ThreadStore::open(&state_link.join("threads.sqlite3"))
+            .expect_err("state dir symlink refused");
+        assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+        assert!(
+            !outside.join("threads.sqlite3").exists(),
+            "nothing was written through the symlink"
+        );
+
+        // Both WAL sidecars reject symlinks at open.
+        for suffix in ["-wal", "-shm"] {
+            let dir = TestDir::new("sidecar-symlink");
+            let path = dir.path().join("threads.sqlite3");
+            {
+                let _store = ThreadStore::open(&path).expect("initial open");
+            }
+            let sidecar = sidecar_path(&path, suffix);
+            if sidecar.exists() {
+                fs::remove_file(&sidecar).expect("remove sidecar");
+            }
+            let outside_file = dir.path().join("outside");
+            fs::write(&outside_file, b"secret").expect("outside file");
+            symlink(&outside_file, &sidecar).expect("sidecar symlink");
+            let error = ThreadStore::open(&path).expect_err("sidecar symlink refused");
+            assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+            assert_eq!(
+                fs::read_to_string(&outside_file).expect("outside"),
+                "secret",
+                "the symlink target is untouched"
+            );
+        }
+
+        // A symlinked `threads/` root is rejected by delete and transcript.
+        let dir = TestDir::new("threads-root-symlink");
+        let path = dir.path().join("threads.sqlite3");
+        let store = ThreadStore::open(&path).expect("open");
+        store
+            .create_thread(&new_thread("th_r", "/p", "claude", 1))
+            .expect("create");
+        let outside_dir = dir.path().join("outside-threads");
+        fs::create_dir_all(&outside_dir).expect("outside dir");
+        fs::write(outside_dir.join("keep"), b"keep").expect("keep file");
+        symlink(&outside_dir, dir.path().join("threads")).expect("threads symlink");
+        let error = store
+            .delete_thread("th_r")
+            .expect_err("threads root symlink refused");
+        assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+        assert!(
+            store.get_thread("th_r").expect("get").is_some(),
+            "the row survives a refused spillover delete"
+        );
+        assert!(outside_dir.join("keep").exists());
+        let error = store
+            .write_transcript("th_r", "text")
+            .expect_err("threads root symlink refused");
+        assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+    }
+
+    #[test]
+    fn an_unsupported_user_version_is_quarantined() {
+        let dir = TestDir::new("bad-version");
+        let path = dir.path().join("threads.sqlite3");
+        {
+            let conn = Connection::open(&path).expect("create sqlite");
+            conn.pragma_update(None, "user_version", 99)
+                .expect("set unsupported version");
+        }
+        let store = ThreadStore::open(&path).expect("quarantines and recreates");
+        store
+            .create_thread(&new_thread("th_v", "/p", "claude", 1))
+            .expect("usable after quarantine");
+        let version: i64 = store
+            .lock()
+            .expect("lock")
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|name| name.starts_with("threads.sqlite3.corrupt-")),
+            "expected a quarantine file, got {entries:?}"
+        );
     }
 
     impl Thread {

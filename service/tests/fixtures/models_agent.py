@@ -12,6 +12,7 @@ Environment knobs:
   MODELS_AGENT_EXIT_ON_NEW      exit the process when session/new arrives
   MODELS_AGENT_UPDATE_CONFIG    after session/new, send a config_option_update
   MODELS_AGENT_NO_MODES         omit `modes` from session/new
+  MODELS_AGENT_PROBE_VARIANT    later sessions report different controls (m2/code)
 """
 
 import json
@@ -29,6 +30,7 @@ NEW_DELAY = float(os.environ.get("MODELS_AGENT_NEW_DELAY", "0"))
 EXIT_ON_NEW = os.environ.get("MODELS_AGENT_EXIT_ON_NEW")
 UPDATE_CONFIG = os.environ.get("MODELS_AGENT_UPDATE_CONFIG")
 NO_MODES = os.environ.get("MODELS_AGENT_NO_MODES")
+PROBE_VARIANT = os.environ.get("MODELS_AGENT_PROBE_VARIANT")
 SESSION_COUNTER = [0]
 
 
@@ -88,9 +90,9 @@ def config_options(current="m1", thinking="low"):
     ]
 
 
-def modes():
+def modes(current="ask"):
     return {
-        "currentModeId": "ask",
+        "currentModeId": current,
         "availableModes": [
             {"id": "ask", "name": "Ask"},
             {"id": "code", "name": "Code"},
@@ -98,9 +100,14 @@ def modes():
     }
 
 
-def session_result(ident, session_id):
+def session_result(ident, session_id, index=1):
     if NO_CONTROLS:
         return {"sessionId": session_id}
+    if PROBE_VARIANT and index > 1:
+        body = {"sessionId": session_id, "configOptions": config_options("m2", "high")}
+        if not NO_MODES:
+            body["modes"] = modes("code")
+        return body
     body = {"sessionId": session_id, "configOptions": config_options()}
     if not NO_MODES:
         body["modes"] = modes()
@@ -138,7 +145,7 @@ def handle(message):
             return
         SESSION_COUNTER[0] += 1
         session_id = "model-session-%d" % SESSION_COUNTER[0]
-        result(ident, session_result(ident, session_id))
+        result(ident, session_result(ident, session_id, SESSION_COUNTER[0]))
         if UPDATE_CONFIG:
             send(
                 {

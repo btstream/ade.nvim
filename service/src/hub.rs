@@ -586,7 +586,9 @@ pub struct Hub {
     /// Agent model/control catalog refreshes (PROTOCOL.md 23).
     models: Models,
     /// Persistent shared-thread and model-catalog store (`threads.sqlite3`).
-    thread_store: Arc<ThreadStore>,
+    /// `None` in unit-test hubs; `Hub::run` opens an in-memory fallback off the
+    /// reactor thread.
+    thread_store: Option<Arc<ThreadStore>>,
 }
 
 impl Hub {
@@ -661,15 +663,13 @@ impl Hub {
             catalog,
             catalog_results,
             models: Models::new(),
-            thread_store: Arc::new(
-                ThreadStore::open_in_memory().expect("opening the in-memory thread store"),
-            ),
+            thread_store: None,
         }
     }
 
     /// Use a persistent thread store (`threads.sqlite3`).
     pub fn with_thread_store(mut self, store: Arc<ThreadStore>) -> Self {
-        self.thread_store = store;
+        self.thread_store = Some(store);
         self
     }
 
@@ -771,6 +771,24 @@ impl Hub {
 
     /// Run until every sender is gone (the server drops them on exit).
     pub async fn run(mut self) {
+        // Open the fallback store and load the persistent model catalog off
+        // the reactor thread, then start its ordered writer before any
+        // request can be handled.
+        let store = match self.thread_store.clone() {
+            Some(store) => store,
+            None => match tokio::task::spawn_blocking(ThreadStore::open_in_memory).await {
+                Ok(Ok(store)) => Arc::new(store),
+                Ok(Err(error)) => {
+                    crate::svc_log!("nvim_ade_server: cannot open the thread store: {error:#}");
+                    return;
+                }
+                Err(error) => {
+                    crate::svc_log!("nvim_ade_server: thread store task failed: {error}");
+                    return;
+                }
+            },
+        };
+        self.models.init(store).await;
         // Held locally so the select arm borrows this receiver, not `self`
         // (handler bodies take `&mut self`).
         #[cfg(unix)]

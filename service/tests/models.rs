@@ -639,3 +639,258 @@ fn models_work_with_the_event_log_disabled_and_validate_params() {
     assert_eq!(cached["agents"]["fake"]["source"], "probe");
     server.wait_log("exit", 1);
 }
+
+#[test]
+fn force_probe_without_cleanup_capabilities_does_not_pollute_live_session_state() {
+    let mut server = Server::new("models-probe-invisible");
+    let env = server.env(json!({
+        "MODELS_AGENT_NO_DELETE": "1",
+        "MODELS_AGENT_NO_CLOSE": "1",
+        "MODELS_AGENT_PROBE_VARIANT": "1",
+    }));
+    let instance = server.attach(env.clone());
+    let created = tunnel_call(
+        &mut server.client,
+        &instance,
+        11,
+        "session/new",
+        json!({"cwd": server.work.to_string_lossy(), "mcpServers": []}),
+    );
+    assert_eq!(created["result"]["sessionId"], "model-session-1");
+    let cached = server.cached(12);
+    assert_eq!(cached["agents"]["fake"]["source"], "live", "{cached}");
+    assert_eq!(
+        cached["agents"]["fake"]["config_options"][0]["currentValue"],
+        "m1"
+    );
+    let listed = server.list();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["sessions"], 1, "one live session: {listed:?}");
+
+    // The probe uses the live initialized instance, creates a second session
+    // and has no cleanup capability; it must stay invisible to the relay.
+    let response = server.refresh(
+        2,
+        vec![server.launch("fake", &server.work, env.clone())],
+        Some(true),
+        Some(5000),
+    );
+    assert_eq!(
+        response["result"]["agents"]["fake"]["ok"], true,
+        "{response}"
+    );
+    let updates = server.updated();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let entry = &updates[0]["entry"];
+    assert_eq!(entry["source"], "probe");
+    assert_eq!(entry["config_options"][0]["currentValue"], "m2", "{entry}");
+    assert_eq!(entry["modes"]["currentModeId"], "code", "{entry}");
+
+    let listed = server.list();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["instance"], instance);
+    assert_eq!(
+        listed[0]["sessions"], 1,
+        "the probe session must not leak into relay.sessions: {listed:?}"
+    );
+    assert_eq!(server.log_count("session/new"), 2);
+    assert_eq!(server.log_count("session/delete"), 0);
+    assert_eq!(server.log_count("session/close"), 0);
+
+    // A normal refresh reuses the live session's controls (m1/ask), proving
+    // the probe did not overwrite relay.controls either.
+    let response = server.refresh(
+        3,
+        vec![server.launch("fake", &server.work, env)],
+        None,
+        Some(5000),
+    );
+    assert_eq!(
+        response["result"]["agents"]["fake"]["ok"], true,
+        "{response}"
+    );
+    let updates = server.updated();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    let entry = &updates[0]["entry"];
+    assert_eq!(entry["source"], "live", "{entry}");
+    assert_eq!(
+        entry["config_options"][0]["currentValue"], "m1",
+        "live controls must survive a probe: {entry}"
+    );
+    assert_eq!(
+        entry["modes"]["currentModeId"], "ask",
+        "live modes must survive a probe: {entry}"
+    );
+}
+
+#[test]
+fn failed_probes_preserve_cached_controls_and_unavailable_cleans_up() {
+    let mut server = Server::new("models-fail-preserve");
+    let ok_env = server.env(json!({}));
+    let ok = server.refresh(
+        2,
+        vec![server.launch("fake", &server.work, ok_env)],
+        None,
+        Some(5000),
+    );
+    assert_eq!(ok["result"]["agents"]["fake"]["ok"], true, "{ok}");
+    let _ = server.updated();
+    server.wait_log("exit", 1);
+    let baseline = server.cached(3);
+    let entry = &baseline["agents"]["fake"];
+    assert_eq!(entry["source"], "probe");
+    assert_eq!(entry["config_options"][0]["currentValue"], "m1");
+    assert_eq!(entry["modes"]["currentModeId"], "ask");
+    assert_eq!(server.log_count("session/delete"), 1);
+
+    // -32090: session/new returns an error; cached controls stay.
+    let error_env = server.env(json!({"MODELS_AGENT_NEW_ERROR": "401:auth required"}));
+    let response = server.refresh(
+        4,
+        vec![server.launch("fake", &server.work, error_env)],
+        None,
+        Some(5000),
+    );
+    let result = &response["result"]["agents"]["fake"];
+    assert_eq!(result["error"]["code"], -32090, "{response}");
+    let cached = server.cached(5);
+    let entry = &cached["agents"]["fake"];
+    assert_eq!(entry["config_options"][0]["currentValue"], "m1", "{entry}");
+    assert_eq!(entry["modes"]["currentModeId"], "ask", "{entry}");
+    assert_eq!(entry["error"]["code"], -32090, "{entry}");
+
+    // -32091: timeout; cached controls stay.
+    let slow_env = server.env(json!({"MODELS_AGENT_NEW_DELAY": "30"}));
+    let response = server.refresh(
+        6,
+        vec![server.launch("fake", &server.work, slow_env)],
+        None,
+        Some(1000),
+    );
+    let result = &response["result"]["agents"]["fake"];
+    assert_eq!(result["error"]["code"], -32091, "{response}");
+    let cached = server.cached(7);
+    let entry = &cached["agents"]["fake"];
+    assert_eq!(entry["config_options"][0]["currentValue"], "m1", "{entry}");
+    assert_eq!(entry["modes"]["currentModeId"], "ask", "{entry}");
+    assert_eq!(entry["error"]["code"], -32091, "{entry}");
+    server.wait_log("terminated", 1);
+
+    // -32093: no controls, but session/new returned a sessionId; cleanup must
+    // still run (delete is advertised by default) and cached controls stay.
+    let none_env = server.env(json!({
+        "MODELS_AGENT_NO_CONTROLS": "1",
+        "MODELS_AGENT_NO_MODES": "1",
+    }));
+    let deletes_before = server.log_count("session/delete");
+    let response = server.refresh(
+        8,
+        vec![server.launch("fake", &server.work, none_env)],
+        None,
+        Some(5000),
+    );
+    let result = &response["result"]["agents"]["fake"];
+    assert_eq!(result["error"]["code"], -32093, "{response}");
+    server.wait_log("session/delete", deletes_before + 1);
+    let cached = server.cached(9);
+    let entry = &cached["agents"]["fake"];
+    assert_eq!(entry["config_options"][0]["currentValue"], "m1", "{entry}");
+    assert_eq!(entry["modes"]["currentModeId"], "ask", "{entry}");
+    assert_eq!(entry["error"]["code"], -32093, "{entry}");
+    assert_eq!(entry["source"], "probe", "{entry}");
+}
+
+#[test]
+fn refresh_finishes_after_requesting_connection_closes() {
+    let mut server = Server::new("models-closed");
+    let env = server.env(json!({"MODELS_AGENT_NEW_DELAY": "0.8"}));
+    let cwd = server.work.clone();
+    let params = json!({
+        "agents": [server.launch("fake", &cwd, env)],
+        "timeout_ms": 5000,
+    });
+    server.client.send(&json!({
+        "jsonrpc": "2.0", "id": 20, "method": "models.refresh", "params": params,
+    }));
+    server.wait_log("session/new", 1);
+    server.client.disconnect();
+
+    let mut observer = server.server.connect();
+    let hello = observer.hello(&server.server.token(), nvim_ade_server::API_VERSION);
+    assert!(hello["result"].is_object(), "hello: {hello}");
+    let cached = wait_for(
+        || {
+            observer.send(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "models.cached", "params": {},
+            }));
+            let response = loop {
+                match observer.try_recv(Duration::from_secs(5)) {
+                    Some(frame)
+                        if frame.get("method").is_none() && frame.get("id") == Some(&json!(3)) =>
+                    {
+                        break frame;
+                    }
+                    Some(_) => continue,
+                    None => panic!(
+                        "models.cached got no response; server stderr:\n{}",
+                        server.server.stderr()
+                    ),
+                }
+            };
+            let result = response.get("result")?.clone();
+            (result["agents"]["fake"]["source"] == "probe").then_some(result)
+        },
+        "the refresh result after the requester closed",
+    );
+    assert_eq!(
+        cached["agents"]["fake"]["config_options"][0]["currentValue"], "m1",
+        "{cached}"
+    );
+    server.wait_log("session/delete", 1);
+    let listed = observer.request(90, "agent.list", json!({}));
+    assert!(
+        listed["result"]["instances"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "{listed}"
+    );
+}
+
+#[test]
+fn idle_exit_waits_for_a_running_refresh_and_persists_the_result() {
+    let mut server = Server::with_env("models-idle", &["--idle-timeout", "0.5"], &[]);
+    let env = server.env(json!({"MODELS_AGENT_NEW_DELAY": "1.5"}));
+    let cwd = server.work.clone();
+    let params = json!({
+        "agents": [server.launch("fake", &cwd, env)],
+        "timeout_ms": 5000,
+    });
+    let started = Instant::now();
+    server.client.send(&json!({
+        "jsonrpc": "2.0", "id": 20, "method": "models.refresh", "params": params,
+    }));
+    server.wait_log("session/new", 1);
+    server.client.disconnect();
+    let code = server.server.wait_for_exit(Duration::from_secs(15));
+    assert!(
+        code.is_some(),
+        "the service must idle-exit after the refresh; stderr:\n{}",
+        server.server.stderr()
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "idle exit must wait for the running refresh (took {:?})",
+        started.elapsed()
+    );
+
+    let dir = server.server.temp_dir();
+    let restarted = TestServer::start_in_dir(dir, "models-idle-restart", &[], &[]);
+    let mut client = restarted.connect();
+    let hello = client.hello(&restarted.token(), nvim_ade_server::API_VERSION);
+    assert!(hello["result"].is_object(), "hello: {hello}");
+    let cached = client.request(2, "models.cached", json!({}));
+    assert_eq!(
+        cached["result"]["agents"]["fake"]["source"], "probe",
+        "the refresh finished before idle exit and was flushed: {cached}"
+    );
+}

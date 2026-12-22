@@ -7,6 +7,9 @@
 //! applied by the hub whenever the relay reports a controls update.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -16,8 +19,10 @@ use crate::protocol::{
     failure, success, INVALID_PARAMS, METHOD_NOT_FOUND, MODELS_EXITED, MODELS_PROBE_FAILED,
     MODELS_TIMEOUT, MODELS_UNAVAILABLE, SPAWN_FAILED,
 };
-use crate::relay::{InstanceKey, ModelCapture, SessionControls};
-use crate::thread_store;
+use crate::relay::{
+    has_controls, merge_config_options, merge_modes, InstanceKey, ModelCapture, SessionControls,
+};
+use crate::thread_store::{self, ThreadStore};
 
 #[cfg(unix)]
 use crate::install;
@@ -34,6 +39,10 @@ pub(crate) struct Models {
     agents: HashMap<String, RunningAgent>,
     driver: HashMap<(String, u64), ModelsCall>,
     next_call: u64,
+    /// In-memory view of `model_catalog`, kept in lockstep with the ordered
+    /// background writer so `models.cached` and passive captures never touch
+    /// SQLite on the hub task.
+    catalog: ModelCatalog,
 }
 
 impl Models {
@@ -43,7 +52,27 @@ impl Models {
             agents: HashMap::new(),
             driver: HashMap::new(),
             next_call: 0,
+            catalog: ModelCatalog::new(),
         }
+    }
+
+    /// Load the persisted catalog off the reactor thread, then start the
+    /// serialized writer thread. Called once when the hub starts.
+    pub(crate) async fn init(&mut self, store: Arc<ThreadStore>) {
+        let load_store = Arc::clone(&store);
+        let rows = match tokio::task::spawn_blocking(move || load_store.get_all_models()).await {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => {
+                crate::svc_log!("nvim_ade_server: cannot load the model catalog: {error:#}");
+                Vec::new()
+            }
+            Err(error) => {
+                crate::svc_log!("nvim_ade_server: model catalog load task failed: {error}");
+                Vec::new()
+            }
+        };
+        self.catalog.load_rows(rows);
+        self.catalog.start_writer(store);
     }
 
     /// A running refresh counts as busy for idle exit (PROTOCOL.md 8, 23).
@@ -58,6 +87,130 @@ impl Models {
             .map(|running| running.deadline)
             .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
+    }
+}
+
+/// One write queued for the model-catalog writer thread.
+enum ModelJob {
+    Upsert {
+        agent: String,
+        json: String,
+        updated_ms: i64,
+    },
+}
+
+/// In-memory model catalog plus its ordered blocking writer.
+struct ModelCatalog {
+    entries: Map<String, Value>,
+    writer: Option<ModelWriter>,
+}
+
+impl ModelCatalog {
+    fn new() -> Self {
+        Self {
+            entries: Map::new(),
+            writer: None,
+        }
+    }
+
+    fn load_rows(&mut self, rows: Vec<(String, String)>) {
+        for (agent, json) in rows {
+            match thread_store::parse_entry(&json) {
+                Some(entry) => {
+                    self.entries.insert(agent, entry);
+                }
+                None => {
+                    crate::svc_log!(
+                        "nvim_ade_server: dropping an unreadable model catalog row for {agent}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_writer(&mut self, store: Arc<ThreadStore>) {
+        self.writer = Some(ModelWriter::start(store));
+    }
+
+    fn entries(&self) -> Map<String, Value> {
+        self.entries.clone()
+    }
+
+    fn entry(&self, agent: &str) -> Option<Value> {
+        self.entries.get(agent).cloned()
+    }
+
+    fn set(&mut self, agent: &str, entry: Value, now_ms: u64) {
+        self.entries.insert(agent.to_string(), entry.clone());
+        if let Some(writer) = &self.writer {
+            writer.upsert(agent, entry.to_string(), now_ms as i64);
+        }
+    }
+}
+
+struct ModelWriter {
+    sender: Option<Sender<ModelJob>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ModelWriter {
+    fn start(store: Arc<ThreadStore>) -> Self {
+        let (sender, receiver) = mpsc::channel::<ModelJob>();
+        let spawned = std::thread::Builder::new()
+            .name("ade-model-catalog".to_string())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    match job {
+                        ModelJob::Upsert {
+                            agent,
+                            json,
+                            updated_ms,
+                        } => {
+                            if let Err(error) = store.upsert_model_entry(&agent, &json, updated_ms)
+                            {
+                                crate::svc_log!(
+                                    "nvim_ade_server: cannot persist the model catalog for \
+                                     {agent}: {error:#}"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(handle) => Self {
+                sender: Some(sender),
+                handle: Some(handle),
+            },
+            Err(error) => {
+                crate::svc_log!("nvim_ade_server: cannot start the model catalog writer: {error}");
+                Self {
+                    sender: None,
+                    handle: None,
+                }
+            }
+        }
+    }
+
+    fn upsert(&self, agent: &str, json: String, updated_ms: i64) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(ModelJob::Upsert {
+                agent: agent.to_string(),
+                json,
+                updated_ms,
+            });
+        }
+    }
+}
+
+impl Drop for ModelWriter {
+    fn drop(&mut self) {
+        // Closing the channel lets the writer drain every queued write before
+        // the service exits (graceful shutdown and idle exit both drop the hub).
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -86,6 +239,7 @@ struct RunningAgent {
     probe_session: Option<String>,
     config_options: Option<Value>,
     modes: Option<Value>,
+    failure: Option<(i64, String)>,
     can_delete: bool,
     can_close: bool,
 }
@@ -127,29 +281,10 @@ impl Hub {
         }
     }
 
-    /// `models.cached`: read the persistent catalog and encode `agents` as an
-    /// object even when empty.
+    /// `models.cached`: answer from the hub's in-memory catalog (never blocks
+    /// on SQLite) and encode `agents` as an object even when empty.
     fn models_cached(&mut self, conn: u64, id: &Value) {
-        let rows = match self.thread_store.get_all_models() {
-            Ok(rows) => rows,
-            Err(error) => {
-                crate::svc_log!("nvim_ade_server: cannot read the model catalog: {error:#}");
-                Vec::new()
-            }
-        };
-        let mut agents = Map::new();
-        for (agent, json) in rows {
-            match thread_store::parse_entry(&json) {
-                Some(entry) => {
-                    agents.insert(agent, entry);
-                }
-                None => {
-                    crate::svc_log!(
-                        "nvim_ade_server: dropping an unreadable model catalog row for {agent}"
-                    );
-                }
-            }
-        }
+        let agents = self.models.catalog.entries();
         self.send_to(conn, &success(id, json!({ "agents": agents })));
     }
 
@@ -187,9 +322,15 @@ impl Hub {
             }
             if !force_probe {
                 if let Some(controls) = self.live_controls(request) {
-                    let entry =
-                        self.build_entry(&agent, controls.config_options, controls.modes, "live");
-                    self.persist_model_entry(&agent, &entry);
+                    let now = now_ms();
+                    let entry = self.build_entry(
+                        &agent,
+                        controls.config_options,
+                        controls.modes,
+                        "live",
+                        now,
+                    );
+                    self.persist_model_entry(&agent, &entry, now);
                     self.notify_model_success(&[call_id], &agent, &entry);
                     self.complete_model_agent(call_id, &agent, json!({ "ok": true }));
                     continue;
@@ -233,6 +374,7 @@ impl Hub {
                     probe_session: None,
                     config_options: None,
                     modes: None,
+                    failure: None,
                     can_delete,
                     can_close,
                 },
@@ -381,7 +523,7 @@ impl Hub {
         let Some(handle) = self.instances.get_mut(instance) else {
             return false;
         };
-        let (agent_id, frame) = handle.relay.service_request(method, params);
+        let (agent_id, frame) = handle.relay.service_probe_request(method, params);
         if !handle.control.send_frame(frame) {
             handle.relay.forget_service_request(agent_id);
             return false;
@@ -411,10 +553,10 @@ impl Hub {
                 self.models_session_new_response(&agent, instance, message)
             }
             ModelsCall::CleanupDelete { agent, session } => {
-                self.models_cleanup_response(&agent, instance, &session, true, message)
+                self.models_cleanup_response(&agent, instance, &session, message)
             }
             ModelsCall::CleanupClose { agent, session } => {
-                self.models_cleanup_response(&agent, instance, &session, false, message)
+                self.models_cleanup_response(&agent, instance, &session, message)
             }
         }
         true
@@ -484,15 +626,17 @@ impl Hub {
             .get("configOptions")
             .filter(|value| value.is_array())
             .cloned();
-        let modes = result.get("modes").cloned();
-        if !has_controls(&config_options, &modes) {
-            self.fail_models_agent(
-                agent,
+        let modes = result
+            .get("modes")
+            .filter(|value| !value.is_null())
+            .cloned();
+        let has_controls = has_controls(&config_options, &modes);
+        let failure = (!has_controls).then(|| {
+            (
                 MODELS_UNAVAILABLE,
-                "the agent reported no models or controls",
-            );
-            return;
-        }
+                "the agent reported no models or controls".to_string(),
+            )
+        });
         let session = result
             .get("sessionId")
             .and_then(Value::as_str)
@@ -502,6 +646,7 @@ impl Hub {
                 running.config_options = config_options.clone();
                 running.modes = modes.clone();
                 running.probe_session = session.clone();
+                running.failure = failure.clone();
                 (running.can_delete, running.can_close)
             }
             None => return,
@@ -532,6 +677,10 @@ impl Hub {
             }
             return;
         }
+        if let Some((code, message)) = failure {
+            self.fail_models_agent(agent, code, &message);
+            return;
+        }
         self.succeed_models_agent(agent, config_options, modes);
     }
 
@@ -540,7 +689,6 @@ impl Hub {
         agent: &str,
         instance: &str,
         session: &str,
-        delete: bool,
         message: &Value,
     ) {
         if !self
@@ -558,16 +706,23 @@ impl Hub {
         if message.get("error").is_some() {
             crate::svc_log!(
                 "nvim_ade_server: probe cleanup for {agent} ({session}) failed; \
-                 the captured controls are kept"
+                 continuing with the probe result"
             );
         } else if let Some(handle) = self.instances.get_mut(instance) {
             handle.relay.forget_session(session);
         }
-        let _ = delete;
-        let (config_options, modes) = match self.models.agents.get(agent) {
-            Some(running) => (running.config_options.clone(), running.modes.clone()),
+        let (config_options, modes, failure) = match self.models.agents.get(agent) {
+            Some(running) => (
+                running.config_options.clone(),
+                running.modes.clone(),
+                running.failure.clone(),
+            ),
             None => return,
         };
+        if let Some((code, message)) = failure {
+            self.fail_models_agent(agent, code, &message);
+            return;
+        }
         self.succeed_models_agent(agent, config_options, modes);
     }
 
@@ -591,8 +746,9 @@ impl Hub {
         if running.temporary {
             self.stop_models_instance(&running.instance);
         }
-        let entry = self.build_entry(agent, config_options, modes, "probe");
-        self.persist_model_entry(agent, &entry);
+        let now = now_ms();
+        let entry = self.build_entry(agent, config_options, modes, "probe", now);
+        self.persist_model_entry(agent, &entry, now);
         self.notify_model_success(&running.calls, agent, &entry);
         for call_id in running.calls.drain(..) {
             self.complete_model_agent(call_id, agent, json!({ "ok": true }));
@@ -794,62 +950,41 @@ impl Hub {
         self.apply_model_capture(&agent, capture);
     }
 
-    fn apply_model_capture(&self, agent: &str, capture: &ModelCapture) {
-        let existing = self.existing_model_entry(agent);
-        let existing_object = existing.as_ref();
-        let config_options = capture
+    fn apply_model_capture(&mut self, agent: &str, capture: &ModelCapture) {
+        let usable = capture
             .config_options
             .as_ref()
-            .filter(|value| value.is_array())
-            .cloned()
-            .or_else(|| {
-                existing_object
-                    .and_then(|entry| entry.get("config_options"))
-                    .filter(|value| value.is_array())
-                    .cloned()
-            })
-            .unwrap_or_else(|| json!([]));
-        let modes = capture
-            .modes
-            .clone()
-            .or_else(|| {
-                existing_object
-                    .and_then(|entry| entry.get("modes"))
-                    .cloned()
-            })
-            .unwrap_or(Value::Null);
-        let mut variants = existing_object
-            .and_then(|entry| entry.get("model_variants"))
-            .filter(|value| value.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        if let Some((model_id, variant_options)) = &capture.model_variant {
-            if let Some(map) = variants.as_object_mut() {
-                map.insert(
-                    model_id.clone(),
-                    json!({ "config_options": variant_options.clone() }),
-                );
-            }
+            .is_some_and(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+            || capture.modes.as_ref().is_some_and(|value| !value.is_null())
+            || capture.model_variant.is_some();
+        if !usable {
+            return;
         }
         let now = now_ms();
-        let entry = json!({
-            "agent": agent,
-            "config_options": config_options,
-            "modes": modes,
-            "model_variants": variants,
-            "updated_at": now,
-            "source": "live",
-            "error": Value::Null,
-        });
-        self.persist_model_entry(agent, &entry);
+        let mut entry = self.build_entry(
+            agent,
+            capture.config_options.clone(),
+            capture.modes.clone(),
+            "live",
+            now,
+        );
+        if let Some((model_id, variant_options)) = &capture.model_variant {
+            let variants = entry
+                .get_mut("model_variants")
+                .and_then(Value::as_object_mut);
+            if let Some(variants) = variants {
+                let existing = variants
+                    .get(model_id)
+                    .and_then(|variant| variant.get("config_options"));
+                let merged = merge_config_options(existing, Some(variant_options.clone()));
+                variants.insert(model_id.clone(), json!({ "config_options": merged }));
+            }
+        }
+        self.persist_model_entry(agent, &entry, now);
     }
 
     fn existing_model_entry(&self, agent: &str) -> Option<Value> {
-        self.thread_store
-            .get_model_entry(agent)
-            .ok()
-            .flatten()
-            .and_then(|json| thread_store::parse_entry(&json))
+        self.models.catalog.entry(agent)
     }
 
     fn build_entry(
@@ -858,24 +993,15 @@ impl Hub {
         config_options: Option<Value>,
         modes: Option<Value>,
         source: &str,
+        now_ms: u64,
     ) -> Value {
         let existing = self.existing_model_entry(agent);
         let existing_object = existing.as_ref();
-        let config_options = config_options
-            .filter(|value| value.is_array())
-            .or_else(|| {
-                existing_object
-                    .and_then(|entry| entry.get("config_options"))
-                    .filter(|value| value.is_array())
-                    .cloned()
-            })
-            .unwrap_or_else(|| json!([]));
-        let modes = modes.unwrap_or_else(|| {
-            existing_object
-                .and_then(|entry| entry.get("modes"))
-                .cloned()
-                .unwrap_or(Value::Null)
-        });
+        let config_options = merge_config_options(
+            existing_object.and_then(|entry| entry.get("config_options")),
+            config_options,
+        );
+        let modes = merge_modes(existing_object.and_then(|entry| entry.get("modes")), modes);
         let variants = existing_object
             .and_then(|entry| entry.get("model_variants"))
             .filter(|value| value.is_object())
@@ -886,31 +1012,25 @@ impl Hub {
             "config_options": config_options,
             "modes": modes,
             "model_variants": variants,
-            "updated_at": now_ms(),
+            "updated_at": now_ms,
             "source": source,
             "error": Value::Null,
         })
     }
 
-    fn persist_model_entry(&self, agent: &str, entry: &Value) {
-        if let Err(error) =
-            self.thread_store
-                .upsert_model_entry(agent, &entry.to_string(), now_ms() as i64)
-        {
-            crate::svc_log!(
-                "nvim_ade_server: cannot persist the model catalog for {agent}: {error:#}"
-            );
-        }
+    fn persist_model_entry(&mut self, agent: &str, entry: &Value, now_ms: u64) {
+        self.models.catalog.set(agent, entry.clone(), now_ms);
     }
 
-    fn persist_model_error(&self, agent: &str, code: i64, message: &str) {
+    fn persist_model_error(&mut self, agent: &str, code: i64, message: &str) {
+        let now = now_ms();
         let mut entry = self.existing_model_entry(agent).unwrap_or_else(|| {
             json!({
                 "agent": agent,
                 "config_options": [],
                 "modes": Value::Null,
                 "model_variants": {},
-                "updated_at": now_ms(),
+                "updated_at": now,
                 "source": "probe",
                 "error": Value::Null,
             })
@@ -920,8 +1040,9 @@ impl Hub {
                 "error".to_string(),
                 json!({ "code": code, "message": message }),
             );
+            object.insert("updated_at".to_string(), json!(now));
         }
-        self.persist_model_entry(agent, &entry);
+        self.persist_model_entry(agent, &entry, now);
     }
 }
 
@@ -1033,16 +1154,7 @@ fn model_capability(result: &Value, name: &str) -> bool {
         .get("agentCapabilities")
         .and_then(|capabilities| capabilities.get("sessionCapabilities"))
         .and_then(|capabilities| capabilities.get(name))
-        .is_some_and(|value| !value.is_null())
-}
-
-fn has_controls(config_options: &Option<Value>, modes: &Option<Value>) -> bool {
-    config_options
-        .as_ref()
-        .is_some_and(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-        || modes.as_ref().is_some_and(|value| {
-            !value.is_null() && value.as_object().is_some_and(|map| !map.is_empty())
-        })
+        .is_some_and(|value| !value.is_null() && *value != Value::Bool(false))
 }
 
 fn agent_error_message(error: &Value) -> String {

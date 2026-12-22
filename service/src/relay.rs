@@ -262,6 +262,50 @@ pub struct ModelCapture {
     pub model_variant: Option<(String, Value)>,
 }
 
+/// Whether captured controls carry any actual config option or mode.
+///
+/// Shared by the relay's live-session cache and the hub's model catalog so a
+/// session/probe with no controls is treated identically in both places.
+pub fn has_controls(config_options: &Option<Value>, modes: &Option<Value>) -> bool {
+    let has_options = config_options
+        .as_ref()
+        .is_some_and(|value| value.as_array().is_some_and(|items| !items.is_empty()));
+    let has_modes = modes.as_ref().is_some_and(|value| {
+        !value.is_null() && value.as_object().is_some_and(|map| !map.is_empty())
+    });
+    has_options || has_modes
+}
+
+/// Merge a partial configOptions update without ever replacing an existing
+/// non-empty list with an empty array or a non-array value.
+pub fn merge_config_options(existing: Option<&Value>, incoming: Option<Value>) -> Value {
+    let existing_usable = existing.filter(|value| value.is_array());
+    if let Some(incoming) = incoming {
+        let non_empty = incoming.as_array().is_some_and(|items| !items.is_empty());
+        if non_empty {
+            return incoming;
+        }
+        if existing_usable.is_some() {
+            return existing_usable.cloned().unwrap_or_else(|| json!([]));
+        }
+        if incoming.is_array() {
+            return incoming;
+        }
+    }
+    existing_usable.cloned().unwrap_or_else(|| json!([]))
+}
+
+/// Merge a partial modes update: explicit `null` never clears known modes.
+pub fn merge_modes(existing: Option<&Value>, incoming: Option<Value>) -> Value {
+    match incoming {
+        Some(value) if !value.is_null() => value,
+        _ => existing
+            .filter(|value| !value.is_null())
+            .cloned()
+            .unwrap_or(Value::Null),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ControlsState {
     config_options: Option<Value>,
@@ -279,14 +323,7 @@ impl ControlsState {
     }
 
     fn has_controls(&self) -> bool {
-        let has_options = self.config_options.as_ref().is_some_and(|value| {
-            value.as_array().is_some_and(|items| !items.is_empty())
-                || value.as_object().is_some_and(|map| !map.is_empty())
-        });
-        let has_modes = self.modes.as_ref().is_some_and(|value| {
-            !value.is_null() && value.as_object().is_none_or(|map| !map.is_empty())
-        });
-        has_options || has_modes
+        has_controls(&self.config_options, &self.modes)
     }
 }
 
@@ -332,6 +369,9 @@ struct Outgoing {
     config_id: Option<String>,
     /// `params.value` of `session/set_config_option`.
     config_value: Option<Value>,
+    /// A service probe request that must stay invisible to live session
+    /// tracking and the controls cache (PROTOCOL.md 23).
+    untracked: bool,
 }
 
 #[derive(Debug)]
@@ -910,6 +950,7 @@ impl Relay {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 config_value: params.and_then(|params| params.get("value")).cloned(),
+                untracked: false,
             },
         );
         self.by_frontend.insert((conn, id_key(&id)), agent_id);
@@ -922,6 +963,22 @@ impl Relay {
     /// response is marked [`AgentAction::ServiceResponse`] and is never
     /// forwarded to a connection.
     pub fn service_request(&mut self, method: &str, params: Value) -> (u64, Value) {
+        self.service_request_inner(method, params, false)
+    }
+
+    /// A service-originated probe request (the model catalog probe): its
+    /// response is consumed by the service and must never leak into the live
+    /// session table or the live controls cache (PROTOCOL.md 23).
+    pub fn service_probe_request(&mut self, method: &str, params: Value) -> (u64, Value) {
+        self.service_request_inner(method, params, true)
+    }
+
+    fn service_request_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        untracked: bool,
+    ) -> (u64, Value) {
         self.next_agent_id += 1;
         let agent_id = self.next_agent_id;
         let frame = json!({
@@ -950,6 +1007,7 @@ impl Relay {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 config_value: params.get("value").cloned(),
+                untracked,
             },
         );
         (agent_id, frame)
@@ -1199,6 +1257,7 @@ impl Relay {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 config_value: params.and_then(|params| params.get("value")).cloned(),
+                untracked: false,
             },
         );
         self.by_frontend.insert((conn, id_key(id)), agent_id);
@@ -1392,29 +1451,49 @@ impl Relay {
 
         let mut events = Vec::new();
         let mut captures = Vec::new();
-        // Passive model catalog capture (PROTOCOL.md 23): an update carrying
-        // configOptions or modes updates the live controls even with the event
-        // log disabled.
-        let update_config_options = update.get("configOptions").cloned();
-        let update_modes = update.get("modes").cloned();
-        if update_config_options.is_some() || update_modes.is_some() {
-            let now = (self.now)();
-            let controls = self
-                .controls
-                .entry(session_id.clone())
-                .or_insert_with(ControlsState::empty);
-            if let Some(config_options) = &update_config_options {
-                controls.config_options = Some(config_options.clone());
+        // Passive model catalog capture (PROTOCOL.md 23): only a real
+        // `config_option_update` carrying configOptions or modes updates the
+        // live controls (even with the event log disabled). Partial updates
+        // never clobber known controls with empty/null values.
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
+            let update_config_options = update
+                .get("configOptions")
+                .filter(|value| value.is_array())
+                .cloned();
+            let update_modes = update
+                .get("modes")
+                .filter(|value| !value.is_null())
+                .cloned();
+            if update_config_options.is_some() || update_modes.is_some() {
+                let now = (self.now)();
+                let controls = self
+                    .controls
+                    .entry(session_id.clone())
+                    .or_insert_with(ControlsState::empty);
+                let merged_config = update_config_options.map(|config_options| {
+                    let merged = merge_config_options(
+                        controls.config_options.as_ref(),
+                        Some(config_options),
+                    );
+                    controls.config_options = Some(merged.clone());
+                    merged
+                });
+                let merged_modes = update_modes.and_then(|modes| {
+                    let merged = merge_modes(controls.modes.as_ref(), Some(modes));
+                    if merged.is_null() {
+                        None
+                    } else {
+                        controls.modes = Some(merged.clone());
+                        Some(merged)
+                    }
+                });
+                controls.updated_at = now;
+                captures.push(ModelCapture {
+                    config_options: merged_config,
+                    modes: merged_modes,
+                    model_variant: None,
+                });
             }
-            if let Some(modes) = &update_modes {
-                controls.modes = Some(modes.clone());
-            }
-            controls.updated_at = now;
-            captures.push(ModelCapture {
-                config_options: update_config_options,
-                modes: update_modes,
-                model_variant: None,
-            });
         }
         // The agent's own update, verbatim, except its `user_message_chunk`
         // echo: the prompt is already in the log as the synthetic
@@ -1436,8 +1515,16 @@ impl Relay {
         };
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("config_option_update") => {
-                if let Some(config_options) = update.get("configOptions") {
-                    session.set_config_options(config_options);
+                if let Some(config_options) = update
+                    .get("configOptions")
+                    .filter(|value| value.is_array())
+                    .cloned()
+                {
+                    let merged = merge_config_options(
+                        session.state.get("configOptions"),
+                        Some(config_options),
+                    );
+                    session.set_config_options(&merged);
                     if self.log_enabled {
                         self.seq += 1;
                         events.push(PendingEvent {
@@ -1448,7 +1535,7 @@ impl Relay {
                                 "sessionId": session_id,
                                 "update": {
                                     "sessionUpdate": "config_option_update",
-                                    "configOptions": config_options,
+                                    "configOptions": merged,
                                 },
                             })
                             .to_string(),
@@ -1519,7 +1606,10 @@ impl Relay {
         // here — a late answer would then mutate state after a -32071.
         let service_delete =
             matches!(&origin, Origin::Service) && outgoing.method == "session/delete";
-        let closed_session = if service_delete {
+        // A service-originated probe request must stay completely invisible
+        // to live session tracking (`relay.sessions`).
+        let untracked_probe = matches!(&origin, Origin::Service) && outgoing.untracked;
+        let closed_session = if service_delete || untracked_probe {
             None
         } else {
             self.track_session_response(&outgoing, object)
@@ -1666,15 +1756,27 @@ impl Relay {
         object: &Map<String, Value>,
         emit: bool,
     ) -> Option<ModelCapture> {
+        // Service probes are invisible to the live session/controls cache.
+        if outgoing.untracked {
+            return None;
+        }
         let result = object.get("result")?;
         let now = (self.now)();
         match outgoing.method.as_str() {
             "session/new" | "session/load" | "session/resume" => {
-                let config_options = result.get("configOptions").cloned();
-                let modes = result.get("modes").cloned();
+                let config_options = result
+                    .get("configOptions")
+                    .filter(|value| value.is_array())
+                    .cloned();
+                let modes = result
+                    .get("modes")
+                    .filter(|value| !value.is_null())
+                    .cloned();
                 if config_options.is_none() && modes.is_none() {
                     return None;
                 }
+                let mut captured_config = config_options.clone();
+                let mut captured_modes = modes.clone();
                 let session_id = if outgoing.method == "session/new" {
                     result
                         .get("sessionId")
@@ -1688,22 +1790,36 @@ impl Relay {
                         .controls
                         .entry(session_id)
                         .or_insert_with(ControlsState::empty);
-                    if let Some(config_options) = &config_options {
-                        controls.config_options = Some(config_options.clone());
+                    if let Some(config_options) = config_options {
+                        let merged = merge_config_options(
+                            controls.config_options.as_ref(),
+                            Some(config_options),
+                        );
+                        controls.config_options = Some(merged.clone());
+                        captured_config = Some(merged);
                     }
-                    if let Some(modes) = &modes {
-                        controls.modes = Some(modes.clone());
+                    if let Some(modes) = modes {
+                        let merged = merge_modes(controls.modes.as_ref(), Some(modes));
+                        if merged.is_null() {
+                            captured_modes = None;
+                        } else {
+                            controls.modes = Some(merged.clone());
+                            captured_modes = Some(merged);
+                        }
                     }
                     controls.updated_at = now;
                 }
                 emit.then_some(ModelCapture {
-                    config_options,
-                    modes,
+                    config_options: captured_config,
+                    modes: captured_modes,
                     model_variant: None,
                 })
             }
             "session/set_config_option" => {
-                let config_options = result.get("configOptions")?.clone();
+                let incoming = result
+                    .get("configOptions")
+                    .filter(|value| value.is_array())?
+                    .clone();
                 let session_id = outgoing.session_id.clone()?;
                 let previous = self
                     .controls
@@ -1713,23 +1829,24 @@ impl Relay {
                     .controls
                     .entry(session_id)
                     .or_insert_with(ControlsState::empty);
-                controls.config_options = Some(config_options.clone());
+                let merged = merge_config_options(controls.config_options.as_ref(), Some(incoming));
+                controls.config_options = Some(merged.clone());
                 controls.updated_at = now;
                 if !emit {
                     return None;
                 }
                 let model_variant = match (&outgoing.config_id, &outgoing.config_value) {
                     (Some(config_id), Some(value)) => value.as_str().and_then(|model_id| {
-                        let is_model = is_model_option(&config_options, config_id)
+                        let is_model = is_model_option(&merged, config_id)
                             || previous
                                 .as_ref()
                                 .is_some_and(|old| is_model_option(old, config_id));
-                        is_model.then(|| (model_id.to_string(), config_options.clone()))
+                        is_model.then(|| (model_id.to_string(), merged.clone()))
                     }),
                     _ => None,
                 };
                 Some(ModelCapture {
-                    config_options: Some(config_options),
+                    config_options: Some(merged),
                     modes: None,
                     model_variant,
                 })
@@ -1802,9 +1919,16 @@ impl Relay {
                 let Some(session_id) = &outgoing.session_id else {
                     return None;
                 };
-                let config_options = result.get("configOptions")?;
+                let config_options = result
+                    .get("configOptions")
+                    .filter(|value| value.is_array())
+                    .cloned()?;
                 if let Some(session) = self.sessions.get_mut(session_id) {
-                    session.set_config_options(config_options);
+                    let merged = merge_config_options(
+                        session.state.get("configOptions"),
+                        Some(config_options),
+                    );
+                    session.set_config_options(&merged);
                     session.updated_at = now;
                 }
             }
@@ -3042,5 +3166,106 @@ mod tests {
         let outcome = relay.agent_message_full(&late, &[]);
         assert_eq!(outcome.action, Some(AgentAction::Invalid));
         assert_eq!(relay.pending_requests(), 0);
+    }
+
+    #[test]
+    fn only_config_option_updates_capture_and_partial_updates_do_not_clobber() {
+        let mut relay = Relay::new(json!({}));
+        session_new(&mut relay, A, json!(1), "/tmp/p");
+
+        // Another session update carrying configOptions is not a config
+        // update and must not capture anything.
+        let outcome = relay.agent_message_full(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess_1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "configOptions": [],
+                    },
+                },
+            }),
+            &[A],
+        );
+        assert!(outcome.model_captures.is_empty());
+
+        // A config_option_update with empty options/null modes keeps the
+        // known controls.
+        let outcome = relay.agent_message_full(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess_1",
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [],
+                        "modes": null,
+                    },
+                },
+            }),
+            &[A],
+        );
+        assert_eq!(outcome.model_captures.len(), 1);
+        assert_eq!(
+            outcome.model_captures[0].config_options.as_ref().unwrap()[0]["currentValue"],
+            "m2"
+        );
+        assert!(outcome.model_captures[0].modes.is_none());
+        let controls = relay.latest_controls().expect("controls");
+        assert_eq!(
+            controls.config_options.as_ref().unwrap()[0]["currentValue"],
+            "m2"
+        );
+        assert_eq!(controls.modes.as_ref().unwrap()["currentModeId"], "ask");
+
+        // A real partial update replaces configOptions but still keeps modes.
+        let outcome = relay.agent_message_full(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess_1",
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [{"id": "model", "currentValue": "m3"}],
+                        "modes": null,
+                    },
+                },
+            }),
+            &[A],
+        );
+        assert_eq!(outcome.model_captures.len(), 1);
+        let controls = relay.latest_controls().expect("controls");
+        assert_eq!(
+            controls.config_options.as_ref().unwrap()[0]["currentValue"],
+            "m3"
+        );
+        assert_eq!(controls.modes.as_ref().unwrap()["currentModeId"], "ask");
+    }
+
+    #[test]
+    fn a_service_probe_session_new_stays_invisible_to_live_tracking_and_controls() {
+        let mut relay = Relay::new(json!({}));
+        let (agent_id, _) =
+            relay.service_probe_request("session/new", json!({"cwd": "/tmp/p", "mcpServers": []}));
+        let outcome = relay.agent_message_full(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": agent_id,
+                "result": {
+                    "sessionId": "probe_session",
+                    "configOptions": [{"id": "model", "currentValue": "m1"}],
+                    "modes": {"currentModeId": "ask"},
+                },
+            }),
+            &[],
+        );
+        assert!(outcome.model_captures.is_empty());
+        assert_eq!(relay.session_summaries().len(), 0);
+        assert!(relay.latest_controls().is_none());
+        assert!(!relay.tracks_session("probe_session"));
     }
 }

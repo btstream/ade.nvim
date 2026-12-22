@@ -106,8 +106,10 @@ impl Paths {
     }
 
     /// Per-thread spillover directory (`<state_dir>/threads/<thread_id>`).
-    pub fn thread_dir(&self, thread_id: &str) -> PathBuf {
-        self.state_dir.join("threads").join(thread_id)
+    /// Rejects thread ids that could escape `<state_dir>/threads/`.
+    pub fn thread_dir(&self, thread_id: &str) -> Result<PathBuf> {
+        crate::thread_store::validate_thread_id(thread_id)?;
+        Ok(self.state_dir.join("threads").join(thread_id))
     }
 
     /// True when the state directory comes from a default location and may be
@@ -341,9 +343,15 @@ mod tests {
             Path::new("/tmp/ade-test").join("threads.sqlite3")
         );
         assert_eq!(
-            paths.thread_dir("th_1"),
+            paths.thread_dir("th_1").expect("valid thread id"),
             Path::new("/tmp/ade-test").join("threads").join("th_1")
         );
+        for invalid in ["", ".", "..", "../escape", "a/b", "a\\b", "a\0b"] {
+            assert!(
+                paths.thread_dir(invalid).is_err(),
+                "thread id {invalid:?} must be rejected"
+            );
+        }
         assert!(
             !paths.private_state_dir(),
             "explicit test dirs stay isolated"
