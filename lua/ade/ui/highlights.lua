@@ -313,29 +313,29 @@ M.groups = {
   AdeModelSwitcherBorder = { link = "AdePickerBorder" },
   AdeModelSwitcherTitle = { link = "AdePickerTitle" },
   AdeModelSwitcherSeparator = { link = "AdePickerSeparator" },
-  AdeModelSwitcherPlaceholder = { link = "AdePickerDescription" },
+  AdeModelSwitcherPlaceholder = { link = "AdeFloatPlaceholder" },
   AdeModelSwitcherQuery = { link = "AdePickerPrompt" },
-  AdeModelSwitcherRefresh = { link = "DiagnosticInfo" },
+  AdeModelSwitcherRefresh = { link = "AdeFloatRefresh" },
   AdeModelSwitcherRailItem = { link = "AdePickerItem" },
-  AdeModelSwitcherRailActive = { link = "CursorLine" },
-  AdeModelSwitcherRailActiveItem = { link = "Title" },
-  AdeModelSwitcherDisabled = { link = "AdePickerDescription" },
-  AdeModelSwitcherSection = { link = "AdeWorkSummaryCount" },
+  AdeModelSwitcherRailActive = { link = "AdeFloatRailActive" },
+  AdeModelSwitcherRailActiveItem = { link = "AdeFloatRailActiveItem" },
+  AdeModelSwitcherDisabled = { link = "AdeFloatDisabled" },
+  AdeModelSwitcherSection = { link = "AdeFloatSection" },
   AdeModelSwitcherItem = { link = "AdePickerItem" },
   AdeModelSwitcherSelection = { link = "AdePickerSelection" },
-  AdeModelSwitcherSelectionItem = { bold = true },
-  AdeModelSwitcherActiveMark = { link = "DiagnosticOk" },
-  AdeModelSwitcherActiveItem = { link = "DiagnosticOk" },
+  AdeModelSwitcherSelectionItem = { link = "AdeFloatSelectionItem" },
+  AdeModelSwitcherActiveMark = { link = "AdeFloatActiveMark" },
+  AdeModelSwitcherActiveItem = { link = "AdeFloatActiveItem" },
   AdeModelSwitcherDescription = { link = "AdePickerDescription" },
-  AdeModelSwitcherTag = { link = "Special" },
+  AdeModelSwitcherTag = { link = "AdeFloatTag" },
   AdeModelSwitcherMatch = { link = "AdePickerMatch" },
-  AdeModelSwitcherLoading = { link = "DiagnosticInfo" },
-  AdeModelSwitcherWarn = { link = "DiagnosticWarn" },
+  AdeModelSwitcherLoading = { link = "AdeFloatLoading" },
+  AdeModelSwitcherWarn = { link = "AdeFloatWarn" },
   AdeModelSwitcherEmpty = { link = "AdePickerEmpty" },
-  AdeModelSwitcherLabel = { link = "AdePickerMeta" },
-  AdeModelSwitcherThinking = { link = "AdePickerDescription" },
-  AdeModelSwitcherThinkingActive = { link = "PmenuSel" },
-  AdeModelSwitcherKey = { link = "Special" },
+  AdeModelSwitcherLabel = { link = "AdeFloatLabel" },
+  AdeModelSwitcherThinking = { link = "AdeFloatPill" },
+  AdeModelSwitcherThinkingActive = { link = "AdeFloatPillActive" },
+  AdeModelSwitcherKey = { link = "AdeFloatKey" },
   AdeModelSwitcherFooter = { link = "AdePickerFooter" },
 
   -- Question and permission cards use their own theme roles.
@@ -466,11 +466,117 @@ local function bg_from(source, fallback)
   return { link = fallback or source }
 end
 
----Compute derived specs for Work Summary and Model Switcher groups.
+---Read a resolved highlight group without following links.
+---@param name string
+---@return table|nil
+local function resolved_hl(name)
+  local ok, def = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+  if ok and type(def) == "table" then
+    return def
+  end
+  return nil
+end
+
+---@param name string
+---@return integer|nil
+local function hl_fg(name)
+  local def = resolved_hl(name)
+  return def and def.fg or nil
+end
+
+---@param name string
+---@return integer|nil
+local function hl_bg(name)
+  local def = resolved_hl(name)
+  return def and def.bg or nil
+end
+
+---@param color integer
+---@return integer r, integer g, integer b
+local function rgb_parts(color)
+  local r = math.floor(color / 65536) % 256
+  local g = math.floor(color / 256) % 256
+  local b = color % 256
+  return r, g, b
+end
+
+---@param a integer
+---@param b integer
+---@param t number
+---@return integer
+local function mix_rgb(a, b, t)
+  local ar, ag, ab = rgb_parts(a)
+  local br, bg, bb = rgb_parts(b)
+  local r = math.max(0, math.min(255, math.floor(ar + (br - ar) * t + 0.5)))
+  local g = math.max(0, math.min(255, math.floor(ag + (bg - ag) * t + 0.5)))
+  local bl = math.max(0, math.min(255, math.floor(ab + (bb - ab) * t + 0.5)))
+  return r * 65536 + g * 256 + bl
+end
+
+---@param channel integer
+---@return number
+local function linearize(channel)
+  local c = channel / 255
+  if c <= 0.03928 then
+    return c / 12.92
+  end
+  return ((c + 0.055) / 1.055) ^ 2.4
+end
+
+---@param color integer
+---@return number
+local function luminance(color)
+  local r, g, b = rgb_parts(color)
+  return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+end
+
+---@param a integer
+---@param b integer
+---@return number
+local function contrast_ratio(a, b)
+  local la = luminance(a)
+  local lb = luminance(b)
+  local hi = math.max(la, lb)
+  local lo = math.min(la, lb)
+  return (hi + 0.05) / (lo + 0.05)
+end
+
+---Ensure `fg` meets `min_ratio` against `bg` by moving it minimally toward
+---`target_fg` (works symmetrically for dark and light themes). Leaves `fg`
+---untouched when it already has enough contrast.
+---@param fg integer
+---@param target_fg integer|nil
+---@param bg integer|nil
+---@param min_ratio number
+---@return integer
+local function lift_contrast(fg, target_fg, bg, min_ratio)
+  if not (fg and target_fg and bg) then
+    return fg
+  end
+  if contrast_ratio(fg, bg) >= min_ratio then
+    return fg
+  end
+  if contrast_ratio(target_fg, bg) <= contrast_ratio(fg, bg) then
+    return fg
+  end
+  local lo, hi = 0.0, 1.0
+  for _ = 1, 10 do
+    local mid = (lo + hi) * 0.5
+    if contrast_ratio(mix_rgb(fg, target_fg, mid), bg) >= min_ratio then
+      hi = mid
+    else
+      lo = mid
+    end
+  end
+  return mix_rgb(fg, target_fg, hi)
+end
+
+---Compute derived specs for Work Summary and unified floating popups.
 ---
----Like `define_review`, this only reads resolved theme colours (never blending
----them) so foregrounds remain upright and backgrounds never clobber syntax or
----icon accents layered on top.
+---Popup surfaces and secondary text adapt dynamically to the active
+---colorscheme: muted text is contrast-guarded against `NormalFloat`, focus
+---surfaces receive a subtle tint of the theme's `Title` accent, and fuzzy
+---matches use a bold accent foreground rather than a glaring `Search` block.
 ---@return table<string, table>
 local function derived_specs()
   local comment_upright = fg_from("Comment", { italic = false }, "AdeMuted")
@@ -482,56 +588,113 @@ local function derived_specs()
   if normal_bold.link == "Normal" then
     normal_bold = { bold = true }
   end
-  local selection_bg = M.is_customized("AdePickerSelection") and { link = "AdePickerSelection" }
-    or bg_from("Visual", "AdePickerSelection")
+
+  local surface_bg = hl_bg("NormalFloat") or hl_bg("Normal")
+  local normal_fg = hl_fg("Normal")
+  local comment_fg = hl_fg("Comment")
+  local accent_fg = hl_fg("Title") or hl_fg("DiagnosticInfo") or hl_fg("Function")
+
+  -- Contrast-guarded secondary (descriptions, metadata, footer, inactive pills)
+  -- and tertiary (placeholders, disabled items, empty state) foregrounds.
+  local secondary = comment_upright
+  local secondary_fg = comment_fg
+  local tertiary = comment_upright
+  if comment_fg and normal_fg and surface_bg then
+    secondary_fg = lift_contrast(comment_fg, normal_fg, surface_bg, 5.5)
+    secondary = { fg = secondary_fg, italic = false }
+    tertiary = { fg = lift_contrast(comment_fg, normal_fg, surface_bg, 3.5), italic = false }
+  end
+
+  -- Section headings: bold secondary lightly tinted toward the theme accent.
+  local section = comment_bold
+  if secondary_fg and accent_fg and surface_bg then
+    local tinted = mix_rgb(secondary_fg, accent_fg, 0.28)
+    section = {
+      fg = normal_fg and lift_contrast(tinted, normal_fg, surface_bg, 6.0) or tinted,
+      bold = true,
+      italic = false,
+    }
+  elseif secondary_fg then
+    section = { fg = secondary_fg, bold = true, italic = false }
+  end
+
+  -- Soft accent-tinted float elevation ladder with solid accent badge pills:
+  --   float surface -> rail active (9%) -> selection (16%) -> badge title & active pill (solid accent)
+  local rail_active = bg_from("CursorLine", "CursorLine")
+  local selection_bg_int = hl_bg("Visual")
+  local selection = bg_from("Visual", "AdeSelection")
+  local pill_active = { link = "PmenuSel" }
+  local float_title = { link = "FloatTitle" }
+
+  if surface_bg and accent_fg then
+    rail_active = { bg = mix_rgb(surface_bg, accent_fg, 0.09) }
+    selection_bg_int = mix_rgb(surface_bg, accent_fg, 0.16)
+    selection = { bg = selection_bg_int }
+
+    local badge_fg = surface_bg
+    if normal_fg and contrast_ratio(normal_fg, accent_fg) > contrast_ratio(surface_bg, accent_fg) then
+      badge_fg = normal_fg
+    end
+    local badge = { fg = badge_fg, bg = accent_fg, bold = true }
+    float_title = badge
+    pill_active = badge
+  end
+
+  -- Fuzzy match: bold warm foreground without a glaring solid background block.
+  local match_spec = { link = "Search" }
+  if surface_bg then
+    local search_bg = hl_bg("Search")
+    local candidate = nil
+    if search_bg and contrast_ratio(search_bg, surface_bg) >= 5.0 then
+      candidate = search_bg
+    else
+      for _, grp in ipairs({ "DiagnosticWarn", "Type", "Constant", "Special" }) do
+        local c = hl_fg(grp)
+        if c and contrast_ratio(c, surface_bg) >= 4.5 then
+          candidate = c
+          break
+        end
+      end
+    end
+    candidate = candidate or accent_fg
+    if candidate then
+      local ref_bg = selection_bg_int or surface_bg
+      match_spec = {
+        fg = normal_fg and lift_contrast(candidate, normal_fg, ref_bg, 4.5) or candidate,
+        bold = true,
+      }
+    end
+  end
+
+  -- Footer keycaps: calm accent foreground harmonized with title & query.
+  local key_spec = fg_from("Title", nil, "Special")
+  if accent_fg and normal_fg and surface_bg then
+    key_spec = { fg = lift_contrast(accent_fg, normal_fg, surface_bg, 5.0) }
+  end
 
   return {
     AdeWorkSummaryMuted = comment_upright,
     AdeWorkSummaryCount = comment_bold,
-    AdeFloatPlaceholder = comment_upright,
+    AdeFloatTitle = float_title,
+    AdeFloatPlaceholder = tertiary,
     AdeFloatQuery = title_bold,
-    AdeFloatRailActive = bg_from("CursorLine", "CursorLine"),
+    AdeFloatRailActive = rail_active,
     AdeFloatRailActiveItem = title_bold,
-    AdeFloatDisabled = comment_upright,
-    AdeFloatSection = comment_bold,
-    AdeFloatSelection = selection_bg,
+    AdeFloatDisabled = tertiary,
+    AdeFloatSection = section,
+    AdeFloatSelection = selection,
     AdeFloatSelectionItem = normal_bold,
     AdeFloatActiveMark = ok_bold,
     AdeFloatActiveItem = ok_fg,
-    AdeFloatDescription = comment_upright,
+    AdeFloatDescription = secondary,
     AdeFloatTag = fg_from("Special", nil, "Special"),
-    AdeFloatEmpty = comment_upright,
-    AdeFloatLabel = comment_upright,
-    AdeFloatPill = comment_upright,
-    AdeFloatFooter = comment_upright,
-    AdePickerDescription = comment_upright,
-    AdePickerMeta = comment_upright,
-    AdePickerEmpty = comment_upright,
-    AdePickerFooter = comment_upright,
-    AdePickerCurrent = ok_bold,
-    AdePickerCurrentItem = ok_fg,
-    AdePickerSelection = selection_bg,
-    AdeRunningHeading = comment_bold,
-    AdeRunningMuted = comment_upright,
-    AdeRunningIdle = comment_upright,
-    AdeAgentsHeading = comment_bold,
-    AdeAgentsMuted = comment_upright,
-    AdeModelSwitcherPlaceholder = comment_upright,
-    AdeModelSwitcherQuery = title_bold,
-    AdeModelSwitcherRailActive = bg_from("CursorLine", "CursorLine"),
-    AdeModelSwitcherRailActiveItem = title_bold,
-    AdeModelSwitcherDisabled = comment_upright,
-    AdeModelSwitcherSection = comment_bold,
-    AdeModelSwitcherSelection = selection_bg,
-    AdeModelSwitcherSelectionItem = normal_bold,
-    AdeModelSwitcherActiveMark = ok_bold,
-    AdeModelSwitcherActiveItem = ok_fg,
-    AdeModelSwitcherDescription = comment_upright,
-    AdeModelSwitcherTag = fg_from("Special", nil, "Special"),
-    AdeModelSwitcherEmpty = comment_upright,
-    AdeModelSwitcherLabel = comment_upright,
-    AdeModelSwitcherThinking = comment_upright,
-    AdeModelSwitcherFooter = comment_upright,
+    AdeFloatMatch = match_spec,
+    AdeFloatEmpty = tertiary,
+    AdeFloatLabel = secondary,
+    AdeFloatPill = secondary,
+    AdeFloatPillActive = pill_active,
+    AdeFloatKey = key_spec,
+    AdeFloatFooter = secondary,
   }
 end
 
