@@ -658,11 +658,30 @@ function Browser:view()
   else
     agents = { cfg.agent }
   end
+  local all_agents = {}
+  if type(self.agents) == "table" and #self.agents > 0 then
+    all_agents = self.agents
+  elseif type(cfg.agents) == "table" then
+    for id in pairs(cfg.agents) do
+      all_agents[#all_agents + 1] = id
+    end
+    table.sort(all_agents)
+  end
+  local all_counts = {}
+  for _, entry in ipairs(self.catalog_entries or {}) do
+    if entry.agent then
+      all_counts[entry.agent] = (all_counts[entry.agent] or 0) + 1
+    end
+  end
+  local cwd = self.deps.resolve_cwd and self.deps.resolve_cwd() or vim.fn.getcwd()
   return {
     scopes = self:available_scopes(),
     scope = self.scope,
+    cwd = cwd,
     entries = entries,
     agents = agents,
+    all_agents = all_agents,
+    all_counts = all_counts,
     agent_state = self.agent_states,
     refreshing = refreshing,
     unavailable = self.catalog_state == true and self.unavailable or {},
@@ -673,6 +692,7 @@ function Browser:view()
     threads_supported = self.threads_supported,
     threads_refreshing = self.threads_refreshing,
     use_icons = type(cfg.ui) == "table" and cfg.ui.icons or nil,
+    icon_overrides = type(cfg.ui) == "table" and cfg.ui.icon_overrides or nil,
     status = self.status,
     can_delete = function(entry)
       return self:can_delete(entry)
@@ -691,6 +711,9 @@ function Browser:view()
     end,
     on_cycle_scope = function()
       self:cycle_scope()
+    end,
+    on_select_scope = function(scope)
+      self:set_scope(scope)
     end,
     on_close = function()
       self:window_closed()

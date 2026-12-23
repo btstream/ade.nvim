@@ -564,31 +564,17 @@ ade.nvim 在会话创建后、切换会话后及每回合结束后查询 session
 历史先重放到暂存对象，成功后提交；失败不覆盖旧历史与队列。同一时间只执行一次重放。
 选择运行中的缓存会话时直接查看，不重新加载；旧加载结果不会覆盖较新的选择意图。
 
-:Ade sessions 使用内置浮动窗口（统一 `AdeFloat*` 风格），支持 fuzzy 搜索、
-作用域切换与内联底栏删除确认（按 `<C-d>` 触发，`y`/`<CR>` 确认，`n`/`Esc` 取消）。
-
-    <CR>        切换会话
-    <C-d>       删除会话（二次确认）
-    输入        fuzzy 过滤
-    <Esc>/q     关闭
-
-列表右侧显示更新时间，当前会话行首有箭头标记，右侧预览显示完整会话 ID、目录与
-时间。删除后列表原地刷新，可连续删除。
-
-强制使用内置窗口：
-
-    require("ade").setup({ ui = { session_picker = "internal" } })
-
-内置窗口（回退时）支持 j/k 移动与 <BS>/<C-u> 编辑过滤。
-q 关闭，gg/G 跳到首项/末项；需要搜索保留字母 j/k/q 时用大写 J/K/Q。
+:Ade sessions 使用与 `Models & Agents` 同款的双栏内置浮动窗口（统一 `AdeFloat*` 风格）：
+顶部为搜索框与刷新按钮 `↻`，左栏为各 Agent 图标/状态/会话数，右栏为标题优先的会话列表
+（带智能紧凑时间与滑动视口），底部两行依次为 `Scope` 胶囊与快捷键提示。
 
 删除非当前会话不影响当前对话；删除当前会话会自动新建一个。Agent 未声明
 sessionCapabilities.delete 时给出提示，不弹出无法兑现的确认框。
 
 会话浏览器的三个作用域                               *ade-session-manager*
 
-:Ade sessions 和 :Ade sessions all 共用一个窗口（后端见 ui.session_picker，默认
-snacks，不可用时回退内置窗口）。窗口顶部是作用域行，<Tab> 在三个作用域间循环：
+:Ade sessions 和 :Ade sessions all 共用一个窗口，底部 `Scope` 栏展示三个作用域
+（`[` / `]` 或 `<M-h>` / `<M-l>` 或鼠标点击切换）：
 
     here    当前 Agent、当前目录；面板连接上的实时 session/list
     agent   当前 Agent、所有目录；服务会话目录，按当前 Agent 过滤
@@ -597,29 +583,35 @@ snacks，不可用时回退内置窗口）。窗口顶部是作用域行，<Tab>
 
 :Ade sessions 从 here 打开，:Ade sessions all 从 all 打开（Lua：
 require("ade").session_manager()）。没有服务（direct 后端、旧服务、没有
-"sessions" feature）时只有 here，<Tab> 提示一次原因；面板没有连接时跳过 here。
-在 all 中按 <S-Tab> 循环 Agent 过滤。
+"sessions" feature）时只有 here；面板没有连接时跳过 here。
+快捷键与 `Models & Agents` 保持一致：
 
-    <CR>        打开选中的会话
-    <C-d>       删除选中的会话（二次确认）
-    <C-r>       刷新当前作用域
-    <Tab>       切换作用域（here → agent → all）
-    <S-Tab>     在 all 中循环 Agent 过滤
-    输入        fuzzy 过滤 Agent、目录和标题
-    <BS>/<C-u>  删除一个字符 / 清空过滤
-    <Esc>/q     关闭
+    <CR>            打开选中的会话
+    ↑/↓ / <C-n>/<C-p> / j/k（空搜索）
+                    上下移动选中项；gg/G 跳到首项/末项，<PageUp>/<PageDown> 翻页
+    <Tab>/<C-l>     左栏下一个 Agent（含 All / Shared）
+    <S-Tab>/<C-h>   左栏上一个 Agent
+    [ / <M-h>       上一个作用域
+    ] / <M-l>       下一个作用域
+    <C-d>           删除选中的会话（底栏内联确认：y/<CR> 确认，n/Esc 取消）
+    <C-r>           刷新当前作用域
+    n（空搜索）     新建会话
+    输入            fuzzy 过滤（输入非空时 j/k/q/n/G 正常作为搜索字符）
+    <BS>/<C-u>      删除一个字符 / 清空过滤
+    <Esc>/<C-c>/q（空搜索）
+                    关闭
 
 agent/all 作用域先显示服务缓存（sessions.cached），再让各 Agent 在后台刷新
-（sessions.refresh），先完成的 Agent 先替换自己的行（sessions.updated）。顶部
-状态行逐个 Agent 显示：
+（sessions.refresh），先完成的 Agent 先替换自己的行（sessions.updated）。左栏
+逐个 Agent 显示状态与会话数：
 
-    ✓ 个数      已列出的会话数
+    数字        已列出的会话数（当前会话所属 Agent 行首带 ✓）
     ⟳           正在刷新
-    ✗ 错误      刷新失败，该 Agent 的缓存行仍然可见
-    – 原因      未安装或命令不可用，不参与刷新
+    ✗           刷新失败，右侧显示 ⚠ 错误，该 Agent 的缓存行仍然可见
+    –           未安装或命令不可用，不参与刷新
 
 行按 updatedAt 倒序；缺少 updatedAt 的排在最后，再按 Agent、标题排序。当前面板
-正在显示的会话（同一 Agent、同一 id）行首带箭头。目录已不存在的行变暗并显示
+正在显示的会话（同一 Agent、同一 id）行首带 ✓。目录已不存在的行变暗并显示
 (missing)，<CR> 只提示不加载。
 
 删除：面板当前 Agent 的会话走面板连接（session/delete），删除当前会话后自动新建

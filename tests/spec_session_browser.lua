@@ -1206,29 +1206,30 @@ return function(t)
       )
 
       local lines = handle:lines()
-      t.match("alpha ✓ 2", lines[2])
-      t.match("beta ✗ auth required", lines[2])
-      t.match("delta ⟳", lines[2])
-      local with_unavailable = open_window(state({ unavailable = { gamma = "not installed" } }))
-      t.match("gamma – not installed", with_unavailable:lines()[2])
-      t.truthy(with_unavailable)
+      local joined = table.concat(lines, "\n")
+      t.match("Search sessions", lines[1])
+      t.match("alpha%s+2", joined)
+      t.match("beta", joined)
+      t.match("delta", joined)
+      local all_view = open_window(state({ scope = "all" }))
+      local all_joined = table.concat(all_view:lines(), "\n")
+      t.match("beta: auth required", all_joined)
+      local with_unavailable = open_window(state({ scope = "all", unavailable = { gamma = "not installed" } }))
+      t.match("gamma: not installed", table.concat(with_unavailable:lines(), "\n"))
 
       -- Sorted by updatedAt descending, undated last.
       t.truthy(line_index(lines, "Fix the toolbar badge") < line_index(lines, "Session manager design"))
       t.truthy(line_index(lines, "Session manager design") < line_index(lines, "Migrate auth"))
       t.truthy(line_index(lines, "Migrate auth") < line_index(lines, "Undated session"))
-      -- Local time, computed rather than hardcoded: the machine's zone is
-      -- whatever the person running the suite uses.
-      local expected_time = require("ade.ui.time").short("2026-11-25T18:02:00Z")
-      t.truthy(lines[4]:find(expected_time, 1, true), "the row must show " .. expected_time)
-      t.match("%(missing%)", table.concat(lines, "\n"))
-      t.truthy(
-        vim.startswith(lines[4], require("ade.ui.icons").get(true).arrow_right .. " "),
-        "the current session must carry the arrow"
-      )
-      t.match("<C%-d> delete", table.concat(lines, "\n"))
-      t.match("<C%-r> refresh", table.concat(lines, "\n"))
-      t.match("<Tab> scope", table.concat(lines, "\n"))
+      -- Smart compact local time.
+      local expected_time = require("ade.ui.time").compact("2026-11-25T18:02:00Z")
+      t.truthy(joined:find(expected_time, 1, true), "the row must show " .. expected_time)
+      t.match("%(missing%)", joined)
+      t.truthy(joined:find("│ ✓ Fix the toolbar badge", 1, true), "the current session must carry the active mark")
+      t.match("<C%-d> delete", joined)
+      t.match("<C%-r> refresh", joined)
+      t.match("Tab agent", joined)
+      t.match("%[ %] scope", joined)
     end)
 
     t.it("filters by typing and cycles the agent filter with <Tab>", function()
@@ -1247,16 +1248,39 @@ return function(t)
 
       key("<C-u>")
       t.eq(4, #handle:visible())
-      key("<S-Tab>")
+      key("<Tab>")
       t.eq("alpha", handle:agent_filter())
-      t.match("agent: alpha", table.concat(handle:lines(), "\n"))
+      t.match("alpha %(2%)", table.concat(handle:lines(), "\n"))
       for _, row in ipairs(handle:visible()) do
         t.eq("alpha", row.agent)
       end
-      for _ = 1, 4 do
-        key("<S-Tab>")
+      key("<S-Tab>")
+      t.eq(nil, handle:agent_filter(), "<S-Tab> must step back to All")
+      for _ = 1, 5 do
+        key("<Tab>")
       end
       t.eq(nil, handle:agent_filter(), "cycling past the last agent returns to all")
+
+      -- Once a query is active, j/k/q type into the search instead of navigating/closing.
+      key("f")
+      key("j")
+      key("k")
+      key("q")
+      t.eq("fjkq", handle:query())
+      t.eq(true, handle:is_open(), "typing q while searching must not close the window")
+      handle:close()
+      -- Stepping scopes with [ and ] calls on_select_scope / on_cycle_scope.
+      local stepped = {}
+      local scoped = open_window(state({
+        scope = "agent",
+        on_select_scope = function(sc)
+          stepped[#stepped + 1] = sc
+        end,
+      }))
+      key("[")
+      key("]")
+      t.eq({ "here", "all" }, stepped)
+      scoped:close()
     end)
 
     t.it("ignores the shared cwd when filtering here rows", function()
@@ -1340,8 +1364,7 @@ return function(t)
       dir_missing = tmpdir("uimissing5")
       vim.fn.delete(dir_missing, "rf")
       local time = require("ade.ui.time")
-      local epoch = assert(time.parse("2026-11-26T15:48:00Z"))
-      local expected = os.date("%Y-%m-%d %H:%M", epoch)
+      local expected = time.compact("2026-11-26T15:48:00Z")
       local handle = open_window(state({
         entries = {
           {
@@ -1356,6 +1379,11 @@ return function(t)
         current_id = nil,
       }))
       t.truthy(has_line(handle:lines(), expected), "the row must show " .. expected)
+      -- Same-day timestamps show local HH:MM; same-year show Mon DD; other years show YYYY-MM.
+      local now = assert(time.parse("2026-12-23T10:00:00Z"))
+      t.eq(os.date("%H:%M", assert(time.parse("2026-12-23T08:15:00Z"))), time.compact("2026-12-23T08:15:00Z", now))
+      t.eq("Nov 26", time.compact("2026-11-26T15:48:00Z", now))
+      t.eq("2025-11", time.compact("2025-11-26T15:48:00Z", now))
       -- The parse is zone-aware even when this machine runs in UTC.
       t.eq("2026-11-26 07:48", os.date("!%Y-%m-%d %H:%M", assert(time.parse("2026-11-26T15:48:00+08:00"))))
     end)
@@ -1366,6 +1394,7 @@ return function(t)
       vim.fn.mkdir(deep, "p")
       vim.o.columns = 80
       local view = state({
+        scope = "agent",
         entries = {
           {
             agent = "alpha",
@@ -1377,7 +1406,7 @@ return function(t)
         },
         agent_state = {},
         refreshing = {},
-        current_agent = nil,
+        current_agent = "alpha",
         current_id = nil,
       })
       local handle = internal.open(view)
@@ -1385,10 +1414,8 @@ return function(t)
         pcall(handle.close, handle)
       end)
       local row = handle:lines()[4]
-      -- The old 34% cwd column left about 13 title characters here; the title
-      -- now keeps the remaining width.
-      t.match("Session catalog v", row)
-      t.truthy(row:find("project/folder", 1, true), "the cwd suffix stays readable")
+      t.match("Session catalog view", row)
+      t.truthy(row:find("folder", 1, true), "the cwd suffix stays readable")
       t.falsy(row:find(deep, 1, true), "the cwd is truncated")
     end)
   end)
@@ -1616,14 +1643,20 @@ return function(t)
       t.eq(dir_a, sent.agents[1].cwd, "the editor cwd is the listing cwd")
       t.eq("python3", sent.agents[1].command)
       t.truthy(sent.agents[1].env and sent.agents[1].env.PATH, "the child environment is complete")
-      t.match("⟳", lines_of(buf)[2], "the header must say the agent is refreshing")
+      local refresh_glyph = require("ade.ui.icons").get(false).agent_refreshing
+      local refreshing_text = table.concat(lines_of(buf), "\n")
+      t.truthy(
+        refreshing_text:find(refresh_glyph, 1, true)
+          or refreshing_text:find(require("ade.ui.icons").get(true).agent_refreshing, 1, true),
+        "the rail must say the agent is refreshing"
+      )
 
       t.truthy(service:finish_session_refresh())
       wait(function()
         return has_line(lines_of(buf), "Fresh session")
       end, 8000, "the refreshed row")
       t.falsy(has_line(lines_of(buf), "Cached session"), "the agent's rows are replaced")
-      t.match("opencode ✓ 1", lines_of(buf)[2])
+      t.match("opencode%s+1", table.concat(lines_of(buf), "\n"))
 
       -- Open the refreshed row: no connection exists yet, so this builds one
       -- and the pending load must be the requested session, not an empty one.

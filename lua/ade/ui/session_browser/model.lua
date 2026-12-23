@@ -30,6 +30,14 @@ function M.short_time(value)
   return time.short(value)
 end
 
+---Format a timestamp compactly (`HH:MM`, `Mon DD`, or `YYYY-MM`) in local time.
+---@param value any
+---@param now_epoch integer|nil
+---@return string
+function M.compact_time(value, now_epoch)
+  return time.compact(value, now_epoch)
+end
+
 ---@param entry table
 ---@return boolean
 function M.has_time(entry)

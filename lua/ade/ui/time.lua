@@ -135,4 +135,40 @@ function M.short(value)
   return os.date("%Y-%m-%d %H:%M", epoch)
 end
 
+local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+
+---Format a timestamp compactly in local time:
+---  same day  -> "HH:MM"      (e.g. "18:42")
+---  same year -> "Mon DD"     (e.g. "Dec 22")
+---  other     -> "YYYY-MM"    (e.g. "2025-11")
+---Accepts ISO 8601 strings or numeric unix timestamps (seconds or milliseconds).
+---@param value any
+---@param now_epoch integer|nil
+---@return string
+function M.compact(value, now_epoch)
+  local epoch
+  if type(value) == "number" then
+    epoch = value > 1e11 and math.floor(value / 1000) or math.floor(value)
+  elseif type(value) == "string" and value ~= "" then
+    epoch = M.parse(value)
+    if not epoch then
+      return value:sub(1, 16)
+    end
+  else
+    return ""
+  end
+  local dt = os.date("*t", epoch)
+  local now = os.date("*t", now_epoch or os.time())
+  if type(dt) ~= "table" or type(now) ~= "table" then
+    return ""
+  end
+  if dt.year == now.year and dt.month == now.month and dt.day == now.day then
+    return string.format("%02d:%02d", dt.hour, dt.min)
+  end
+  if dt.year == now.year then
+    return string.format("%s %02d", MONTHS[dt.month] or tostring(dt.month), dt.day)
+  end
+  return string.format("%04d-%02d", dt.year, dt.month)
+end
+
 return M

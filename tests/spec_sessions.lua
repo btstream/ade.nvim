@@ -147,11 +147,10 @@ return function(t)
       local S = setup()
       local browser = open_browser(S)
       t.truthy(browser)
-      -- The active session starts with the arrow marker.
-      local icons = require("ade.ui.icons").get(true)
+      -- The active session in the right pane carries the check marker.
       local marked = false
       for _, line in ipairs(browser_lines(browser)) do
-        if vim.startswith(line, icons.arrow_right .. " ") or vim.startswith(line, "> ") then
+        if line:find("│ ✓ ", 1, true) then
           marked = true
         end
       end
@@ -165,8 +164,8 @@ return function(t)
       local browser = open_browser(S)
       t.truthy(browser)
       -- Every mock session reports `2026-01-01T00:00:00Z`; the browser must
-      -- render the local clock, not the UTC text from the agent.
-      local expected = require("ade.ui.time").short("2026-01-01T00:00:00Z")
+      -- render the smart compact local time, not raw UTC text.
+      local expected = require("ade.ui.time").compact("2026-01-01T00:00:00Z")
       local joined = table.concat(browser_lines(browser), "\n")
       t.truthy(joined:find(expected, 1, true), "the session time must be local: expected " .. expected)
       pcall(vim.api.nvim_win_close, browser.win, true)

@@ -1,10 +1,12 @@
--- Built-in floating backend for the unified session browser.
+-- Built-in floating backend for the unified session browser (`:Ade sessions`).
 --
--- This is the superset of the old session picker and cross-agent manager: one
--- window, scopes on the first line (`here`, `agent`, `all`), the per-agent
--- status line below it, and the same rows, keys and highlight groups the two
--- dialogs used before. The owner supplies a plain state table and replaces it
--- as sources update, so the window never has to be reopened for a refresh.
+-- Styled after `ade.ui.model_switcher` using the shared `ade.ui.float` chrome:
+--   - Top search bar (cursor stays in the filter bar) + scroll counter + `↻`
+--   - Left rail with configured agents, live icons, status glyphs & counts
+--   - Right title-first session list with sliding viewport, smart compact times
+--     and muted directory paths (omitted in `here` scope)
+--   - Bottom bar with `Scope:` pills (`here` / `agent` / `all`), colored keycap
+--     hints, and an inline `<C-d>` delete confirmation bar
 local float = require("ade.ui.float")
 local icons = require("ade.ui.icons")
 local highlights = require("ade.ui.highlights")
@@ -16,35 +18,52 @@ local FHL = highlights.float
 
 local M = {}
 
----@class AdeSessionBrowserView
----@field scopes string[] available scopes in cycle order
----@field scope string the active scope
----@field entries table[] rows for the current scope
----@field agents string[] agents shown in the status line (and filtrable)
----@field agent_state table<string, table> `{listed_at, error, can_delete}`
----@field refreshing table<string, boolean>
----@field unavailable table<string, string> agent -> why it is not listed
----@field current_agent string|nil
----@field current_id string|nil
----@field use_icons boolean|nil
----@field status string|nil transient text in the footer
----@field can_delete fun(entry: table): boolean
----@field on_open fun(entry: table)
----@field on_delete fun(entry: table, done: fun(ok: boolean))
----@field on_refresh fun()
----@field on_cycle_scope fun()
----@field on_close fun()
----@field is_dir fun(path: string): boolean
+---@param text any
+---@return integer
+local function dw(text)
+  return float.dw(text)
+end
+
+---@param text string
+---@param width integer
+---@return string
+local function pad_right(text, width)
+  local missing = width - dw(text)
+  if missing <= 0 then
+    return text
+  end
+  return text .. string.rep(" ", missing)
+end
+
+---@param text string
+---@param max integer
+---@return string
+local function trunc(text, max)
+  return model.truncate(float.one_line(text), max)
+end
+
+---@param entry table|nil
+---@return string|nil
+local function entry_key(entry)
+  if type(entry) ~= "table" then
+    return nil
+  end
+  if entry.thread_id ~= nil and entry.sessionId == nil then
+    return "thread\0" .. tostring(entry.thread_id)
+  end
+  return tostring(entry.agent or "") .. "\0" .. tostring(entry.sessionId or "")
+end
 
 ---Open the session browser.
----@param view AdeSessionBrowserView
+---@param view table
 ---@return table handle
 function M.open(view)
-  local icon_set = icons.get(view.use_icons)
   local state = view
   local query = ""
   -- nil means "all agents"; only applies to the `all` scope.
   local agent_filter = nil
+  local pending_agent_filter = nil
+  local threads_only = false
   local visible = {}
   local visible_threads = {}
   local line_entries = {}
@@ -52,21 +71,15 @@ function M.open(view)
   local scroll_top = 1
   local last_selectable = {}
   local last_page_size = 10
+  local click_regions = {}
   local settled = false
   local busy = false
   local pending_delete = nil
   local status = ""
   local ns = vim.api.nvim_create_namespace("ade_session_browser")
-
-  local function entry_key(entry)
-    if type(entry) ~= "table" then
-      return nil
-    end
-    return tostring(entry.agent or "") .. "\0" .. tostring(entry.sessionId or "")
-  end
   local prev_win = vim.api.nvim_get_current_win()
 
-  local width = math.max(62, math.min(120, vim.o.columns - 12))
+  local width = math.max(66, math.min(118, (vim.o.columns or 80) - 8))
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
@@ -80,7 +93,7 @@ function M.open(view)
     float.win_config({
       title = "Sessions",
       width = width,
-      height = 9,
+      height = 10,
     })
   )
   -- `style = "minimal"` installs its own Normal/FloatBorder mapping, so the
@@ -92,10 +105,11 @@ function M.open(view)
   })
 
   local function close()
+    local was_current = vim.api.nvim_get_current_win() == win
     if vim.api.nvim_win_is_valid(win) then
       vim.api.nvim_win_close(win, true)
     end
-    if prev_win and vim.api.nvim_win_is_valid(prev_win) and prev_win ~= win then
+    if was_current and prev_win and vim.api.nvim_win_is_valid(prev_win) and prev_win ~= win then
       pcall(vim.api.nvim_set_current_win, prev_win)
     end
   end
@@ -125,11 +139,73 @@ function M.open(view)
     return not state.is_dir(entry.cwd or "")
   end
 
+  ---@param target string
+  ---@return boolean
+  local function has_scope(target)
+    for _, s in ipairs(state.scopes or {}) do
+      if s == target then
+        return true
+      end
+    end
+    return false
+  end
+
+  ---@return string[]
+  local function rail_agents()
+    local source = (type(state.all_agents) == "table" and #state.all_agents > 0) and state.all_agents
+      or (state.agents or {})
+    local out, seen = {}, {}
+    for _, agent in ipairs(source) do
+      if type(agent) == "string" and agent ~= "" and not seen[agent] then
+        seen[agent] = true
+        out[#out + 1] = agent
+      end
+    end
+    if type(state.current_agent) == "string" and state.current_agent ~= "" and not seen[state.current_agent] then
+      table.insert(out, 1, state.current_agent)
+    end
+    return out
+  end
+
+  ---@return table<string, integer>
+  local function agent_counts()
+    local counts = {}
+    if state.scope ~= "all" and type(state.all_counts) == "table" then
+      for agent, n in pairs(state.all_counts) do
+        counts[agent] = n
+      end
+    end
+    local live_counts = {}
+    for _, entry in ipairs(state.entries or {}) do
+      if entry.agent then
+        live_counts[entry.agent] = (live_counts[entry.agent] or 0) + 1
+      end
+    end
+    if state.scope == "all" then
+      return live_counts
+    end
+    if state.current_agent then
+      counts[state.current_agent] = live_counts[state.current_agent] or 0
+    end
+    return counts
+  end
+
   local function recompute()
     if state.scope ~= "all" then
       agent_filter = nil
+      threads_only = false
+    elseif pending_agent_filter ~= nil then
+      agent_filter = pending_agent_filter
+      pending_agent_filter = nil
+      threads_only = false
     end
-    visible = model.visible(state.entries, query, agent_filter, state.scope)
+
+    if threads_only then
+      visible = {}
+    else
+      visible = model.visible(state.entries, query, agent_filter, state.scope)
+    end
+
     visible_threads = {}
     if state.scope == "all" and type(state.thread_entries) == "table" then
       for _, entry in ipairs(state.thread_entries) do
@@ -166,147 +242,377 @@ function M.open(view)
     end
   end
 
-  ---@param entry table
-  ---@param line string
-  ---@param marker_len integer
-  ---@param time_width integer
-  ---@return table row
-  local function row_meta(entry, line, marker_len, time_width)
-    local current = entry.agent == state.current_agent and entry.sessionId == state.current_id
-    return {
-      entry = entry,
-      line = line,
-      marker_len = marker_len,
-      -- The trailing timestamp, painted with the muted metadata group.
-      time_start = math.max(0, #line - (time_width or 0)),
-      time_width = time_width or 0,
-      current = current,
-      missing = is_missing(entry),
-    }
+  ---Build left-rail cell specs (`{ text, spans, click }`) of exact width `rail_w`.
+  ---@param rail_w integer
+  ---@param icon_set table
+  ---@return table[]
+  local function build_rail(rail_w, icon_set)
+    local agents = rail_agents()
+    local counts = agent_counts()
+    local rows = {}
+    local show_all = has_scope("all") and #agents > 1
+
+    local function push_rail_item(opts)
+      local b = float.new_line()
+      local badge = opts.badge or ""
+      local badge_w = badge ~= "" and (dw(badge) + 1) or 0
+      local prefix = opts.prefix or "  "
+      local icon = opts.icon or ""
+      local icon_part = icon ~= "" and (icon .. " ") or ""
+      local label_room = math.max(3, rail_w - dw(prefix) - dw(icon_part) - badge_w - 1)
+      local label = trunc(opts.label, label_room)
+
+      float.add_chunk(b, prefix, opts.prefix_hl, opts.prefix_prio or 20)
+      local label_hl = opts.disabled and FHL.disabled or (opts.active and FHL.rail_active_item or nil)
+      local label_prio = opts.disabled and 16 or (opts.active and 16 or 5)
+      if icon_part ~= "" then
+        float.add_chunk(b, icon_part, label_hl, label_prio)
+      end
+      float.add_chunk(b, label, label_hl, label_prio)
+      local pad = math.max(1, rail_w - dw(float.line_text(b)) - dw(badge) - 1)
+      float.add_chunk(b, string.rep(" ", pad))
+      if badge ~= "" then
+        float.add_chunk(b, badge, opts.badge_hl or HL.meta, opts.badge_prio or 15)
+      end
+      local rem = rail_w - dw(float.line_text(b))
+      if rem > 0 then
+        float.add_chunk(b, string.rep(" ", rem))
+      end
+      if opts.active then
+        b.spans[#b.spans + 1] = { s = 0, e = b.col, hl = FHL.rail_active, priority = 10 }
+      end
+      rows[#rows + 1] = {
+        line = float.line_text(b),
+        spans = b.spans,
+        click = opts.click,
+      }
+    end
+
+    local function push_rail_sep()
+      local text = " " .. string.rep("─", math.max(2, rail_w - 2)) .. " "
+      rows[#rows + 1] = {
+        line = text,
+        spans = { { s = 1, e = #text - 1, hl = HL.separator, priority = 5 } },
+      }
+    end
+
+    if show_all then
+      local total = 0
+      local known = false
+      if state.scope == "all" then
+        total = #(state.entries or {})
+        known = true
+      elseif type(state.all_counts) == "table" then
+        for _, n in pairs(state.all_counts) do
+          total = total + n
+          known = true
+        end
+      end
+      push_rail_item({
+        icon = "◈",
+        label = "All",
+        badge = known and tostring(total) or "",
+        active = state.scope == "all" and agent_filter == nil and not threads_only,
+        click = { kind = "rail_all" },
+      })
+      push_rail_sep()
+    end
+
+    for _, agent in ipairs(agents) do
+      local is_current = agent == state.current_agent
+      local unavail = state.unavailable and state.unavailable[agent]
+      local is_refreshing = state.refreshing and state.refreshing[agent]
+      local astate = state.agent_state and state.agent_state[agent]
+      local has_err = astate and astate.error ~= nil
+
+      local badge, badge_hl = "", HL.meta
+      if type(unavail) == "string" and unavail ~= "" then
+        badge = icon_set.agent_unavailable or "–"
+        badge_hl = FHL.disabled
+      elseif is_refreshing then
+        badge = icon_set.agent_refreshing or "⟳"
+        badge_hl = FHL.loading
+      elseif has_err then
+        badge = icon_set.agent_error or "✗"
+        badge_hl = "DiagnosticError"
+      elseif counts[agent] ~= nil then
+        badge = tostring(counts[agent])
+        badge_hl = HL.meta
+      end
+
+      local active = false
+      if state.scope == "all" then
+        active = (not threads_only) and (agent_filter == agent or (not show_all and agent_filter == nil))
+      else
+        active = is_current
+      end
+
+      local glyph = icons.chat_agent_icon(icon_set, state.icon_overrides, agent, agent)
+      push_rail_item({
+        prefix = is_current and "✓ " or "  ",
+        prefix_hl = is_current and HL.current or nil,
+        icon = glyph,
+        label = agent,
+        badge = badge,
+        badge_hl = badge_hl,
+        disabled = type(unavail) == "string" and unavail ~= "",
+        active = active,
+        click = not (type(unavail) == "string" and unavail ~= "") and { kind = "rail_agent", agent = agent } or nil,
+      })
+    end
+
+    if state.scope == "all" and type(state.thread_entries) == "table" and #state.thread_entries > 0 then
+      push_rail_sep()
+      push_rail_item({
+        icon = "⇄",
+        label = "Shared",
+        badge = tostring(#state.thread_entries),
+        active = threads_only,
+        click = { kind = "rail_shared" },
+      })
+    end
+
+    return rows
   end
 
-  local function footer_text(content)
-    local hints = "<CR> open  <C-d> delete  <C-r> refresh  <Tab> scope"
-    if state.scope == "all" then
-      hints = hints .. "  <S-Tab> agent  n new"
+  ---Build one right-pane session row of exact display width `right_w`.
+  ---@param entry table
+  ---@param right_w integer
+  ---@param icon_set table
+  ---@param opts { is_thread?: boolean, selected?: boolean, custom_item?: boolean }
+  ---@return table
+  local function build_session_row(entry, right_w, icon_set, opts)
+    local is_thread = opts.is_thread == true
+    local selected = opts.selected == true
+    local current
+    if is_thread then
+      current = entry.thread_id ~= nil and entry.thread_id == state.current_thread_id
+    else
+      current = entry.agent == state.current_agent and entry.sessionId == state.current_id
     end
-    hints = hints .. "  q close"
-    local prefix = query ~= "" and ("Search: " .. query) or "Type to filter"
-    -- Transient messages come before the key hints: at a narrow width the
-    -- hints are the part that may be cut, never "cannot delete sessions".
-    local messages = {}
-    if type(status) == "string" and status ~= "" then
-      messages[#messages + 1] = status
+    local deleting = (not is_thread) and pending_delete ~= nil and entry_key(entry) == pending_delete.key
+    local missing = is_missing(entry)
+
+    local b = float.new_line()
+
+    -- Leading marker (2 cols).
+    if deleting then
+      float.add_chunk(b, "✗ ", "DiagnosticError", 22)
+    elseif current then
+      float.add_chunk(b, "✓ ", HL.current, 20)
+    else
+      float.add_chunk(b, "  ")
     end
-    if type(state.status) == "string" and state.status ~= "" then
-      messages[#messages + 1] = state.status
+
+    -- Compact agent tag when mixing multiple agents (`all` scope without agent filter).
+    local show_agent_tag = is_thread or (state.scope == "all" and agent_filter == nil)
+    if show_agent_tag then
+      local tag_text
+      if is_thread then
+        local agents = type(entry.agents_used) == "table" and entry.agents_used or {}
+        local parts = {}
+        for _, a in ipairs(agents) do
+          local glyph = icons.chat_agent_icon(icon_set, state.icon_overrides, a, a)
+          parts[#parts + 1] = glyph ~= "" and glyph or a
+        end
+        tag_text = #parts > 0 and table.concat(parts, " ") or "shared"
+      else
+        local agent = tostring(entry.agent or "")
+        local glyph = icons.chat_agent_icon(icon_set, state.icon_overrides, agent, agent)
+        tag_text = (glyph ~= "" and (glyph .. " ") or "") .. trunc(agent, 12)
+      end
+      float.add_chunk(b, tag_text, missing and FHL.disabled or FHL.tag, missing and 16 or 15)
+      float.add_chunk(b, " · ", missing and FHL.disabled or HL.meta, missing and 16 or 15)
     end
-    local text = prefix
-    if #messages > 0 then
-      text = text .. "   " .. table.concat(messages, "   ")
+
+    -- Right-aligned metadata: optional short path + smart compact time + trailing space.
+    local time_text
+    if deleting then
+      time_text = "delete?"
+    elseif is_thread then
+      time_text = model.compact_time(entry.updated_at or entry.updatedAt)
+    else
+      time_text = model.compact_time(entry.updatedAt)
     end
-    text = text .. "   " .. hints
-    return model.truncate(text, content)
+
+    local path_text = ""
+    local show_path = state.scope ~= "here" or missing
+    if show_path then
+      local max_path_w = math.max(10, math.min(24, math.floor(right_w * 0.28)))
+      if missing then
+        path_text = "(missing)"
+      elseif type(entry.cwd) == "string" and entry.cwd ~= "" then
+        path_text = model.truncate_left(model.short_path(entry.cwd), max_path_w)
+      end
+    end
+
+    local meta_w = 1 -- trailing right pad
+    if time_text ~= "" then
+      meta_w = meta_w + dw(time_text)
+    end
+    if path_text ~= "" then
+      meta_w = meta_w + dw(path_text) + (time_text ~= "" and 2 or 0)
+    end
+    if meta_w > 1 then
+      meta_w = meta_w + 2 -- breathing room between title and metadata
+    end
+
+    local prefix_w = dw(float.line_text(b))
+    local title_room = math.max(6, right_w - prefix_w - meta_w)
+    local raw_title = is_thread
+        and (type(entry.title) == "string" and entry.title ~= "" and entry.title or tostring(entry.thread_id or ""))
+      or model.label_of(entry)
+    local title_text = trunc(raw_title, title_room)
+
+    local title_hl, title_prio
+    if missing then
+      title_hl, title_prio = FHL.disabled, 16
+    elseif current and not deleting then
+      title_hl, title_prio = HL.current_item, 15
+    elseif selected then
+      title_hl, title_prio = FHL.selection_item, 14
+    elseif opts.custom_item then
+      title_hl, title_prio = HL.item, 5
+    end
+    float.add_chunk(b, title_text, title_hl, title_prio)
+
+    -- Pad before right-aligned metadata.
+    local right_meta_w = (path_text ~= "" and dw(path_text) or 0)
+      + (path_text ~= "" and time_text ~= "" and 2 or 0)
+      + (time_text ~= "" and dw(time_text) or 0)
+      + 1
+    local gap = math.max(1, right_w - dw(float.line_text(b)) - right_meta_w)
+    float.add_chunk(b, string.rep(" ", gap))
+
+    if path_text ~= "" then
+      float.add_chunk(b, path_text, missing and FHL.disabled or HL.description, missing and 16 or 15)
+      if time_text ~= "" then
+        float.add_chunk(b, "  ")
+      end
+    end
+    if time_text ~= "" then
+      local time_hl = deleting and "DiagnosticError" or (missing and FHL.disabled or HL.meta)
+      local time_prio = deleting and 22 or (missing and 16 or 15)
+      float.add_chunk(b, time_text, time_hl, time_prio)
+    end
+    local rem = right_w - dw(float.line_text(b))
+    if rem > 0 then
+      float.add_chunk(b, string.rep(" ", rem))
+    end
+
+    if selected then
+      b.spans[#b.spans + 1] = { s = 0, e = b.col, hl = HL.selection, priority = 10 }
+    end
+
+    local text = float.line_text(b)
+    if query ~= "" then
+      for _, range in ipairs(picker.fuzzy_ranges(query, text) or {}) do
+        b.spans[#b.spans + 1] = { s = range.s, e = range.e, hl = HL.match, priority = 30 }
+      end
+    end
+
+    return { line = text, spans = b.spans }
   end
 
   local function render()
-    local content = width - 2
-    local scope_text = model.scope_line(state)
-    if agent_filter then
-      scope_text = scope_text .. "   agent: " .. agent_filter
+    if settled or not (vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_win_is_valid(win)) then
+      return
     end
-    -- Stable columns: derived from every row, not only the filtered ones, so
-    -- typing does not make the table jump sideways.
-    local agent_width = 6
-    for _, entry in ipairs(state.entries or {}) do
-      agent_width = math.max(agent_width, math.min(12, vim.fn.strdisplaywidth(tostring(entry.agent or ""))))
-    end
-    agent_width = math.min(12, agent_width) + 2
-    -- The title is what the user reads; the cwd is supporting context. Cap the
-    -- path column at roughly a third of the row and give the rest to the title.
-    local cwd_width = math.max(12, math.min(32, math.floor(content * 0.30)))
-    local title_room = content - (2 + agent_width + cwd_width + 1 + 18)
-    if title_room < 12 then
-      cwd_width = math.max(8, cwd_width - (12 - title_room))
-    end
+    local icon_set = icons.get(state.use_icons, state.icon_overrides)
+    local custom_item = highlights.is_customized(HL.item) or highlights.is_customized(FHL.item)
+    local rail_w = math.max(18, math.min(24, math.floor(width * 0.23)))
+    local sep_text = " │ "
+    local right_w = math.max(36, width - rail_w - dw(sep_text))
 
-    -- Build all logical middle items (session rows + optional Shared Threads
-    -- section) first, then slice a viewport so the top header and bottom footer
-    -- stay pinned even when there are dozens or hundreds of sessions.
+    local rail_rows = build_rail(rail_w, icon_set)
+
+    -- Build logical right-pane items (status notes, section headers, sessions,
+    -- shared threads), then slice a sliding viewport.
     local display_items = {}
     local selectable_items = {}
 
-    for _, entry in ipairs(visible) do
-      local current = entry.agent == state.current_agent and entry.sessionId == state.current_id
-      local deleting = pending_delete ~= nil and entry_key(entry) == pending_delete.key
-      local marker = deleting and "✗ " or (current and (icon_set.arrow_right .. " ") or "  ")
-      local cwd_text = model.short_path(entry.cwd)
-      if is_missing(entry) then
-        cwd_text = cwd_text .. " (missing)"
-      end
-      local when_text = deleting and "delete?" or model.short_time(entry.updatedAt)
-      local left = marker
-        .. model.pad_right(model.truncate(tostring(entry.agent or ""), agent_width - 1), agent_width)
-        .. model.pad_right(model.truncate_left(cwd_text, cwd_width), cwd_width + 1)
-      local remaining = content - vim.fn.strdisplaywidth(left)
-      local time_part = when_text ~= "" and ("  " .. when_text) or ""
-      local time_width = vim.fn.strdisplaywidth(time_part)
-      local title_width = math.max(4, remaining - time_width)
-      local title_text = model.truncate(model.label_of(entry), title_width)
-      local line = left .. model.pad_right(title_text, math.max(0, remaining - time_width)) .. time_part
-      line = model.truncate(line, content)
-      local meta = row_meta(entry, line, #marker, #time_part)
-      meta.deleting = deleting
-      local item = { kind = "row", line = line, entry = entry, meta = meta }
-      display_items[#display_items + 1] = item
-      item.display_idx = #display_items
-      selectable_items[#selectable_items + 1] = item
-      item.select_idx = #selectable_items
+    local function push_note(text, hl)
+      local b = float.new_line()
+      float.add_chunk(b, pad_right(trunc(text, right_w - 1), right_w), hl, 15)
+      display_items[#display_items + 1] = { kind = "note", line = float.line_text(b), spans = b.spans }
     end
 
-    if #visible_threads > 0 then
-      display_items[#display_items + 1] = { kind = "section", line = "  Shared Threads" }
-      for _, entry in ipairs(visible_threads) do
-        local current = entry.thread_id ~= nil and entry.thread_id == state.current_thread_id
-        local marker = current and (icon_set.arrow_right .. " ") or "  "
-        local agents = type(entry.agents_used) == "table" and entry.agents_used or {}
-        local agent_parts = {}
-        for _, agent in ipairs(agents) do
-          local icon = icons.chat_agent_icon(icon_set, nil, agent, agent)
-          agent_parts[#agent_parts + 1] = icon ~= "" and icon or agent
-        end
-        local agent_text = #agent_parts > 0 and table.concat(agent_parts, " ") or "shared"
-        local cwd_text = model.short_path(entry.cwd or "")
-        if is_missing(entry) then
-          cwd_text = cwd_text .. " (missing)"
-        end
-        local when_raw = entry.updated_at or entry.updatedAt
-        local when_text = ""
-        if type(when_raw) == "number" then
-          when_text = os.date("%Y-%m-%d %H:%M", math.floor(when_raw / 1000))
-        else
-          when_text = model.short_time(when_raw)
-        end
-        local left = marker
-          .. model.pad_right(model.truncate(agent_text, agent_width - 1), agent_width)
-          .. model.pad_right(model.truncate_left(cwd_text, cwd_width), cwd_width + 1)
-        local remaining = content - vim.fn.strdisplaywidth(left)
-        local time_part = when_text ~= "" and ("  " .. when_text) or ""
-        local time_width = vim.fn.strdisplaywidth(time_part)
-        local title_width = math.max(4, remaining - time_width)
-        local label = type(entry.title) == "string" and entry.title ~= "" and entry.title
-          or tostring(entry.thread_id or "")
-        local title_text = model.truncate(label, title_width)
-        local line = left .. model.pad_right(title_text, math.max(0, remaining - time_width)) .. time_part
-        line = model.truncate(line, content)
-        local meta = row_meta(entry, line, #marker, #time_part)
-        meta.current = current
-        local item = { kind = "row", line = line, entry = entry, meta = meta }
+    -- Surface agent errors or unavailable reasons cleanly at the top of the right pane.
+    local inspected_agents = {}
+    if state.scope == "all" then
+      inspected_agents = agent_filter and { agent_filter } or (state.agents or {})
+    elseif state.current_agent then
+      inspected_agents = { state.current_agent }
+    end
+    for _, agent in ipairs(inspected_agents) do
+      local unavail = state.unavailable and state.unavailable[agent]
+      local astate = state.agent_state and state.agent_state[agent]
+      if type(unavail) == "string" and unavail ~= "" then
+        push_note("  ⚠ " .. agent .. ": " .. unavail, FHL.warn)
+      elseif astate and astate.error then
+        push_note("  ⚠ " .. agent .. ": " .. model.error_text(astate.error), FHL.warn)
+      end
+    end
+
+    local function push_section(label, count)
+      local b = float.new_line()
+      float.add_chunk(b, "  " .. trunc(label, right_w - 10), FHL.section, 15)
+      if count ~= nil then
+        float.add_chunk(b, string.format(" (%d)", count), HL.meta, 12)
+      end
+      local rem = right_w - dw(float.line_text(b))
+      if rem > 0 then
+        float.add_chunk(b, string.rep(" ", rem))
+      end
+      display_items[#display_items + 1] = { kind = "section", line = float.line_text(b), spans = b.spans }
+    end
+
+    if not threads_only then
+      local heading
+      if query ~= "" then
+        heading = "Matches"
+      elseif state.scope == "here" then
+        local cwd_path = state.cwd or (visible[1] and visible[1].cwd) or ""
+        local short_cwd = model.short_path(cwd_path)
+        heading = short_cwd ~= "" and short_cwd or "Current folder"
+      elseif state.scope == "agent" then
+        heading = tostring(state.current_agent or "Agent") .. " · All folders"
+      elseif agent_filter then
+        heading = agent_filter
+      else
+        heading = "All sessions"
+      end
+      push_section(heading, #visible)
+
+      for _, entry in ipairs(visible) do
+        local item = { kind = "row", entry = entry, is_thread = false }
         display_items[#display_items + 1] = item
         item.display_idx = #display_items
         selectable_items[#selectable_items + 1] = item
         item.select_idx = #selectable_items
       end
+    end
+
+    if #visible_threads > 0 then
+      if #display_items > 0 then
+        local sep_b = float.new_line()
+        float.add_chunk(sep_b, "  " .. string.rep("─", math.max(4, right_w - 4)) .. "  ", HL.separator, 5)
+        display_items[#display_items + 1] = { kind = "sep", line = float.line_text(sep_b), spans = sep_b.spans }
+      end
+      push_section("Shared Threads", #visible_threads)
+      for _, entry in ipairs(visible_threads) do
+        local item = { kind = "row", entry = entry, is_thread = true }
+        display_items[#display_items + 1] = item
+        item.display_idx = #display_items
+        selectable_items[#selectable_items + 1] = item
+        item.select_idx = #selectable_items
+      end
+    end
+
+    if #selectable_items == 0 then
+      local empty_b = float.new_line()
+      float.add_chunk(empty_b, pad_right("  no matching sessions", right_w), HL.empty, 12)
+      display_items[#display_items + 1] = { kind = "empty", line = float.line_text(empty_b), spans = empty_b.spans }
     end
 
     last_selectable = selectable_items
@@ -317,109 +623,235 @@ function M.open(view)
       selected_idx = math.max(1, math.min(selected_idx > 0 and selected_idx or 1, #selectable_items))
     end
 
-    -- Cap the list viewport so header (3) + list + footer (2) always fits in
-    -- the window and on screen, keeping the footer pinned at the bottom.
-    local max_window_height = math.max(6, (vim.o.lines or 24) - 4)
-    local max_list_rows = math.max(1, math.min(18, max_window_height - 5))
-    last_page_size = max_list_rows
-    local slice_count = math.max(1, math.min(#display_items, max_list_rows))
+    -- Viewport sizing: header (2) + body + footer (3: rule + Scope + hints/confirm)
+    -- always fits inside the floating window so nothing scrolls off-screen.
+    local max_window_height = math.max(9, (vim.o.lines or 24) - 4)
+    local max_body_rows = math.max(4, math.min(18, max_window_height - 5))
+    last_page_size = max_body_rows
+    local body_rows = math.min(max_body_rows, math.max(#rail_rows, math.min(#display_items, max_body_rows), 1))
+
     if #selectable_items > 0 then
       local focus_display = selectable_items[selected_idx].display_idx
       if focus_display < scroll_top then
         scroll_top = focus_display
-      elseif focus_display > scroll_top + slice_count - 1 then
-        scroll_top = focus_display - slice_count + 1
+      elseif focus_display > scroll_top + body_rows - 1 then
+        scroll_top = focus_display - body_rows + 1
       end
-      -- When scrolling up to the first item of a section, include its section
-      -- heading if it sits immediately above.
       if scroll_top > 1 and display_items[scroll_top - 1] and display_items[scroll_top - 1].kind == "section" then
         if focus_display == scroll_top then
           scroll_top = scroll_top - 1
         end
       end
-      scroll_top = math.max(1, math.min(scroll_top, math.max(1, #display_items - slice_count + 1)))
+      scroll_top = math.max(1, math.min(scroll_top, math.max(1, #display_items - body_rows + 1)))
+    else
+      scroll_top = 1
     end
 
+    -- Line 1: Search bar + transient status + counter + refresh glyph.
+    local builders = {}
+    click_regions = {}
+    local top = float.new_line()
+    local refresh_glyph = icons.glyph("refresh", "↻")
     local counter_text = ""
-    if #selectable_items > slice_count then
+    if #selectable_items > 0 and (#display_items > body_rows or #selectable_items > 1) then
       counter_text = string.format("%d / %d", selected_idx, #selectable_items)
     end
-    local top_line = scope_text
-    local counter_start = nil
+    local msg_parts = {}
+    if type(status) == "string" and status ~= "" then
+      msg_parts[#msg_parts + 1] = status
+    end
+    if type(state.status) == "string" and state.status ~= "" then
+      msg_parts[#msg_parts + 1] = state.status
+    end
+    local msg_text = table.concat(msg_parts, " · ")
+
+    local right_reserve = dw(refresh_glyph) + 2
     if counter_text ~= "" then
-      local pad = math.max(2, content - vim.fn.strdisplaywidth(scope_text) - vim.fn.strdisplaywidth(counter_text))
-      if vim.fn.strdisplaywidth(scope_text) + pad + vim.fn.strdisplaywidth(counter_text) <= content then
-        top_line = scope_text .. string.rep(" ", pad) .. counter_text
-        counter_start = #top_line - #counter_text
+      right_reserve = right_reserve + dw(counter_text) + 2
+    end
+    local cursor_col = 1
+    if query == "" then
+      float.add_chunk(top, " Search sessions...", FHL.placeholder, 12)
+      cursor_col = 1
+    else
+      local query_room = math.max(8, width - right_reserve - 4)
+      float.add_chunk(top, " ")
+      local _, qend = float.add_chunk(top, trunc(query, query_room), HL.prompt, 20)
+      cursor_col = qend
+    end
+
+    if msg_text ~= "" then
+      local msg_room = width - dw(float.line_text(top)) - right_reserve - 3
+      if msg_room >= 8 then
+        float.add_chunk(top, "   ")
+        float.add_chunk(top, trunc(msg_text, msg_room), FHL.warn, 16)
       end
     end
 
-    local lines = {
-      top_line,
-      model.agent_header_text(state, icon_set, content),
-      string.rep("─", content),
-    }
-    local rows = {}
-    line_entries = {}
-    local first_row_line = 4
-    local cursor_line = first_row_line
+    local pad = math.max(1, width - dw(float.line_text(top)) - right_reserve + 1)
+    float.add_chunk(top, string.rep(" ", pad))
+    if counter_text ~= "" then
+      float.add_chunk(top, counter_text, HL.meta, 12)
+      float.add_chunk(top, "  ")
+    end
+    local rs, re = float.add_chunk(top, refresh_glyph, FHL.refresh, 15)
+    float.add_chunk(top, " ")
+    click_regions[1] = { { s = rs, e = re + 1, action = { kind = "refresh" } } }
+    builders[#builders + 1] = top
+    builders[#builders + 1] = float.rule(width, HL.separator)
 
-    if #display_items == 0 then
-      lines[#lines + 1] = "  no matching sessions"
-    else
-      local stop = math.min(#display_items, scroll_top + slice_count - 1)
-      for idx = scroll_top, stop do
-        local item = display_items[idx]
-        lines[#lines + 1] = item.line
+    -- Middle split body: Left rail │ Right session viewport.
+    line_entries = {}
+    local blank_rail = string.rep(" ", rail_w)
+    local blank_right = string.rep(" ", right_w)
+    for slot = 1, body_rows do
+      local lnum = #builders + 1
+      local b = float.new_line()
+      local row_clicks = {}
+
+      local r_row = rail_rows[slot]
+      if r_row then
+        local base = b.col
+        float.add_chunk(b, r_row.line)
+        for _, sp in ipairs(r_row.spans or {}) do
+          b.spans[#b.spans + 1] = { s = base + sp.s, e = base + sp.e, hl = sp.hl, priority = sp.priority }
+        end
+        if r_row.click then
+          row_clicks[#row_clicks + 1] = { s = base, e = b.col, action = r_row.click }
+        end
+      else
+        float.add_chunk(b, blank_rail)
+      end
+
+      float.add_chunk(b, sep_text, HL.separator, 5)
+
+      local right_start = b.col
+      local item = display_items[scroll_top + slot - 1]
+      if item then
         if item.kind == "row" then
-          item.meta.line_no = #lines
-          rows[#rows + 1] = item.meta
-          line_entries[#lines] = item.entry
-          if item.select_idx == selected_idx then
-            cursor_line = #lines
+          local built = build_session_row(item.entry, right_w, icon_set, {
+            is_thread = item.is_thread,
+            selected = item.select_idx == selected_idx,
+            custom_item = custom_item,
+          })
+          float.add_chunk(b, built.line)
+          for _, sp in ipairs(built.spans) do
+            b.spans[#b.spans + 1] = {
+              s = right_start + sp.s,
+              e = right_start + sp.e,
+              hl = sp.hl,
+              priority = sp.priority,
+            }
           end
+          line_entries[lnum] = item.entry
+          row_clicks[#row_clicks + 1] = {
+            s = right_start,
+            e = b.col,
+            action = { kind = "row", select_idx = item.select_idx },
+          }
+        else
+          float.add_chunk(b, item.line)
+          for _, sp in ipairs(item.spans or {}) do
+            b.spans[#b.spans + 1] = {
+              s = right_start + sp.s,
+              e = right_start + sp.e,
+              hl = sp.hl,
+              priority = sp.priority,
+            }
+          end
+        end
+      else
+        float.add_chunk(b, blank_right)
+      end
+
+      if #row_clicks > 0 then
+        click_regions[lnum] = row_clicks
+      end
+      builders[#builders + 1] = b
+    end
+
+    -- Bottom chrome (exact 2-line mirror of `Models & Agents`):
+    --   Line N+1: horizontal rule
+    --   Line N+2: `Scope` pills (`here` / `agent` / `all`)
+    --   Line N+3: colored keycap hints (or inline `<C-d>` delete confirmation)
+    builders[#builders + 1] = float.rule(width, HL.separator)
+
+    local scope_lnum = #builders + 1
+    local scope_line = float.new_line()
+    local scope_clicks = {}
+    float.add_chunk(scope_line, " Scope  ", FHL.label, 12)
+    local scopes = state.scopes or {}
+    if #scopes > 0 then
+      for idx, sc in ipairs(scopes) do
+        if idx > 1 then
+          float.add_chunk(scope_line, " ")
+        end
+        local pill_hl = sc == state.scope and FHL.pill_active or FHL.pill
+        local pill_prio = sc == state.scope and 20 or 12
+        local ps, pe = float.add_chunk(scope_line, " " .. sc .. " ", pill_hl, pill_prio)
+        scope_clicks[#scope_clicks + 1] = { s = ps, e = pe, action = { kind = "scope", scope = sc } }
+      end
+    else
+      float.add_chunk(scope_line, "—", HL.description, 12)
+    end
+    if #scope_clicks > 0 then
+      click_regions[scope_lnum] = scope_clicks
+    end
+    builders[#builders + 1] = scope_line
+
+    local foot = float.new_line()
+    if pending_delete then
+      local right_text = "y/<CR> confirm  n/Esc cancel "
+      local prefix = " ⚠ Delete "
+      local suffix = "?"
+      local label_room = math.max(6, width - dw(prefix) - dw(suffix) - dw(right_text) - 4)
+      local quoted = '"' .. trunc(pending_delete.label or "", label_room) .. '"'
+      float.add_chunk(foot, prefix, FHL.warn, 15)
+      float.add_chunk(foot, quoted, FHL.query, 15)
+      float.add_chunk(foot, suffix, FHL.warn, 15)
+      local gap = math.max(2, width - dw(float.line_text(foot)) - dw(right_text))
+      float.add_chunk(foot, string.rep(" ", gap))
+      if dw(float.line_text(foot)) + dw(right_text) <= width then
+        float.add_chunk(foot, "y", FHL.key, 15)
+        float.add_chunk(foot, "/", HL.footer, 12)
+        float.add_chunk(foot, "<CR>", FHL.key, 15)
+        float.add_chunk(foot, " confirm  ", "DiagnosticError", 15)
+        float.add_chunk(foot, "n", FHL.key, 15)
+        float.add_chunk(foot, "/", HL.footer, 12)
+        float.add_chunk(foot, "Esc", FHL.key, 15)
+        float.add_chunk(foot, " cancel ", HL.footer, 12)
+      end
+    else
+      local hints = {
+        { "↑↓", "select" },
+        { "<CR>", "open" },
+        { "Tab", "agent" },
+        { "[ ]", "scope" },
+        { "<C-d>", "delete" },
+        { "<C-r>", "refresh" },
+      }
+      if type(state.on_new) == "function" then
+        hints[#hints + 1] = { "n", "new" }
+      end
+      hints[#hints + 1] = { "Esc", "close" }
+
+      local used = 0
+      for index, pair in ipairs(hints) do
+        local lead = index == 1 and " " or "  "
+        local seg_w = dw(lead) + dw(pair[1]) + 1 + dw(pair[2])
+        if used + seg_w <= width - 1 then
+          float.add_chunk(foot, lead, HL.footer, 12)
+          float.add_chunk(foot, pair[1], FHL.key, 15)
+          float.add_chunk(foot, " " .. pair[2], HL.footer, 12)
+          used = used + seg_w
         end
       end
     end
+    builders[#builders + 1] = foot
 
-    lines[#lines + 1] = string.rep("─", content)
-    local confirm_line_buf = nil
-    local footer
-    if pending_delete then
-      local b = float.new_line()
-      local right_text = "y/<CR> confirm  n/Esc cancel"
-      local prefix = " ⚠ Delete "
-      local suffix = "?"
-      local label_room = math.max(6, content - float.dw(prefix) - float.dw(suffix) - float.dw(right_text) - 5)
-      local quoted = '"' .. float.truncate(pending_delete.label or "", label_room) .. '"'
-      float.add_chunk(b, prefix, FHL.warn, 15)
-      float.add_chunk(b, quoted, FHL.query, 15)
-      float.add_chunk(b, suffix, FHL.warn, 15)
-      local gap = math.max(2, content - float.dw(float.line_text(b)) - float.dw(right_text))
-      float.add_chunk(b, string.rep(" ", gap))
-      if float.dw(float.line_text(b)) + float.dw(right_text) <= content then
-        float.add_chunk(b, "y", FHL.key, 15)
-        float.add_chunk(b, "/", HL.footer, 12)
-        float.add_chunk(b, "<CR>", FHL.key, 15)
-        float.add_chunk(b, " confirm  ", "DiagnosticError", 15)
-        float.add_chunk(b, "n", FHL.key, 15)
-        float.add_chunk(b, "/", HL.footer, 12)
-        float.add_chunk(b, "Esc", FHL.key, 15)
-        float.add_chunk(b, " cancel", HL.footer, 12)
-      end
-      confirm_line_buf = b
-      footer = float.line_text(b)
-    else
-      footer = footer_text(content)
-    end
-    lines[#lines + 1] = footer
+    float.render_lines(buf, ns, builders)
 
-    vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    vim.bo[buf].modifiable = false
-    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-
-    local target_height = math.max(6, math.min(#lines, (vim.o.lines or 24) - 4))
+    local target_height = math.max(6, math.min(#builders, (vim.o.lines or 24) - 4))
     local row_pos, col_pos = float.center(width, target_height)
     pcall(vim.api.nvim_win_set_config, win, {
       relative = "editor",
@@ -428,184 +860,15 @@ function M.open(view)
       row = row_pos,
       col = col_pos,
     })
-    pcall(vim.api.nvim_win_set_cursor, win, { cursor_line, 0 })
-
-    -- Scope tabs: active scope pill (`PmenuSel`), inactive upright muted.
-    local scope_line = lines[1] or ""
-    local scope_end = counter_start or #scope_line
-    local from, to = model.scope_active_range(state)
-    if from then
-      if from > 0 then
-        vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, {
-          end_col = from,
-          hl_group = FHL.pill,
-          priority = 12,
-        })
-      end
-      vim.api.nvim_buf_set_extmark(buf, ns, 0, from, {
-        end_col = to,
-        hl_group = FHL.pill_active,
-        priority = 20,
-      })
-      if to < scope_end then
-        vim.api.nvim_buf_set_extmark(buf, ns, 0, to, {
-          end_col = scope_end,
-          hl_group = FHL.pill,
-          priority = 12,
-        })
-      end
-    end
-    if counter_start then
-      vim.api.nvim_buf_set_extmark(buf, ns, 0, counter_start, {
-        end_col = #scope_line,
-        hl_group = HL.meta,
-        priority = 12,
-      })
-    end
-    -- Agent status line and the rule below it.
-    vim.api.nvim_buf_set_extmark(buf, ns, 1, 0, {
-      end_col = #(lines[2] or ""),
-      hl_group = HL.description,
-      priority = 12,
-    })
-    vim.api.nvim_buf_set_extmark(buf, ns, 2, 0, {
-      end_col = #(lines[3] or ""),
-      hl_group = HL.separator,
-      priority = 5,
-    })
-
-    -- Section heading ("  Shared Threads") if present.
-    for lnum, text in ipairs(lines) do
-      if text == "  Shared Threads" then
-        vim.api.nvim_buf_set_extmark(buf, ns, lnum - 1, 0, {
-          end_col = #text,
-          hl_group = FHL.section,
-          priority = 12,
-        })
-      end
-    end
-
-    if #rows == 0 then
-      vim.api.nvim_buf_set_extmark(buf, ns, first_row_line - 1, 0, {
-        end_col = #(lines[first_row_line] or ""),
-        hl_group = HL.empty,
-        priority = 12,
-      })
-    end
-
-    local custom_item = highlights.is_customized(HL.item) or highlights.is_customized(FHL.item)
-    local function paint_row(meta)
-      local row = meta.line_no
-      if custom_item then
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-          end_row = row - 1,
-          end_col = #meta.line,
-          hl_group = HL.item,
-          priority = 5,
-        })
-      end
-      if row == cursor_line then
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-          end_row = row - 1,
-          end_col = #meta.line,
-          hl_group = HL.selection,
-          priority = 10,
-        })
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, meta.marker_len, {
-          end_row = row - 1,
-          end_col = #meta.line,
-          hl_group = FHL.selection_item,
-          priority = 14,
-        })
-      end
-      if meta.missing then
-        -- Dim a row whose directory is gone: it cannot be opened, and the
-        -- `(missing)` suffix says why.
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-          end_row = row - 1,
-          end_col = #meta.line,
-          hl_group = HL.description,
-          priority = 16,
-        })
-      end
-      if meta.time_width > 0 and meta.time_start + meta.time_width <= #meta.line + 1 then
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, meta.time_start, {
-          end_col = #meta.line,
-          hl_group = HL.meta,
-          priority = 15,
-        })
-      end
-      if meta.current and not meta.deleting then
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-          end_col = meta.marker_len,
-          hl_group = HL.current,
-          priority = 20,
-        })
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, meta.marker_len, {
-          end_col = #meta.line,
-          hl_group = HL.current_item,
-          priority = 15,
-        })
-      end
-      if meta.deleting then
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-          end_col = meta.marker_len,
-          hl_group = "DiagnosticError",
-          priority = 22,
-        })
-        if meta.time_width > 0 and meta.time_start + meta.time_width <= #meta.line + 1 then
-          vim.api.nvim_buf_set_extmark(buf, ns, row - 1, meta.time_start, {
-            end_col = #meta.line,
-            hl_group = "DiagnosticError",
-            priority = 22,
-          })
-        end
-      end
-      for _, range in ipairs(picker.fuzzy_ranges(query, meta.line) or {}) do
-        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, range.s, {
-          end_col = range.e,
-          hl_group = HL.match,
-          priority = 30,
-        })
-      end
-    end
-
-    for _, meta in ipairs(rows) do
-      paint_row(meta)
-    end
-
-    vim.api.nvim_buf_set_extmark(buf, ns, #lines - 2, 0, {
-      end_col = #(lines[#lines - 1] or ""),
-      hl_group = HL.separator,
-    })
-    if confirm_line_buf then
-      for _, span in ipairs(confirm_line_buf.spans or {}) do
-        pcall(vim.api.nvim_buf_set_extmark, buf, ns, #lines - 1, span.s, {
-          end_col = span.e,
-          hl_group = span.hl,
-          priority = span.priority or 15,
-        })
-      end
-    else
-      vim.api.nvim_buf_set_extmark(buf, ns, #lines - 1, 0, {
-        end_col = #footer,
-        hl_group = HL.footer,
-      })
-      if query ~= "" then
-        -- The typed query is live input, so it gets the prompt colour.
-        local prompt = model.truncate("Search: " .. query, content)
-        vim.api.nvim_buf_set_extmark(buf, ns, #lines - 1, 0, {
-          end_col = #prompt,
-          hl_group = HL.prompt,
-          priority = 20,
-        })
-      end
-    end
+    -- Keep the cursor on the top search bar (like `Models & Agents`), never
+    -- covering row markers.
+    pcall(vim.api.nvim_win_set_cursor, win, { 1, cursor_col })
   end
 
   ---@return table|nil
   local function current_entry()
     local line = vim.api.nvim_win_get_cursor(win)[1]
+    -- Honor direct `nvim_win_set_cursor` calls onto a visible row (used by tests).
     local entry = line_entries[line]
     if entry then
       for i, item in ipairs(last_selectable) do
@@ -662,7 +925,6 @@ function M.open(view)
     if pending_delete then
       pending_delete = nil
     end
-    -- Respect a direct `nvim_win_set_cursor` placed on a visible row.
     local cur_entry = line_entries[vim.api.nvim_win_get_cursor(win)[1]]
     if cur_entry then
       for i, item in ipairs(last_selectable) do
@@ -709,52 +971,245 @@ function M.open(view)
     render()
   end
 
-  ---Cycle the agent filter: all -> each configured agent -> all.
-  local function cycle_agent()
-    if busy or state.scope ~= "all" then
+  ---Cycle the left-rail target (`All` -> available agents -> `Shared`), matching
+  ---`<Tab>` / `<S-Tab>` / `<C-l>` / `<C-h>` in `Models & Agents`.
+  local function cycle_rail(delta)
+    if busy then
       return
     end
     pending_delete = nil
-    local agents = state.agents or {}
-    if #agents == 0 then
+    local agents = rail_agents()
+    local items = {}
+    local show_all = has_scope("all") and #agents > 1
+    if show_all then
+      items[#items + 1] = { kind = "all" }
+    end
+    for _, agent in ipairs(agents) do
+      local unavail = state.unavailable and state.unavailable[agent]
+      if not (type(unavail) == "string" and unavail ~= "") then
+        items[#items + 1] = { kind = "agent", agent = agent }
+      end
+    end
+    if state.scope == "all" and type(state.thread_entries) == "table" and #state.thread_entries > 0 then
+      items[#items + 1] = { kind = "shared" }
+    end
+    if #items <= 1 then
       return
     end
-    local index = 0
-    if agent_filter then
-      for position, agent in ipairs(agents) do
-        if agent == agent_filter then
-          index = position
+
+    local cur = 1
+    if threads_only then
+      for i, item in ipairs(items) do
+        if item.kind == "shared" then
+          cur = i
+          break
+        end
+      end
+    elseif state.scope == "all" then
+      if agent_filter == nil then
+        cur = 1
+      else
+        for i, item in ipairs(items) do
+          if item.kind == "agent" and item.agent == agent_filter then
+            cur = i
+            break
+          end
+        end
+      end
+    else
+      for i, item in ipairs(items) do
+        if item.kind == "agent" and item.agent == state.current_agent then
+          cur = i
           break
         end
       end
     end
-    agent_filter = agents[index + 1]
+
+    local target = items[((cur - 1 + (delta or 1)) % #items) + 1]
+    selected_idx = 1
+    scroll_top = 1
+    if target.kind == "all" then
+      threads_only = false
+      agent_filter = nil
+      pending_agent_filter = nil
+      if state.scope ~= "all" and type(state.on_select_scope) == "function" then
+        state.on_select_scope("all")
+      else
+        recompute()
+        render()
+      end
+    elseif target.kind == "agent" then
+      threads_only = false
+      if state.scope == "all" then
+        agent_filter = target.agent
+        recompute()
+        render()
+      elseif has_scope("all") and type(state.on_select_scope) == "function" then
+        pending_agent_filter = target.agent
+        state.on_select_scope("all")
+      end
+    elseif target.kind == "shared" then
+      threads_only = true
+      agent_filter = nil
+      recompute()
+      render()
+    end
+  end
+
+  local function type_char(char)
+    if busy then
+      return
+    end
+    if pending_delete then
+      if char:lower() == "y" then
+        confirm_delete()
+      else
+        cancel_delete()
+      end
+      return
+    end
+    query = query .. char
     selected_idx = 1
     scroll_top = 1
     recompute()
     render()
   end
 
-  -- Install text mappings first so navigation/close bindings below win.
-  for _, char in ipairs(vim.fn.split("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-_.@", "\\zs")) do
-    vim.keymap.set("n", char, function()
-      if busy then
-        return
-      end
-      if pending_delete then
-        local lowered = char:lower()
-        if lowered == "y" then
-          confirm_delete()
-        else
-          cancel_delete()
-        end
-        return
-      end
-      query = query .. char:lower()
+  local function backspace()
+    if cancel_delete() then
+      return
+    end
+    if query ~= "" then
+      local count = vim.fn.strchars(query)
+      query = vim.fn.strcharpart(query, 0, math.max(0, count - 1))
       selected_idx = 1
       scroll_top = 1
       recompute()
       render()
+    end
+  end
+
+  local function step_scope(delta)
+    if busy then
+      return
+    end
+    pending_delete = nil
+    local scopes = state.scopes or {}
+    if #scopes <= 1 then
+      if type(state.on_cycle_scope) == "function" then
+        state.on_cycle_scope()
+      end
+      return
+    end
+    local cur = 1
+    for i, s in ipairs(scopes) do
+      if s == state.scope then
+        cur = i
+        break
+      end
+    end
+    local target = scopes[((cur - 1 + delta) % #scopes) + 1]
+    if type(state.on_select_scope) == "function" then
+      state.on_select_scope(target)
+    elseif type(state.on_cycle_scope) == "function" then
+      state.on_cycle_scope()
+    end
+  end
+
+  local function open_current()
+    local entry = current_entry()
+    if entry and type(state.on_open) == "function" then
+      state.on_open(entry)
+    end
+  end
+
+  local function handle_mouse()
+    if busy or not vim.api.nvim_win_is_valid(win) then
+      return
+    end
+    local pos = vim.fn.getmousepos()
+    if not pos or pos.winid ~= win then
+      return
+    end
+    local lnum = tonumber(pos.line) or 0
+    local col0 = math.max(0, (tonumber(pos.column) or 1) - 1)
+    local regions = click_regions[lnum]
+    if not regions then
+      return
+    end
+    for _, region in ipairs(regions) do
+      if col0 >= region.s and col0 < region.e then
+        local act = region.action
+        if act.kind == "refresh" then
+          pending_delete = nil
+          if type(state.on_refresh) == "function" then
+            state.on_refresh()
+          end
+        elseif act.kind == "scope" then
+          pending_delete = nil
+          if act.scope ~= state.scope and type(state.on_select_scope) == "function" then
+            state.on_select_scope(act.scope)
+          end
+        elseif act.kind == "rail_all" then
+          pending_delete = nil
+          threads_only = false
+          agent_filter = nil
+          pending_agent_filter = nil
+          if state.scope ~= "all" and type(state.on_select_scope) == "function" then
+            state.on_select_scope("all")
+          else
+            selected_idx = 1
+            scroll_top = 1
+            recompute()
+            render()
+          end
+        elseif act.kind == "rail_agent" then
+          pending_delete = nil
+          threads_only = false
+          if state.scope == "all" then
+            agent_filter = act.agent
+            selected_idx = 1
+            scroll_top = 1
+            recompute()
+            render()
+          elseif
+            act.agent ~= state.current_agent
+            and has_scope("all")
+            and type(state.on_select_scope) == "function"
+          then
+            pending_agent_filter = act.agent
+            selected_idx = 1
+            scroll_top = 1
+            state.on_select_scope("all")
+          end
+        elseif act.kind == "rail_shared" then
+          pending_delete = nil
+          threads_only = true
+          agent_filter = nil
+          selected_idx = 1
+          scroll_top = 1
+          recompute()
+          render()
+        elseif act.kind == "row" then
+          pending_delete = nil
+          if selected_idx == act.select_idx then
+            open_current()
+          else
+            selected_idx = act.select_idx
+            render()
+          end
+        end
+        return
+      end
+    end
+  end
+
+  -- Install text mappings first so navigation/close bindings below win.
+  -- Matches `Models & Agents`: includes space and `:`, and preserves case.
+  local charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-_.@: "
+  for _, char in ipairs(vim.fn.split(charset, "\\zs")) do
+    vim.keymap.set("n", char, function()
+      type_char(char)
     end, { buffer = buf, nowait = char ~= "g", silent = true })
   end
 
@@ -770,12 +1225,7 @@ function M.open(view)
       confirm_delete()
       return
     end
-    local entry = current_entry()
-    if entry and type(state.on_open) == "function" then
-      -- The app closes the window when a load really starts: a refusal (missing
-      -- directory, pinned cwd) leaves it open, as does a cancelled switch.
-      state.on_open(entry)
-    end
+    open_current()
   end, "open session")
   map("<C-d>", delete_current, "delete session")
   map("<C-r>", function()
@@ -788,15 +1238,29 @@ function M.open(view)
     end
   end, "refresh")
   map("<Tab>", function()
-    if busy then
-      return
-    end
-    pending_delete = nil
-    if type(state.on_cycle_scope) == "function" then
-      state.on_cycle_scope()
-    end
+    cycle_rail(1)
+  end, "next agent")
+  map("<C-l>", function()
+    cycle_rail(1)
+  end, "next agent")
+  map("<S-Tab>", function()
+    cycle_rail(-1)
+  end, "previous agent")
+  map("<C-h>", function()
+    cycle_rail(-1)
+  end, "previous agent")
+  map("[", function()
+    step_scope(-1)
+  end, "previous scope")
+  map("<M-h>", function()
+    step_scope(-1)
+  end, "previous scope")
+  map("]", function()
+    step_scope(1)
   end, "next scope")
-  map("<S-Tab>", cycle_agent, "filter by agent")
+  map("<M-l>", function()
+    step_scope(1)
+  end, "next scope")
   map("n", function()
     if busy then
       return
@@ -809,19 +1273,9 @@ function M.open(view)
       state.on_new()
       return
     end
-    query = query .. "n"
-    selected_idx = 1
-    scroll_top = 1
-    recompute()
-    render()
+    type_char("n")
   end, "new conversation")
   map("<Esc>", function()
-    if cancel_delete() then
-      return
-    end
-    finish(nil)
-  end, "close")
-  map("q", function()
     if cancel_delete() then
       return
     end
@@ -833,11 +1287,35 @@ function M.open(view)
     end
     finish(nil)
   end, "close")
+  map("q", function()
+    if cancel_delete() then
+      return
+    end
+    if query == "" then
+      finish(nil)
+    else
+      type_char("q")
+    end
+  end, "close")
   map("j", function()
-    move(1)
+    if cancel_delete() then
+      return
+    end
+    if query == "" then
+      move(1)
+    else
+      type_char("j")
+    end
   end, "next")
   map("k", function()
-    move(-1)
+    if cancel_delete() then
+      return
+    end
+    if query == "" then
+      move(-1)
+    else
+      type_char("k")
+    end
   end, "previous")
   map("<Down>", function()
     move(1)
@@ -858,31 +1336,32 @@ function M.open(view)
     move(-last_page_size)
   end, "page up")
   map("G", function()
-    pending_delete = nil
-    if #last_selectable > 0 then
-      selected_idx = #last_selectable
-      render()
-    end
-  end, "last")
-  map("gg", function()
-    pending_delete = nil
-    if #last_selectable > 0 then
-      selected_idx = 1
-      render()
-    end
-  end, "first")
-  map("<BS>", function()
     if cancel_delete() then
       return
     end
-    if query ~= "" then
-      query = query:sub(1, -2)
-      selected_idx = 1
-      scroll_top = 1
-      recompute()
-      render()
+    if query == "" then
+      if #last_selectable > 0 then
+        selected_idx = #last_selectable
+        render()
+      end
+    else
+      type_char("G")
     end
-  end, "erase filter")
+  end, "last")
+  map("gg", function()
+    if cancel_delete() then
+      return
+    end
+    if query == "" then
+      if #last_selectable > 0 then
+        selected_idx = 1
+        render()
+      end
+    else
+      type_char("gg")
+    end
+  end, "first")
+  map("<BS>", backspace, "erase filter")
   map("<C-u>", function()
     if cancel_delete() then
       return
@@ -893,6 +1372,7 @@ function M.open(view)
     recompute()
     render()
   end, "clear filter")
+  map("<LeftMouse>", handle_mouse, "click")
 
   recompute()
   render()
@@ -900,8 +1380,6 @@ function M.open(view)
   vim.api.nvim_create_autocmd("BufLeave", {
     buffer = buf,
     callback = function()
-      -- A confirmation picker takes focus away on purpose; only a real leave
-      -- closes the browser.
       if not busy then
         finish(nil)
       end

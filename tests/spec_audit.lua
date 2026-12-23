@@ -49,7 +49,7 @@ return function(t)
       local lines = table.concat(browser:lines(), "\n")
       t.truthy(lines:find("Old", 1, true))
       t.eq(nil, lines:find("First", 1, true))
-      maps.q.callback()
+      browser:close()
     end)
 
     t.it("keeps the session browser open during inline delete confirmation", function()
