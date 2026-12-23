@@ -211,7 +211,7 @@ function M.agent_header(agent, state, icons)
     return agent .. " " .. icons.agent_unavailable .. " " .. M.truncate(reason, 22)
   end
   if state.refreshing and state.refreshing[agent] then
-    return agent .. " " .. icons.agent_refreshing
+    return agent .. " " .. icons.loading
   end
   local agent_state = state.agent_state and state.agent_state[agent]
   if agent_state and agent_state.error then

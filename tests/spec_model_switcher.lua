@@ -333,8 +333,9 @@ return function(t)
       t.truthy(ui and ui:is_open(), "the switcher did not open")
       local text = table.concat(ui:lines(), "\n")
       t.match("Search all models and agents%.%.%.", text)
-      t.match("↻", text)
-      t.match("⟳ Loading%.%.%.", text)
+      local ic = require("ade.ui.icons").get(true)
+      t.truthy(text:find(ic.refresh, 1, true), "refresh glyph missing")
+      t.truthy(text:find(ic.loading .. " Loading...", 1, true), "loading glyph missing")
       local cached = connection:requests_of("models.cached")
       local refresh = connection:requests_of("models.refresh")
       t.eq(1, #cached)
@@ -388,7 +389,8 @@ return function(t)
         local lines = ui:lines()
         local text = table.concat(lines, "\n")
         t.match("Recent", text)
-        t.match("✓ .-Alpha One", text)
+        local active = require("ade.ui.icons").get(true).active_mark
+        t.match(vim.pesc(active) .. " .-Alpha One", text)
         local recent_line, two_line, one_line
         for index, line in ipairs(lines) do
           if line:find("Recent", 1, true) and not recent_line then

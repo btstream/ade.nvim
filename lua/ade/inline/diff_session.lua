@@ -202,7 +202,7 @@ local function pane_winbar(pane, status)
   elseif pane == "proposal" then
     badge, badge_group, label = glyph("review_proposal"), "AdeReviewBadgeProposal", "proposal"
   else
-    badge, badge_group, label = glyph("review_result"), "AdeReviewBadgeResult", "result"
+    badge, badge_group, label = glyph("arrow"), "AdeReviewBadgeResult", "result"
   end
   local parts = {
     badge ~= "" and ("%#" .. badge_group .. "# " .. escape(badge) .. " %*") or "",

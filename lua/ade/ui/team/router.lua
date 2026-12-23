@@ -159,7 +159,7 @@ function Router:input_winbar(win)
   interrupt = interrupt and interrupt.interrupt or "<M-CR>"
   local entry = self:entry() or {}
   local parts = {
-    require("ade.ui.icons").glyph("team_send"),
+    require("ade.ui.icons").glyph("arrow"),
     tostring(self.target and self.target.participant or "?"),
   }
   local state = require("ade.ui.team.members").state_label(entry)

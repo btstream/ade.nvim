@@ -147,10 +147,11 @@ return function(t)
       local S = setup()
       local browser = open_browser(S)
       t.truthy(browser)
-      -- The active session in the right pane carries the check marker.
+      -- The active session in the right pane carries the configured active_mark glyph.
+      local active = require("ade.ui.icons").get(true).active_mark
       local marked = false
       for _, line in ipairs(browser_lines(browser)) do
-        if line:find("│ ✓ ", 1, true) then
+        if line:find("│ " .. active .. " ", 1, true) then
           marked = true
         end
       end

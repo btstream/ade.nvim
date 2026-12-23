@@ -196,12 +196,12 @@ local function add_row(b, row, opts, width, name_col)
   elseif section == "external" then
     float.add_chunk(
       line,
-      marker("agent_system"),
+      marker("dot_active"),
       executable(row.command) and "AdeAgentsInstalled" or "AdeAgentsMuted",
       18
     )
   else
-    float.add_chunk(line, marker("agent_missing"), "AdeAgentsMuted", 18)
+    float.add_chunk(line, marker("dot_idle"), "AdeAgentsMuted", 18)
   end
 
   local id_text = float.one_line(row.id)
@@ -242,7 +242,7 @@ local function add_row(b, row, opts, width, name_col)
     if row.status == "broken" then
       push_mid(" broken — press i to reinstall", "AdeAgentsError")
     elseif row.outdated then
-      push_mid(" " .. marker("agent_update") .. tostring(row.latest), "AdeAgentsUpdate")
+      push_mid(" " .. marker("arrow") .. tostring(row.latest), "AdeAgentsUpdate")
     end
   elseif section == "available" then
     push_mid(tostring(row.package or ""), "AdeAgentsMuted")

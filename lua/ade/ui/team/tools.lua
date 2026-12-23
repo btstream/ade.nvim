@@ -196,7 +196,7 @@ function M.describe(block)
     return {
       title = string.format(
         "%s %s %s%s",
-        require("ade.ui.icons").glyph("team_send"),
+        require("ade.ui.icons").glyph("arrow"),
         tostring(a.to),
         tostring(a.kind or "message"),
         task

@@ -58,7 +58,7 @@ function M.lines(groups, opts)
       local line = Text.new_line()
       line:add("  ")
       if current then
-        line:add(glyph("team_tree_current") .. " ", "AdeBold")
+        line:add(glyph("list_cursor") .. " ", "AdeBold")
       else
         line:add(glyph("team_tree_session") .. " ")
       end

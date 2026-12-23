@@ -1225,7 +1225,11 @@ return function(t)
       local expected_time = require("ade.ui.time").compact("2026-11-25T18:02:00Z")
       t.truthy(joined:find(expected_time, 1, true), "the row must show " .. expected_time)
       t.match("%(missing%)", joined)
-      t.truthy(joined:find("│ ✓ Fix the toolbar badge", 1, true), "the current session must carry the active mark")
+      local active = require("ade.ui.icons").get(true).active_mark
+      t.truthy(
+        joined:find("│ " .. active .. " Fix the toolbar badge", 1, true),
+        "the current session must carry the active mark"
+      )
       t.match("<C%-d> delete", joined)
       t.match("<C%-r> refresh", joined)
       t.match("Tab agent", joined)
@@ -1643,11 +1647,11 @@ return function(t)
       t.eq(dir_a, sent.agents[1].cwd, "the editor cwd is the listing cwd")
       t.eq("python3", sent.agents[1].command)
       t.truthy(sent.agents[1].env and sent.agents[1].env.PATH, "the child environment is complete")
-      local refresh_glyph = require("ade.ui.icons").get(false).agent_refreshing
+      local refresh_glyph = require("ade.ui.icons").get(false).loading
       local refreshing_text = table.concat(lines_of(buf), "\n")
       t.truthy(
         refreshing_text:find(refresh_glyph, 1, true)
-          or refreshing_text:find(require("ade.ui.icons").get(true).agent_refreshing, 1, true),
+          or refreshing_text:find(require("ade.ui.icons").get(true).loading, 1, true),
         "the rail must say the agent is refreshing"
       )
 

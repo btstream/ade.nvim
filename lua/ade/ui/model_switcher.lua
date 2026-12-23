@@ -149,8 +149,10 @@ function M.open(view)
     local function note(text, hl)
       entries[#entries + 1] = { type = "note", text = one_line(text), hl = hl or HL.description }
     end
+    local warn_glyph = icon_glyph(ic, overrides, "warning", nil, "󰀪")
+    local warn_prefix = warn_glyph ~= "" and (warn_glyph .. " ") or ""
     if type(state.view.status) == "string" and state.view.status ~= "" then
-      note("  ⚠ " .. model_text.error_text(state.view.status), HL.warn)
+      note("  " .. warn_prefix .. model_text.error_text(state.view.status), HL.warn)
     end
     local function add_model(agent, model, opts)
       opts = opts or {}
@@ -192,11 +194,11 @@ function M.open(view)
         end
       else
         if agent.refreshing or agent.loading then
-          local glyph = icon_glyph(ic, overrides, "loading", "agent_refreshing", "⟳")
+          local glyph = icon_glyph(ic, overrides, "loading", nil, "")
           note("  " .. glyph .. (glyph ~= "" and " " or "") .. "Loading...", HL.loading)
         end
         if type(agent.error) == "string" and agent.error ~= "" then
-          note("  ⚠ " .. model_text.error_text(agent.error), HL.warn)
+          note("  " .. warn_prefix .. model_text.error_text(agent.error), HL.warn)
         end
         local models = agent.models or {}
         if #models > 0 then
@@ -402,7 +404,7 @@ function M.open(view)
 
     -- Top search / filter bar.
     local top = new_line()
-    local refresh_text = icon_glyph(ic, overrides, "refresh", "agent_refreshing", "↻")
+    local refresh_text = icon_glyph(ic, overrides, "refresh", "loading", "↻")
     local cursor_col = 1
     if query == "" then
       add_chunk(top, " Search all models and agents...", HL.placeholder, 12)
@@ -448,6 +450,11 @@ function M.open(view)
       rail_start = math.max(1, math.min(rail_focus - math.floor(content_height / 2), #agents - content_height + 1))
     end
 
+    local active_glyph = icon_glyph(ic, overrides, "active_mark", nil, "󰄬")
+    local marker_w = math.max(2, active_glyph ~= "" and (dw(active_glyph) + 1) or 0)
+    local active_marker = active_glyph ~= "" and (active_glyph .. " ") or string.rep(" ", marker_w)
+    local blank_marker = string.rep(" ", marker_w)
+
     for slot = 1, content_height do
       local b = new_line()
       local agent = agents[rail_start + slot - 1]
@@ -455,10 +462,10 @@ function M.open(view)
       if agent then
         local selected_rail = agent.id == selected_agent
         local icon = icons.chat_agent_icon(ic, overrides, agent.id, agent.profile or agent.id)
-        local marker = agent.current and "✓ " or "  "
+        local marker = (agent.current and active_glyph ~= "") and active_marker or blank_marker
         local max_name = math.max(3, rail_width - dw(marker) - dw(icon) - (icon ~= "" and 1 or 0) - 1)
         add_chunk(rail, " ")
-        add_chunk(rail, marker, agent.current and HL.active_mark or nil, 18)
+        add_chunk(rail, marker, (agent.current and active_glyph ~= "") and HL.active_mark or nil, 18)
         if icon ~= "" then
           add_chunk(rail, icon .. " ", agent.available == false and HL.disabled or nil, 15)
         end
@@ -495,7 +502,7 @@ function M.open(view)
           local a, m = entry.agent, entry.model
           local active = a.id == state.view.current_agent and tostring(state.view.current_model) == tostring(m.id)
           local focused = entry.selectable_index == selected_pos
-          local marker = active and "✓ " or "  "
+          local marker = (active and active_glyph ~= "") and active_marker or blank_marker
           local icon_agent = entry.tag and icons.chat_agent_icon(ic, overrides, a.id, a.profile or a.id) or ""
           local agent_name = one_line(a.id)
           local base_prefix = " "
@@ -511,7 +518,7 @@ function M.open(view)
           local name_room = math.max(4, main_width - dw(base_prefix) - dw(desc_part) - 1)
           local name_text = truncate(one_line(m.name or tostring(m.id)), name_room)
           add_chunk(b, " ")
-          add_chunk(b, marker, active and HL.active_mark or nil, 18)
+          add_chunk(b, marker, (active and active_glyph ~= "") and HL.active_mark or nil, 18)
           if entry.tag then
             if icon_agent ~= "" then
               add_chunk(b, icon_agent .. " ", HL.tag, 15)

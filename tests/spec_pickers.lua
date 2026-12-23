@@ -322,6 +322,41 @@ return function(t)
       t.match("1 / 30", top_lines[1])
       t.match("Session 01", top_lines[4])
     end)
+
+    t.it("uses Nerd Font active_mark, delete_mark and warning glyphs and honours icon_overrides", function()
+      local icons = require("ade.ui.icons")
+      t.eq("󰄬", icons.nerd().active_mark)
+      t.eq("󰅖", icons.nerd().delete_mark)
+      t.eq("", icons.nerd().loading)
+      t.eq("v", icons.ascii().active_mark)
+      t.eq("x", icons.ascii().delete_mark)
+      -- Consolidated keys keep backward compatibility with legacy override names.
+      local aliased = icons.get(true, { check_circle = "◆", agent_refreshing = "R" })
+      t.eq("◆", aliased.active_mark)
+      t.eq("R", aliased.loading)
+      t.eq("❯", icons.glyph("list_cursor"))
+      t.eq("❯", icons.glyph("choice_cursor"))
+      t.eq("→", icons.glyph("arrow"))
+      t.eq("→", icons.glyph("team_send"))
+
+      local st = browser_state({
+        icon_overrides = {
+          active_mark = "★",
+          delete_mark = "⊗",
+          warning = "!",
+        },
+      })
+      local browser = internal.open(st)
+      t.cleanup(function()
+        pcall(vim.api.nvim_win_close, browser.win, true)
+      end)
+      local initial = table.concat(browser:lines(), "\n")
+      t.truthy(initial:find("│ ★ First", 1, true), "overridden active_mark must render on active session")
+      browser.delete_current()
+      local armed = table.concat(browser:lines(), "\n")
+      t.truthy(armed:find("│ ⊗ First", 1, true), "overridden delete_mark must render on target row")
+      t.truthy(armed:find('! Delete "First"?', 1, true), "overridden warning must render on inline confirm")
+    end)
   end)
 
   t.describe("shared picker highlight overrides", function()

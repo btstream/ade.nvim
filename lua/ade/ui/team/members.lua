@@ -7,8 +7,8 @@ local one_line = Text.one_line
 local M = {}
 
 local ICONS = {
-  working = "team_working",
-  idle = "team_idle",
+  working = "dot_active",
+  idle = "dot_idle",
   waiting_human = "team_waiting",
   exited = "team_exited",
 }
@@ -38,7 +38,7 @@ end
 ---@param entry table
 ---@return string
 function M.state_icon(entry)
-  local icon = glyph(ICONS[entry.state] or "team_idle")
+  local icon = glyph(ICONS[entry.state] or "dot_idle")
   if entry.paused and entry.state ~= "exited" then
     icon = glyph("team_paused")
   end

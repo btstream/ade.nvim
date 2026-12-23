@@ -138,7 +138,7 @@ local function build_session(source, opts)
       local title = string.format(
         "%s %s %s%s",
         tostring(message.from or "?"),
-        require("ade.ui.icons").glyph("team_send"),
+        require("ade.ui.icons").glyph("arrow"),
         tostring(message.kind or "message"),
         task and task ~= "_" and (" " .. task) or ""
       )
@@ -206,12 +206,12 @@ local function build_session(source, opts)
       local ended = timing and timing.ended_at or nil
       local label
       if bus and bus.from == "human" and opts.target then
-        label = string.format("human %s %s", require("ade.ui.icons").glyph("team_send"), tostring(opts.target))
+        label = string.format("human %s %s", require("ade.ui.icons").glyph("arrow"), tostring(opts.target))
       elseif bus then
         label = string.format(
           "%s %s %s%s",
           bus.from or "?",
-          require("ade.ui.icons").glyph("team_send"),
+          require("ade.ui.icons").glyph("arrow"),
           bus.kind or "message",
           bus.task and bus.task ~= "" and (" " .. bus.task) or ""
         )

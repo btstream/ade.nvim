@@ -330,7 +330,7 @@ function M.open(view)
         badge = icon_set.agent_unavailable or "–"
         badge_hl = FHL.disabled
       elseif is_refreshing then
-        badge = icon_set.agent_refreshing or "⟳"
+        badge = icon_set.loading or "⟳"
         badge_hl = FHL.loading
       elseif has_err then
         badge = icon_set.agent_error or "✗"
@@ -348,9 +348,13 @@ function M.open(view)
       end
 
       local glyph = icons.chat_agent_icon(icon_set, state.icon_overrides, agent, agent)
+      local active_glyph = icon_set.active_mark or ""
+      local prefix_w = math.max(2, active_glyph ~= "" and (dw(active_glyph) + 1) or 0)
+      local prefix = (is_current and active_glyph ~= "") and pad_right(active_glyph .. " ", prefix_w)
+        or string.rep(" ", prefix_w)
       push_rail_item({
-        prefix = is_current and "✓ " or "  ",
-        prefix_hl = is_current and HL.current or nil,
+        prefix = prefix,
+        prefix_hl = (is_current and active_glyph ~= "") and HL.current or nil,
         icon = glyph,
         label = agent,
         badge = badge,
@@ -395,13 +399,20 @@ function M.open(view)
 
     local b = float.new_line()
 
-    -- Leading marker (2 cols).
-    if deleting then
-      float.add_chunk(b, "✗ ", "DiagnosticError", 22)
-    elseif current then
-      float.add_chunk(b, "✓ ", HL.current, 20)
+    -- Leading marker (column-aligned even when overridden or disabled).
+    local active_glyph = icon_set.active_mark or ""
+    local delete_glyph = icon_set.delete_mark or ""
+    local marker_w = math.max(
+      2,
+      active_glyph ~= "" and (dw(active_glyph) + 1) or 0,
+      delete_glyph ~= "" and (dw(delete_glyph) + 1) or 0
+    )
+    if deleting and delete_glyph ~= "" then
+      float.add_chunk(b, pad_right(delete_glyph .. " ", marker_w), "DiagnosticError", 22)
+    elseif current and active_glyph ~= "" then
+      float.add_chunk(b, pad_right(active_glyph .. " ", marker_w), HL.current, 20)
     else
-      float.add_chunk(b, "  ")
+      float.add_chunk(b, string.rep(" ", marker_w))
     end
 
     -- Compact agent tag when mixing multiple agents (`all` scope without agent filter).
@@ -544,13 +555,15 @@ function M.open(view)
     elseif state.current_agent then
       inspected_agents = { state.current_agent }
     end
+    local warn_glyph = icon_set.warning or ""
+    local warn_prefix = warn_glyph ~= "" and (warn_glyph .. " ") or ""
     for _, agent in ipairs(inspected_agents) do
       local unavail = state.unavailable and state.unavailable[agent]
       local astate = state.agent_state and state.agent_state[agent]
       if type(unavail) == "string" and unavail ~= "" then
-        push_note("  ⚠ " .. agent .. ": " .. unavail, FHL.warn)
+        push_note("  " .. warn_prefix .. agent .. ": " .. unavail, FHL.warn)
       elseif astate and astate.error then
-        push_note("  ⚠ " .. agent .. ": " .. model.error_text(astate.error), FHL.warn)
+        push_note("  " .. warn_prefix .. agent .. ": " .. model.error_text(astate.error), FHL.warn)
       end
     end
 
@@ -651,7 +664,7 @@ function M.open(view)
     local builders = {}
     click_regions = {}
     local top = float.new_line()
-    local refresh_glyph = icons.glyph("refresh", "↻")
+    local refresh_glyph = icon_set.refresh or icons.glyph("refresh", "↻")
     local counter_text = ""
     if #selectable_items > 0 and (#display_items > body_rows or #selectable_items > 1) then
       counter_text = string.format("%d / %d", selected_idx, #selectable_items)
@@ -802,7 +815,7 @@ function M.open(view)
     local foot = float.new_line()
     if pending_delete then
       local right_text = "y/<CR> confirm  n/Esc cancel "
-      local prefix = " ⚠ Delete "
+      local prefix = " " .. warn_prefix .. "Delete "
       local suffix = "?"
       local label_room = math.max(6, width - dw(prefix) - dw(suffix) - dw(right_text) - 4)
       local quoted = '"' .. trunc(pending_delete.label or "", label_room) .. '"'

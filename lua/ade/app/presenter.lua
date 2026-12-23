@@ -65,7 +65,7 @@ function M.open_running_agents(state)
   return require("ade.ui.running_agents").open(state)
 end
 
----Icons for the given mode, e.g. `check_circle`.
+---Icons for the given mode, e.g. `active_mark`.
 ---@param enabled boolean|nil
 function M.icons(enabled)
   return require("ade.ui.icons").get(enabled)

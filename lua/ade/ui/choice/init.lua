@@ -55,7 +55,7 @@ local function choice_glyphs()
   return {
     question = "󰭹",
     bar = "▎",
-    cursor = Icons.glyph("choice_cursor") or "▸",
+    cursor = Icons.glyph("list_cursor") or "❯",
     radio_on = "●",
     radio_off = "○",
     check_on = Icons.glyph("choice_checked") or "☑",

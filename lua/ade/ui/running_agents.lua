@@ -54,13 +54,13 @@ end
 
 local function status_icon(ic, status)
   if status == "running" then
-    return icons.glyph("team_working", "●")
+    return icons.glyph("dot_active", "●")
   elseif status == "waiting" then
     return icons.glyph("team_waiting", "?")
   elseif status == "stopping" then
     return ic.status_cancelling or icons.glyph("team_exited", "✕")
   end
-  return icons.glyph("team_idle", "○")
+  return icons.glyph("dot_idle", "○")
 end
 
 local function status_hl(status)

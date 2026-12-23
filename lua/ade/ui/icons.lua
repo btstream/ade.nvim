@@ -1,56 +1,70 @@
 -- Icon set. Nerd Font glyphs by default, with an ASCII fallback.
 --
 -- Nerd Font is assumed unless `ui.icons = false`. Every glyph below lives in
--- the Nerd Fonts Nerd Fonts-patched range, so no extra plugin is required.
+-- the Nerd Fonts-patched range, so no extra plugin is required.
 local M = {}
 
--- These surfaces already used Unicode even with the ASCII icon set. Keep
--- their existing defaults while making the glyphs individually replaceable.
+-- Structural Unicode glyphs used regardless of `ui.icons`, individually
+-- replaceable through `ui.icon_overrides`.
 local glyphs = {
+  -- Shared semantic glyphs
+  dot_active = "●",
+  dot_idle = "○",
+  arrow = "→",
+  list_cursor = "❯",
+  refresh = "↻",
+  loading = "⟳",
+  -- Agent manager & review glyphs
   agent_error = "✗",
   agent_installed = "✓",
-  agent_refreshing = "⟳",
   agent_unavailable = "–",
-  agent_system = "●",
-  agent_missing = "○",
-  agent_update = "→",
   agent_warning = "⚠",
-  team_working = "●",
-  team_idle = "○",
+  review_accepted = "✓",
+  review_rejected = "✗",
+  review_pending = "▎",
+  review_original = "A",
+  review_proposal = "B",
+  -- Team dashboard glyphs
   team_waiting = "?",
   team_exited = "✕",
   team_paused = "⏸",
   team_mail = "✉",
   team_activity = "↳",
-  team_send = "→",
   team_leader = "★",
   team_worker = "◆",
   team_pending = "◇",
-  team_approval = "⚑",
-  choice_checked = "☒",
-  choice_unchecked = "☐",
-  choice_cursor = "❯",
-  review_accepted = "✓",
-  review_rejected = "✗",
-  review_pending = "▎",
-  review_result = "→",
-  turn_dot = "●",
-  history_load = "↑",
   team_collapse = "▾",
   team_hint_left = "‹",
   team_hint_right = "›",
-  choice_text_checked = "[x]",
-  choice_text_unchecked = "[ ]",
-  team_question = "?",
   team_tree_project = "▸",
   team_tree_session = "·",
-  team_tree_current = "❯",
-  review_original = "A",
-  review_proposal = "B",
-  tool_caret = "›",
-  refresh = "↻",
-  loading = "⟳",
+  -- Choice & form glyphs
+  choice_checked = "☒",
+  choice_unchecked = "☐",
+  choice_text_checked = "[x]",
+  choice_text_unchecked = "[ ]",
+  -- Transcript glyphs
+  turn_dot = "●",
+  history_load = "↑",
 }
+
+-- Backward-compatible aliases so existing `ui.icon_overrides` configs using
+-- pre-consolidation names continue to take effect.
+local LEGACY_ALIASES = {
+  active_mark = { "check_circle" },
+  loading = { "agent_refreshing" },
+  list_cursor = { "choice_cursor", "team_tree_current" },
+  arrow = { "agent_update", "team_send", "review_result" },
+  dot_active = { "agent_system", "team_working" },
+  dot_idle = { "agent_missing", "team_idle" },
+}
+
+local CANONICAL_KEY = {}
+for canonical, aliases in pairs(LEGACY_ALIASES) do
+  for _, alias in ipairs(aliases) do
+    CANONICAL_KEY[alias] = canonical
+  end
+end
 
 local spinner = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
 local spinner_ascii = { "|", "/", "-", "\\" }
@@ -60,20 +74,41 @@ local function configured()
   return cfg and cfg.ui.icon_overrides
 end
 
-function M.override(overrides, key)
-  overrides = overrides or configured()
-  if type(overrides) == "table" then
+local function lookup_override(overrides, key)
+  if type(overrides) ~= "table" then
+    return nil
+  end
+  if overrides[key] ~= nil then
     return overrides[key]
   end
+  local aliases = LEGACY_ALIASES[key]
+  if aliases then
+    for _, alias in ipairs(aliases) do
+      if overrides[alias] ~= nil then
+        return overrides[alias]
+      end
+    end
+  end
+  local canonical = CANONICAL_KEY[key]
+  if canonical and overrides[canonical] ~= nil then
+    return overrides[canonical]
+  end
+  return nil
+end
+
+function M.override(overrides, key)
+  overrides = overrides or configured()
+  return lookup_override(overrides, key)
 end
 
 function M.glyph(key, fallback)
   local overrides = configured()
-  local value = overrides and overrides[key]
+  local value = lookup_override(overrides, key)
   if value == false then
     return ""
   end
-  return value or fallback or glyphs[key]
+  local canonical = CANONICAL_KEY[key] or key
+  return value or fallback or glyphs[canonical]
 end
 
 function M.frames(use_icons, overrides)
@@ -88,7 +123,6 @@ end
 ---@return table<string, string>
 function M.nerd()
   return {
-    tool = "󰒓", -- cog
     tool_ok = "󰄬", -- check
     tool_fail = "󰅖", -- close
     tool_run = "󰝱", -- loading
@@ -104,46 +138,34 @@ function M.nerd()
     thought = "󰟷", -- brain
     plan = "󰉹", -- format-list
     notice = "󰋼", -- information
-    compaction = "󰏘", -- compress
     child = "󱍔", -- subdirectory
     more = "󰇘", -- dots-horizontal
     chevron_down = "󰅀", -- chevron-down
     chevron_right = "󰅂", -- chevron-right
     arrow_down = "󰁅", -- arrow-down
-    trash = "󰩹", -- trash
-    session = "󰈔", -- message-text
-    model = "󰍣", -- chip
-    mode = "󰣢", -- tune
-    file = "󰈔", -- file
-    error = "󰅙", -- alert-circle
     warning = "󰀪", -- alert
-    check_circle = "󰗠", -- check-circle
-    spinner = "󰝱", -- loading
-    ellipsis = "󰇘", -- dots-horizontal
-    cursor = "󰜠", -- cursor-default
-    close = "󰅖", -- close
     plus = "󰐕", -- plus
     history = "󰋚", -- history
-    arrow_right = "󰁔", -- arrow-right
     -- Toolbar: mode and status are shown as glyphs rather than words.
-    mode_plan = "P", -- format-list-bulleted (same family as `plan`)
-    mode_build = "B", -- cog
+    mode_plan = "P",
+    mode_build = "B",
     -- Claude's defaults are independent of the generic mode icons.
-    mode_claude_default = "D", -- account
-    mode_claude_accept_edits = "E", -- pencil
-    mode_claude_plan = "P", -- format-list
-    mode_claude_auto = "A", -- robot
-    mode_claude_bypass_permissions = "!", -- alert
+    mode_claude_default = "D",
+    mode_claude_accept_edits = "E",
+    mode_claude_plan = "P",
+    mode_claude_auto = "A",
+    mode_claude_bypass_permissions = "!",
     status_idle = "󰝦", -- circle-outline
     status_waiting = "󰀪", -- alert
     status_cancelling = "󰅖", -- close
-    -- Session manager header: the extra states it shows per agent.
+    -- Popup & session browser states (overridable via `ui.icon_overrides`).
+    active_mark = "󰄬", -- check
+    delete_mark = "󰅖", -- close
     agent_installed = "✓",
     agent_error = "",
-    agent_refreshing = "", -- refresh
     agent_unavailable = "–", -- en dash
     refresh = "󰑐",
-    loading = "⟳",
+    loading = "", -- refresh/loading
   }
 end
 
@@ -151,7 +173,6 @@ end
 ---@return table<string, string>
 function M.ascii()
   return {
-    tool = "*",
     tool_ok = "v",
     tool_fail = "x",
     tool_run = "o",
@@ -167,27 +188,14 @@ function M.ascii()
     thought = "+",
     plan = "*",
     notice = "!",
-    compaction = "=",
     child = ">",
     more = "...",
     chevron_down = "v",
     chevron_right = ">",
     arrow_down = "v",
-    trash = "x",
-    session = "=",
-    model = "M",
-    mode = "T",
-    file = "f",
-    error = "E",
     warning = "W",
-    check_circle = "v",
-    spinner = "*",
-    ellipsis = "...",
-    cursor = ">",
-    close = "x",
     plus = "+",
     history = "H",
-    arrow_right = ">",
     -- Toolbar fallbacks: short letters, since ASCII has no glyphs for these.
     mode_plan = "P",
     mode_build = "B",
@@ -199,18 +207,19 @@ function M.ascii()
     status_idle = "o",
     status_waiting = "!",
     status_cancelling = "x",
+    active_mark = "v",
+    delete_mark = "x",
     agent_installed = "v",
     agent_error = "x",
-    agent_refreshing = "~",
     agent_unavailable = "-",
     refresh = "↻",
-    loading = "⟳",
+    loading = "~",
   }
 end
 
 -- The sets are immutable from the callers' point of view (they only read), so
 -- build each one once. `get()` runs on every winbar redraw, where allocating a
--- fresh 30-key table each time is pure churn.
+-- fresh table each time is pure churn.
 local nerd_set = nil
 local ascii_set = nil
 local resolved = setmetatable({}, { __mode = "k" })
@@ -236,7 +245,7 @@ function M.get(use_icons, overrides)
   if not cache[base] then
     local set = {}
     for key, default in pairs(base) do
-      local value = overrides[key]
+      local value = lookup_override(overrides, key)
       set[key] = value == false and "" or (value or default)
     end
     cache[base] = set

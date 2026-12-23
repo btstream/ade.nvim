@@ -895,6 +895,9 @@ cost、status、queue。比如： >lua
         },
         icon_overrides = {
           status_idle = "○",
+          active_mark = "󰄬",
+          delete_mark = "󰅖",
+          warning = "󰀪",
           modes = { claude = { acceptEdits = "E", plan = "P" } },
         },
       },

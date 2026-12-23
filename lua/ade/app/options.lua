@@ -320,7 +320,7 @@ function Options:pick_control(control, title, client, generation, session)
   local groups, order, ungrouped = {}, {}, {}
   local by_value = {}
   for _, entry in ipairs(control.options or {}) do
-    local marked = entry.value == control.current and ic.check_circle or ic.tool_pending
+    local marked = entry.value == control.current and ic.active_mark or ic.tool_pending
     local name = entry.name or tostring(entry.value)
     local mode_icon
     if session.controls and control == session.controls.mode then
