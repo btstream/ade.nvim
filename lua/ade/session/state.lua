@@ -199,6 +199,7 @@ function M.new(id, cwd, limits)
     pending_handoff = nil,
     active_turn_handoff = nil,
     suppress_user_echo = nil,
+    expanded_work_groups = {},
     agents_used = {},
     turn_agent = nil,
     turn_model = nil,
@@ -276,6 +277,33 @@ function Session:toggle(block)
   -- card that was deliberately closed.
   block.toggled = true
   self:update(block, { expanded = not block.expanded }, false)
+end
+
+---Toggle an expanded Work Summary group. The group id is stable across renders
+---because it derives from the first block id.
+---@param group_id string
+function Session:toggle_work_group(group_id)
+  if type(group_id) ~= "string" or group_id == "" then
+    return
+  end
+  self.expanded_work_groups = self.expanded_work_groups or {}
+  if self.expanded_work_groups[group_id] == true then
+    self.expanded_work_groups[group_id] = nil
+  else
+    self.expanded_work_groups[group_id] = true
+  end
+  self.version = self.version + 1
+  local block_id = group_id:match("^work:(.+)$")
+  local index = 1
+  if block_id then
+    for i, block in ipairs(self.blocks or {}) do
+      if block.id == block_id then
+        index = i
+        break
+      end
+    end
+  end
+  self.changes[(self.version - 1) % 256 + 1] = { version = self.version, index = index }
 end
 
 ---Close a streaming thought. A finished thought defaults to collapsed; the

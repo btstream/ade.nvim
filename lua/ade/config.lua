@@ -291,6 +291,15 @@ M.defaults = {
       expand_while_streaming = true,
       collapse_on_finish = true,
     },
+    -- Collapsible summary for a contiguous run of thoughts/tools before an
+    -- agent reply. Press <CR> on the summary to expand the run.
+    work_summary = {
+      enabled = true,
+      trigger = "on_reply", -- "on_reply" | "on_turn_end"
+      include_thoughts = true,
+      include_plan = false,
+      show_chevron = false,
+    },
     follow_output = true,
     wrap = true,
     -- Number of recent user messages the composer can recall. 0 disables it.
@@ -1202,6 +1211,16 @@ function M.validate(cfg, raw)
   if type(cfg.ui.thoughts.collapse_on_finish) ~= "boolean" then
     fail("ui.thoughts.collapse_on_finish must be a boolean")
   end
+  local work_summary = cfg.ui.work_summary
+  if type(work_summary) ~= "table" then
+    fail("ui.work_summary must be a table")
+  end
+  for _, key in ipairs({ "enabled", "include_thoughts", "include_plan", "show_chevron" }) do
+    if type(work_summary[key]) ~= "boolean" then
+      fail("ui.work_summary." .. key .. " must be a boolean")
+    end
+  end
+  check_enum(work_summary.trigger, { "on_reply", "on_turn_end" }, "ui.work_summary.trigger")
 
   check_number(cfg.layout.min_width, 1, 10000, "layout.min_width")
   check_number(cfg.layout.max_width, 1, 10000, "layout.max_width")

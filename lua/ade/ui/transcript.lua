@@ -5,6 +5,7 @@
 local blocks = require("ade.ui.blocks")
 local session_state = require("ade.session.state")
 local metrics = require("ade.ui.render_metrics")
+local work_summary = require("ade.ui.work_summary")
 
 local M = {}
 
@@ -138,6 +139,63 @@ local function append_separator(lines, meta, ctx, form, turn)
   end
 end
 
+---Work Summary configuration for this view.
+---@param view table
+---@return table
+local function work_config(view)
+  local ui = type(view.config) == "table" and view.config.ui or nil
+  return type(ui) == "table" and type(ui.work_summary) == "table" and ui.work_summary or {}
+end
+
+---Work groups currently eligible for/rendering as summary rows.
+---@param session AdeSessionState
+---@param view table
+---@return table[]
+local function analyze_work(session, view)
+  return work_summary.analyze(session.blocks or {}, {
+    work_summary = work_config(view),
+    expanded_work_groups = session.expanded_work_groups or {},
+    show_thoughts = view.show_thoughts == true,
+    status = session.status,
+  })
+end
+
+---Header lines and expansion state for one WorkRun.
+---@param group table
+---@param session AdeSessionState
+---@param ctx table
+---@param view table
+---@return AdeRenderedLine[] lines
+---@return boolean expanded
+local function work_header(group, session, ctx, view)
+  local run_blocks = {}
+  for index = group.start_idx, group.end_idx do
+    run_blocks[#run_blocks + 1] = session.blocks[index]
+  end
+  local summary = work_summary.summarize(run_blocks)
+  local expanded = group.expanded == true
+  return work_summary.render_header(summary, ctx, expanded, work_config(view)), expanded
+end
+
+---@param group table
+---@param expanded boolean
+---@param line AdeRenderedLine
+---@param first boolean
+---@return table
+local function work_meta(group, expanded, line, first)
+  if first then
+    return {
+      kind = "work_summary",
+      group_id = group.id,
+      block_id = group.first_id,
+      expanded = expanded,
+      segments = line.segments,
+      bg = line.bg,
+    }
+  end
+  return { kind = "work_summary_spacer", group_id = group.id }
+end
+
 ---Render the whole transcript.
 ---@param session AdeSessionState
 ---@param view table {icons, width, show_thoughts, thoughts, config, cache}
@@ -146,7 +204,7 @@ end
 function M.full(session, view, opts)
   local ctx = context(session, view)
   ctx.checkpoint = opts.checkpoint
-  local cache = opts.force and {} or view.cache
+  local cache = opts.force and {} or view.cache or {}
   local lines, meta = {}, {}
   if session.trimmed then
     lines[1] = TRIMMED_HINT
@@ -164,6 +222,16 @@ function M.full(session, view, opts)
 
   local row_starts, turn_counts, render_order = {}, {}, {}
   local first, last = opts.first or 1, opts.last or #session.blocks
+  local all_groups = analyze_work(session, view)
+  local groups_by_start = {}
+  for _, group in ipairs(all_groups) do
+    groups_by_start[group.start_idx] = group
+    -- A page boundary must never land inside a WorkRun: snap back to the run's
+    -- first block so the summary line and its children stay together.
+    if group.start_idx < first and first <= group.end_idx then
+      first = group.start_idx
+    end
+  end
   for i = 1, first - 1 do
     if session.blocks[i].kind == "user" then
       turn = turn + 1
@@ -177,20 +245,8 @@ function M.full(session, view, opts)
     lines[#lines + 1] = "（" .. view.page.continuation .. "）"
     meta[#lines + 1] = { kind = "notice", segments = { { s = 0, e = -1, group = "AdeMuted" } } }
   end
-  for index = first, last do
-    local block = session.blocks[index]
-    row_starts[index], turn_counts[index], render_order[index] = #lines + 1, turn, block.id
-    seen[block.id] = true
-    -- The divider belongs to the transcript, not to any block: it is inserted
-    -- between two turns rather than appended to one of them, so it never shows
-    -- up as a block the cursor can land on.
-    if block.kind == "user" then
-      turn = turn + 1
-      if show_separator and turn > 1 then
-        append_separator(lines, meta, ctx, separator.form, turn)
-      end
-    end
-    -- Join buffered stream chunks before measuring the signature.
+
+  local function render_cached(block)
     session_state.block_text(block)
     local sig = block_signature(block)
     local entry = cache[block.id]
@@ -215,6 +271,10 @@ function M.full(session, view, opts)
       end
     end
     new_cache[block.id] = entry
+    return entry
+  end
+
+  local function append_entry(block, entry)
     starts[block.id] = #lines + 1
     for _, line in ipairs(entry.lines) do
       lines[#lines + 1] = line.text or ""
@@ -229,8 +289,60 @@ function M.full(session, view, opts)
         decorations = line.decorations,
       }
     end
-    if opts.checkpoint and index < last then
-      opts.checkpoint()
+  end
+
+  local index = first
+  while index <= last do
+    local group = groups_by_start[index]
+    if group and group.start_idx == index and group.end_idx <= last then
+      local header_row = #lines + 1
+      for idx = group.start_idx, group.end_idx do
+        local block = session.blocks[idx]
+        row_starts[idx], turn_counts[idx], render_order[idx] = header_row, turn, block.id
+      end
+      starts[group.id] = header_row
+      local header_lines, expanded = work_header(group, session, ctx, view)
+      for line_index, line in ipairs(header_lines) do
+        lines[#lines + 1] = line.text or ""
+        meta[#meta + 1] = work_meta(group, expanded, line, line_index == 1)
+      end
+      if expanded then
+        for idx = group.start_idx, group.end_idx do
+          local block = session.blocks[idx]
+          seen[block.id] = true
+          local row = #lines + 1
+          if idx ~= group.start_idx then
+            row_starts[idx] = row
+          end
+          local entry = render_cached(block)
+          append_entry(block, entry)
+          if opts.checkpoint and idx < last then
+            opts.checkpoint()
+          end
+        end
+      elseif opts.checkpoint and group.end_idx < last then
+        opts.checkpoint()
+      end
+      index = group.end_idx + 1
+    else
+      local block = session.blocks[index]
+      row_starts[index], turn_counts[index], render_order[index] = #lines + 1, turn, block.id
+      seen[block.id] = true
+      -- The divider belongs to the transcript, not to any block: it is inserted
+      -- between two turns rather than appended to one of them, so it never shows
+      -- up as a block the cursor can land on.
+      if block.kind == "user" then
+        turn = turn + 1
+        if show_separator and turn > 1 then
+          append_separator(lines, meta, ctx, separator.form, turn)
+        end
+      end
+      local entry = render_cached(block)
+      append_entry(block, entry)
+      if opts.checkpoint and index < last then
+        opts.checkpoint()
+      end
+      index = index + 1
     end
   end
 
@@ -269,8 +381,22 @@ end
 ---@return table layout
 function M.dirty(session, view, first_block)
   local ctx = context(session, view)
+  local all_groups = analyze_work(session, view)
+  local groups_by_start = {}
+  for _, group in ipairs(all_groups) do
+    groups_by_start[group.start_idx] = group
+  end
+  -- When a new agent block arrives immediately after a work run (or when an
+  -- expanded group changes), rewind to the run start so the suffix collapses
+  -- exactly as a full render would.
+  for _, group in ipairs(all_groups) do
+    if group.start_idx < first_block and first_block <= group.end_idx + 1 then
+      first_block = group.start_idx
+      break
+    end
+  end
   local offset = first_block == 1 and 0 or ((view.row_starts[first_block] or (#view.lines_cache + 1)) - 1)
-  local lines, meta, present = {}, {}, {}
+  local lines, meta, present, present_groups = {}, {}, {}, {}
   local turn = first_block == 1 and 0 or (view.turn_counts[first_block] or view.render_turns or 0)
   if first_block == 1 and session.trimmed then
     lines[1] = TRIMMED_HINT
@@ -282,16 +408,8 @@ function M.dirty(session, view, first_block)
   for i = first_block, #view.render_order do
     removed[#removed + 1] = view.render_order[i]
   end
-  for i = first_block, #session.blocks do
-    local block = session.blocks[i]
-    present[block.id] = true
-    view.row_starts[i], view.turn_counts[i], view.render_order[i] = offset + #lines + 1, turn, block.id
-    if block.kind == "user" then
-      turn = turn + 1
-      if separator.form ~= "off" and turn > 1 then
-        append_separator(lines, meta, ctx, separator.form, turn)
-      end
-    end
+
+  local function render_dirty_block(block)
     local entry = view.cache[block.id]
     if not entry or entry.block ~= block or entry.revision ~= block._revision then
       local render_start = metrics.start(view)
@@ -302,6 +420,10 @@ function M.dirty(session, view, first_block)
       end
       view.cache[block.id] = entry
     end
+    return entry
+  end
+
+  local function append_entry(block, entry)
     view.line_starts[block.id] = offset + #lines + 1
     for _, line in ipairs(entry.lines) do
       lines[#lines + 1] = (line.text or ""):gsub("[\r\n]", " ")
@@ -317,9 +439,58 @@ function M.dirty(session, view, first_block)
       }
     end
   end
+
+  local index = first_block
+  while index <= #session.blocks do
+    local group = groups_by_start[index]
+    if group and group.start_idx == index then
+      local header_row = offset + #lines + 1
+      view.line_starts[group.id] = header_row
+      present_groups[group.id] = true
+      for idx = group.start_idx, group.end_idx do
+        local block = session.blocks[idx]
+        view.row_starts[idx], view.turn_counts[idx], view.render_order[idx] = header_row, turn, block.id
+      end
+      local header_lines, expanded = work_header(group, session, ctx, view)
+      for line_index, line in ipairs(header_lines) do
+        lines[#lines + 1] = line.text or ""
+        meta[#meta + 1] = work_meta(group, expanded, line, line_index == 1)
+      end
+      if expanded then
+        for idx = group.start_idx, group.end_idx do
+          local block = session.blocks[idx]
+          local row = offset + #lines + 1
+          if idx ~= group.start_idx then
+            view.row_starts[idx] = row
+          end
+          present[block.id] = true
+          local entry = render_dirty_block(block)
+          append_entry(block, entry)
+        end
+      end
+      index = group.end_idx + 1
+    else
+      local block = session.blocks[index]
+      present[block.id] = true
+      view.row_starts[index], view.turn_counts[index], view.render_order[index] = offset + #lines + 1, turn, block.id
+      if block.kind == "user" then
+        turn = turn + 1
+        if separator.form ~= "off" and turn > 1 then
+          append_separator(lines, meta, ctx, separator.form, turn)
+        end
+      end
+      local entry = render_dirty_block(block)
+      append_entry(block, entry)
+      index = index + 1
+    end
+  end
   for _, id in ipairs(removed) do
     if not present[id] then
       view.cache[id], view.line_starts[id] = nil, nil
+    end
+    local group_id = "work:" .. tostring(id)
+    if not present_groups[group_id] then
+      view.line_starts[group_id] = nil
     end
   end
   for i = #view.render_order, #session.blocks + 1, -1 do
