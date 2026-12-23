@@ -181,6 +181,8 @@ M.groups = {
   AdeToolSuccess = { link = "DiagnosticOk" },
   AdeToolError = { link = "DiagnosticError" },
   AdeToolCancelled = { link = "Comment" },
+  AdeWorkSummaryMuted = { link = "AdeMuted" },
+  AdeWorkSummaryCount = { link = "Normal" },
 
   -- Content shares the treesitter captures used by a Markdown buffer, except
   -- inline code: `@markup.raw` is a warm accent there, which reads as emphasis

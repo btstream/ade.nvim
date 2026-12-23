@@ -255,6 +255,13 @@ picker、会话浏览器等自绘浮窗内部的按键不在 keymaps 管辖范�
           expand_while_streaming = true,
           collapse_on_finish = true,
         },
+        work_summary = {
+          enabled = true,
+          trigger = "on_reply", -- "on_reply" | "on_turn_end"
+          include_thoughts = true,
+          include_plan = false,
+          show_chevron = false,
+        },
         picker = "vim",       -- "vim" | "internal"
         session_picker = "snacks", -- "snacks" | "internal"
         recent_models = 5,    -- 模型选择器顶部 Recent 展示数量，0 关闭
@@ -740,6 +747,14 @@ spill_bytes 默认 64 MiB，是完整 JSON 行异步落盘的工作集目标；�
 暂停跟随不暂停消息接收或 buffer 追加；自动折叠、重排和其它窗口的滚动不会触发恢复跟随。
 手动 <Tab> 优先。ui.thoughts.expand_while_streaming / collapse_on_finish
 可关闭对应行为。
+
+工作摘要（ui.work_summary）会在 Agent 回复前把连续的思考/工具调用折叠成一行
+紧凑摘要（如 `Ran 7 commands · Read 1 file, 4 searches`）；展开后内部卡片仍可
+单独操作。摘要行上按 <CR> 展开/折叠并保持光标在摘要行。等待用户、进行中的
+工具/思考、已展开分组、ui.show_thoughts=true 以及边界块不会被折叠隐藏。
+ui.work_summary.trigger 支持 "on_reply"（默认）与 "on_turn_end"；
+include_plan 默认 false 保持计划可见。摘要使用 AdeWorkSummaryMuted（链接
+AdeMuted）与 AdeWorkSummaryCount（链接 Normal），失败计数使用 AdeToolError。
 
 权限选择器按 Esc 或 q 关闭视为拒绝；若 Agent 没有提供 reject 选项，则返回
 cancelled。

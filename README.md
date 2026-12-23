@@ -1251,6 +1251,13 @@ require("ade").setup({
       expand_while_streaming = true, -- 思考进行中实时展开
       collapse_on_finish = true,     -- 思考结束后自动折叠
     },
+    work_summary = {
+      enabled = true,                -- 将 agent 回复前连续的工具/思考折叠成摘要行
+      trigger = "on_reply",          -- "on_reply" | "on_turn_end"
+      include_thoughts = true,       -- 思考块参与工作摘要
+      include_plan = false,          -- 计划块默认保持可见，不并入摘要
+      show_chevron = false,          -- 折叠态是否显示展开箭头
+    },
     follow_output = true,
     wrap = true,
     picker = "vim",       -- "vim" = vim.ui.select（推荐）| "internal" = 内置浮窗
@@ -1869,6 +1876,28 @@ require("ade").setup({ layout = { backend = "native" } }, { discard_queued = tru
 
 ```lua
 ui = { thoughts = { expand_while_streaming = false, collapse_on_finish = false } }
+```
+
+### 工作摘要（Work Summary）
+
+Agent 回复前连续出现的思考与工具调用会自动折叠成一行紧凑摘要，例如
+`Ran 7 commands · Read 1 file, 4 searches`，展开后仍可逐个操作内部工具/思考卡片。
+在摘要行上按 `<CR>` 展开或再次折叠，按下时保持光标停在摘要行。等待权限/回答、
+仍在执行中的工具/思考、已展开的分组或 `ui.show_thoughts = true` 时不会折叠隐藏；
+`user`、`agent`、`plan`（默认）、错误与分隔块也不会被并入。摘要复用两种高亮组：
+`AdeWorkSummaryMuted`（链接 `AdeMuted`）与 `AdeWorkSummaryCount`（链接 `Normal`），
+失败计数使用 `AdeToolError`。
+
+```lua
+ui = {
+  work_summary = {
+    enabled = true,
+    trigger = "on_reply", -- 或 "on_turn_end"
+    include_thoughts = true,
+    include_plan = false,
+    show_chevron = false,
+  },
+}
 ```
 
 ### 中断与恢复

@@ -141,9 +141,20 @@ function M.clamp_tail(chat)
   end)
 end
 
+local function anchor_id(entry)
+  if not entry then
+    return nil
+  end
+  if entry.kind == "work_summary" and entry.group_id then
+    return entry.group_id
+  end
+  return entry.block_id
+end
+
 local function anchor(chat, row)
   local entry = chat.meta[row]
-  if entry and entry.block_id then
+  local id = anchor_id(entry)
+  if id then
     local within = 0
     if entry.source then
       local previous = row - 1
@@ -156,18 +167,19 @@ local function anchor(chat, row)
       end
     end
     return {
-      id = entry.block_id,
+      id = id,
       source = entry.source,
       within = within,
-      offset = row - chat.line_starts[entry.block_id],
+      offset = row - chat.line_starts[id],
       row = row,
     }
   end
   -- Turn separators are not blocks: anchor them relative to the next block.
   for i = row + 1, #chat.meta do
     entry = chat.meta[i]
-    if entry and entry.block_id then
-      return { id = entry.block_id, offset = row - chat.line_starts[entry.block_id], row = row }
+    id = anchor_id(entry)
+    if id then
+      return { id = id, offset = row - chat.line_starts[id], row = row }
     end
   end
   return { row = row }
