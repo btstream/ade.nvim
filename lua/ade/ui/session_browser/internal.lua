@@ -8,9 +8,9 @@
 --   - Bottom bar with `Scope:` pills (`here` / `agent` / `all`), colored keycap
 --     hints, and an inline `<C-d>` delete confirmation bar
 local float = require("ade.ui.float")
+local fuzzy = require("ade.ui.fuzzy")
 local icons = require("ade.ui.icons")
 local highlights = require("ade.ui.highlights")
-local picker = require("ade.ui.picker")
 local model = require("ade.ui.session_browser.model")
 
 local HL = highlights.picker
@@ -72,6 +72,8 @@ function M.open(view)
   local last_selectable = {}
   local last_page_size = 10
   local click_regions = {}
+  local locked_body_rows = nil
+  local last_win_cfg = nil
   local settled = false
   local busy = false
   local pending_delete = nil
@@ -200,14 +202,33 @@ function M.open(view)
       threads_only = false
     end
 
+    local trimmed = vim.trim(query)
     if threads_only then
       visible = {}
     else
-      visible = model.visible(state.entries, query, agent_filter, state.scope)
+      local base_rows = {}
+      for _, entry in ipairs(state.entries or {}) do
+        if agent_filter == nil or entry.agent == agent_filter then
+          base_rows[#base_rows + 1] = entry
+        end
+      end
+      table.sort(base_rows, model.compare_entries)
+      if trimmed == "" then
+        visible = base_rows
+      else
+        local active_scope = state.scope
+        visible = fuzzy.filter(base_rows, query, {
+          key = function(entry)
+            return model.haystack(entry, active_scope)
+          end,
+          is_path = active_scope ~= "here",
+        })
+      end
     end
 
     visible_threads = {}
     if state.scope == "all" and type(state.thread_entries) == "table" then
+      local base_threads = {}
       for _, entry in ipairs(state.thread_entries) do
         local agents = type(entry.agents_used) == "table" and entry.agents_used or {}
         local matches_agent = true
@@ -221,17 +242,10 @@ function M.open(view)
           end
         end
         if matches_agent then
-          local haystack = table.concat({
-            tostring(entry.title or entry.thread_id or ""),
-            tostring(entry.cwd or ""),
-            table.concat(agents, " "),
-          }, " ")
-          if query == "" or model.fuzzy(query, haystack) then
-            visible_threads[#visible_threads + 1] = entry
-          end
+          base_threads[#base_threads + 1] = entry
         end
       end
-      table.sort(visible_threads, function(a, b)
+      table.sort(base_threads, function(a, b)
         local aa = tonumber(a.updated_at or a.updatedAt) or 0
         local bb = tonumber(b.updated_at or b.updatedAt) or 0
         if aa == bb then
@@ -239,6 +253,21 @@ function M.open(view)
         end
         return aa > bb
       end)
+      if trimmed == "" then
+        visible_threads = base_threads
+      else
+        visible_threads = fuzzy.filter(base_threads, query, {
+          key = function(entry)
+            local agents = type(entry.agents_used) == "table" and entry.agents_used or {}
+            return table.concat({
+              tostring(entry.title or entry.thread_id or ""),
+              tostring(entry.cwd or ""),
+              table.concat(agents, " "),
+            }, " ")
+          end,
+          is_path = true,
+        })
+      end
     end
   end
 
@@ -517,7 +546,7 @@ function M.open(view)
 
     local text = float.line_text(b)
     if query ~= "" then
-      for _, range in ipairs(picker.fuzzy_ranges(query, text) or {}) do
+      for _, range in ipairs(fuzzy.highlight_ranges(query, text)) do
         b.spans[#b.spans + 1] = { s = range.s, e = range.e, hl = HL.match, priority = 30 }
       end
     end
@@ -637,11 +666,16 @@ function M.open(view)
     end
 
     -- Viewport sizing: header (2) + body + footer (3: rule + Scope + hints/confirm)
-    -- always fits inside the floating window so nothing scrolls off-screen.
+    -- always fits inside the floating window. Lock height while searching so
+    -- typing never bounces the float up and down.
     local max_window_height = math.max(9, (vim.o.lines or 24) - 4)
     local max_body_rows = math.max(4, math.min(18, max_window_height - 5))
     last_page_size = max_body_rows
-    local body_rows = math.min(max_body_rows, math.max(#rail_rows, math.min(#display_items, max_body_rows), 1))
+    local natural_body_rows = math.min(max_body_rows, math.max(#rail_rows, math.min(#display_items, max_body_rows), 1))
+    if query == "" or locked_body_rows == nil then
+      locked_body_rows = natural_body_rows
+    end
+    local body_rows = math.min(max_body_rows, locked_body_rows)
 
     if #selectable_items > 0 then
       local focus_display = selectable_items[selected_idx].display_idx
@@ -866,13 +900,22 @@ function M.open(view)
 
     local target_height = math.max(6, math.min(#builders, (vim.o.lines or 24) - 4))
     local row_pos, col_pos = float.center(width, target_height)
-    pcall(vim.api.nvim_win_set_config, win, {
-      relative = "editor",
-      width = width,
-      height = target_height,
-      row = row_pos,
-      col = col_pos,
-    })
+    if
+      not last_win_cfg
+      or last_win_cfg.width ~= width
+      or last_win_cfg.height ~= target_height
+      or last_win_cfg.row ~= row_pos
+      or last_win_cfg.col ~= col_pos
+    then
+      last_win_cfg = { width = width, height = target_height, row = row_pos, col = col_pos }
+      pcall(vim.api.nvim_win_set_config, win, {
+        relative = "editor",
+        width = width,
+        height = target_height,
+        row = row_pos,
+        col = col_pos,
+      })
+    end
     -- Keep the cursor on the top search bar (like `Models & Agents`), never
     -- covering row markers.
     pcall(vim.api.nvim_win_set_cursor, win, { 1, cursor_col })

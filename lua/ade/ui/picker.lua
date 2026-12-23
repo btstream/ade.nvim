@@ -5,6 +5,7 @@
 -- picker dependencies (`snacks`, `telescope`, `fzf-lua`, `vim.ui.select`).
 -- Confirmations and free-text prompts use Neovim's `vim.ui.input` directly.
 local float = require("ade.ui.float")
+local fuzzy = require("ade.ui.fuzzy")
 local highlights = require("ade.ui.highlights")
 
 local HL = highlights.picker
@@ -17,44 +18,12 @@ local M = {}
 ---@field description string|nil
 ---@field value any
 
----Case-insensitive subsequence match, returning the byte ranges it covered.
----
----Ranges are 0-based and half-open, ready to hand to `nvim_buf_set_extmark`.
----Adjacent characters are merged into one range so a multi-character match is a
----single highlight instead of one mark per letter.
+---Case-insensitive fzf-style scored match, returning 0-based UTF-8 byte ranges.
 ---@param needle string
 ---@param haystack string
 ---@return {s: integer, e: integer}[]|nil ranges, or nil when there is no match
 function M.fuzzy_ranges(needle, haystack)
-  local ranges = {}
-  if needle == "" then
-    return ranges
-  end
-  local hay = haystack:lower()
-  local needle_lower = needle:lower()
-  local pos = 1
-  for i = 1, #needle_lower do
-    local found = hay:find(needle_lower:sub(i, i), pos, true)
-    if not found then
-      return nil
-    end
-    local last = ranges[#ranges]
-    if last and last.e == found - 1 then
-      last.e = found
-    else
-      ranges[#ranges + 1] = { s = found - 1, e = found }
-    end
-    pos = found + 1
-  end
-  return ranges
-end
-
----Case-insensitive subsequence match, the same idea as a fuzzy finder.
----@param needle string
----@param haystack string
----@return boolean
-local function fuzzy(needle, haystack)
-  return M.fuzzy_ranges(needle, haystack) ~= nil
+  return fuzzy.ranges(needle, haystack)
 end
 
 ---Format one item into a single line, keeping the description readable.
@@ -109,6 +78,8 @@ local function internal_select(opts)
   local query = ""
   local visible = all_items
   local selected = #visible > 0 and 1 or nil
+  local search_cache = fuzzy.new_cache()
+  local last_win_height = nil
   local ns = vim.api.nvim_create_namespace("ade_picker")
   local settled = false
   local prev_win = vim.api.nvim_get_current_win()
@@ -197,7 +168,8 @@ local function internal_select(opts)
       builders[#builders + 1] = float.rule(width, HL.separator)
     end
 
-    local list_height = math.max(1, math.min(max_list_height, math.max(#visible, 1)))
+    local list_height = filter_enabled and max_list_height
+      or math.max(1, math.min(max_list_height, math.max(#visible, 1)))
     local start_idx = 1
     if #visible > list_height then
       local focus = selected or 1
@@ -208,6 +180,9 @@ local function internal_select(opts)
       local empty = float.new_line()
       float.add_chunk(empty, "  no match", HL.empty, 12)
       builders[#builders + 1] = empty
+      for _ = 2, list_height do
+        builders[#builders + 1] = float.new_line()
+      end
     else
       for slot = 1, list_height do
         local idx = start_idx + slot - 1
@@ -253,7 +228,7 @@ local function internal_select(opts)
           end
           if query ~= "" and le > ls then
             local label_text = float.line_text(b):sub(ls + 1, le)
-            for _, range in ipairs(M.fuzzy_ranges(query, label_text) or {}) do
+            for _, range in ipairs(fuzzy.highlight_ranges(query, label_text)) do
               b.spans[#b.spans + 1] = {
                 s = ls + range.s,
                 e = ls + range.e,
@@ -263,6 +238,8 @@ local function internal_select(opts)
             end
           end
           builders[#builders + 1] = b
+        else
+          builders[#builders + 1] = float.new_line()
         end
       end
     end
@@ -285,7 +262,10 @@ local function internal_select(opts)
 
     float.render_lines(buf, ns, builders)
     local target = math.max(3, math.min(#builders, (vim.o.lines or 24) - 2))
-    pcall(vim.api.nvim_win_set_height, win, target)
+    if last_win_height ~= target then
+      last_win_height = target
+      pcall(vim.api.nvim_win_set_height, win, target)
+    end
     pcall(vim.api.nvim_win_set_cursor, win, { cursor_row, cursor_col })
   end
 
@@ -293,14 +273,9 @@ local function internal_select(opts)
     if query == "" then
       visible = all_items
     else
-      local matched = {}
-      for _, item in ipairs(all_items) do
-        local haystack = (item.label or "") .. " " .. (item.description or "")
-        if fuzzy(query, haystack) then
-          matched[#matched + 1] = item
-        end
-      end
-      visible = matched
+      visible = fuzzy.filter_cached(search_cache, all_items, query, function(item)
+        return (item.label or "") .. " " .. (item.description or "")
+      end)
     end
     selected = #visible > 0 and 1 or nil
     render()

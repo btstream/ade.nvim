@@ -3,7 +3,7 @@
 -- Both backends (the built-in float and snacks) need the same labels, sort
 -- order, fuzzy match and width-aware truncation; keeping them here means a row
 -- looks the same whichever picker is configured.
-local picker = require("ade.ui.picker")
+local fuzzy = require("ade.ui.fuzzy")
 local time = require("ade.ui.time")
 
 local M = {}
@@ -15,12 +15,12 @@ M.scope_titles = {
   all = "all agents",
 }
 
----Case-insensitive subsequence match.
+---Case-insensitive fzf-style scored match.
 ---@param needle string
 ---@param haystack string
 ---@return boolean
 function M.fuzzy(needle, haystack)
-  return picker.fuzzy_ranges(needle, haystack) ~= nil
+  return fuzzy.ranges(needle, haystack) ~= nil
 end
 
 ---Format an ISO-ish timestamp in local time for display.
@@ -179,7 +179,8 @@ function M.haystack(entry, scope)
   return tostring(entry.agent or "") .. " " .. tostring(entry.cwd or "") .. " " .. M.label_of(entry)
 end
 
----Filter then sort the rows for display.
+---Filter then sort the rows for display. When `query` is non-empty, rows are
+---ranked by fzf-style relevance score with equal-score ties preserving recency.
 ---@param entries table[]
 ---@param query string
 ---@param agent_filter string|nil
@@ -188,16 +189,17 @@ end
 function M.visible(entries, query, agent_filter, scope)
   local list = {}
   for _, entry in ipairs(entries or {}) do
-    local matches_agent = agent_filter == nil or entry.agent == agent_filter
-    if matches_agent then
-      local haystack = M.haystack(entry, scope)
-      if query == "" or M.fuzzy(query, haystack) then
-        list[#list + 1] = entry
-      end
+    if agent_filter == nil or entry.agent == agent_filter then
+      list[#list + 1] = entry
     end
   end
   table.sort(list, M.compare_entries)
-  return list
+  if type(query) ~= "string" or vim.trim(query) == "" then
+    return list
+  end
+  return fuzzy.filter_builtin(list, query, function(entry)
+    return M.haystack(entry, scope)
+  end)
 end
 
 ---One agent's entry in the status header.

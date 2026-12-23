@@ -7,7 +7,7 @@
 -- translates keys/mouse clicks into callbacks.
 local icons = require("ade.ui.icons")
 local highlights = require("ade.ui.highlights")
-local picker = require("ade.ui.picker")
+local fuzzy = require("ade.ui.fuzzy")
 local model_text = require("ade.ui.session_browser.model")
 
 local HL = highlights.model_switcher
@@ -85,6 +85,11 @@ function M.open(view)
   local current_regions = {}
   local key_actions = {}
   local settled = false
+  local search_cache = fuzzy.new_cache()
+  local cached_agents_ref = nil
+  local cached_candidates = nil
+  local locked_content_height = nil
+  local last_win_height = nil
   local width = math.max(50, math.min(116, vim.o.columns - 2))
   local prev_win = vim.api.nvim_get_current_win()
   local ns = vim.api.nvim_create_namespace("ade_model_switcher")
@@ -165,25 +170,37 @@ function M.open(view)
       }
     end
     if query ~= "" then
-      for _, agent in ipairs(agents) do
-        if agent.available ~= false then
-          for _, model in ipairs(agent.models or {}) do
-            local haystack = table.concat({
-              agent.id,
-              tostring(model.name or ""),
-              tostring(model.id or ""),
-              tostring(model.description or ""),
-            }, " ")
-            if picker.fuzzy_ranges(query, haystack) ~= nil then
-              add_model(agent, model, { tag = true })
+      if cached_agents_ref ~= agents or not cached_candidates then
+        cached_agents_ref = agents
+        cached_candidates = {}
+        for _, agent in ipairs(agents) do
+          if agent.available ~= false then
+            for _, model in ipairs(agent.models or {}) do
+              cached_candidates[#cached_candidates + 1] = {
+                agent = agent,
+                model = model,
+                haystack = table.concat({
+                  agent.id,
+                  tostring(model.name or ""),
+                  tostring(model.id or ""),
+                }, " "),
+              }
             end
           end
         end
+      end
+      local ranked = fuzzy.filter_cached(search_cache, cached_candidates, query, function(item)
+        return item.haystack
+      end)
+      for _, item in ipairs(ranked) do
+        add_model(item.agent, item.model, { tag = true })
       end
       if #entries == 0 then
         note("  no matching models", HL.empty)
       end
     else
+      search_cache.query = nil
+      search_cache.results = nil
       local agent = find_agent(selected_agent)
       if not agent then
         note("  no agents configured", HL.empty)
@@ -425,7 +442,12 @@ function M.open(view)
     commit_line(rule)
 
     local max_content = math.max(4, math.min(14, (vim.o.lines or 24) - 8))
-    local content_height = math.max(5, math.min(max_content, math.max(#entries, #agents, 5)))
+    local natural_height = math.max(5, math.min(max_content, math.max(#entries, #agents, 5)))
+    -- Keep window height locked while typing so filtering never bounces the float.
+    if query == "" or locked_content_height == nil then
+      locked_content_height = natural_height
+    end
+    local content_height = math.min(max_content, locked_content_height)
     local selected_entry_index
     for i, entry in ipairs(entries) do
       if entry.selectable_index == selected_pos then
@@ -549,7 +571,7 @@ function M.open(view)
             b.spans[#b.spans + 1] = { s = main_start_col, e = main_end_col, hl = HL.selection, priority = 10 }
           end
           if query ~= "" then
-            for _, range in ipairs(picker.fuzzy_ranges(query, main_text) or {}) do
+            for _, range in ipairs(fuzzy.highlight_ranges(query, main_text)) do
               b.spans[#b.spans + 1] = {
                 s = main_start_col + range.s,
                 e = main_start_col + range.e,
@@ -658,7 +680,10 @@ function M.open(view)
       })
     end
     local target_height = math.max(6, math.min(#lines, (vim.o.lines or 24) - 2))
-    pcall(vim.api.nvim_win_set_height, win, target_height)
+    if last_win_height ~= target_height then
+      last_win_height = target_height
+      pcall(vim.api.nvim_win_set_height, win, target_height)
+    end
     pcall(vim.api.nvim_win_set_cursor, win, { 1, cursor_col })
   end
 
