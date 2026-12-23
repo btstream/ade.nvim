@@ -214,6 +214,7 @@ function M.full(session, view, opts)
   local starts = {}
   local seen = {}
   local new_cache = {}
+  local rendered_groups = {}
   local separator = view.config.ui.separator or {}
   local show_separator = separator.form ~= "off"
   -- A user block opens a turn, so counting them numbers the turns even for a
@@ -296,6 +297,11 @@ function M.full(session, view, opts)
     local group = groups_by_start[index]
     if group and group.start_idx == index and group.end_idx <= last then
       local header_row = #lines + 1
+      rendered_groups[#rendered_groups + 1] = {
+        id = group.id,
+        start_idx = group.start_idx,
+        end_idx = group.end_idx,
+      }
       for idx = group.start_idx, group.end_idx do
         local block = session.blocks[idx]
         row_starts[idx], turn_counts[idx], render_order[idx] = header_row, turn, block.id
@@ -357,6 +363,7 @@ function M.full(session, view, opts)
     lines = { EMPTY_HINT }
     meta = { { kind = "empty" } }
   end
+  view.work_groups = rendered_groups
 
   return {
     lines = lines,
@@ -366,6 +373,8 @@ function M.full(session, view, opts)
     turn_counts = turn_counts,
     render_order = render_order,
     cache = new_cache,
+    work_groups = rendered_groups,
+    first = first,
     turns = turn,
     offset = 0,
   }
@@ -382,21 +391,35 @@ end
 function M.dirty(session, view, first_block)
   local ctx = context(session, view)
   local all_groups = analyze_work(session, view)
+  local previous_groups = type(view.work_groups) == "table" and view.work_groups or {}
   local groups_by_start = {}
   for _, group in ipairs(all_groups) do
     groups_by_start[group.start_idx] = group
   end
-  -- When a new agent block arrives immediately after a work run (or when an
-  -- expanded group changes), rewind to the run start so the suffix collapses
-  -- exactly as a full render would.
-  for _, group in ipairs(all_groups) do
-    if group.start_idx < first_block and first_block <= group.end_idx + 1 then
-      first_block = group.start_idx
-      break
+  -- Rewind across both current and previously rendered groups to a fixed point:
+  -- a mutation can invalidate or split a run that was already collapsed (or
+  -- expanded), and its earlier siblings must be re-rendered with it or they
+  -- silently disappear / leave an orphaned header behind.
+  local rewound = true
+  while rewound do
+    rewound = false
+    for _, groups in ipairs({ all_groups, previous_groups }) do
+      for _, group in ipairs(groups) do
+        if
+          type(group.start_idx) == "number"
+          and type(group.end_idx) == "number"
+          and group.start_idx < first_block
+          and first_block <= group.end_idx + 1
+        then
+          first_block = group.start_idx
+          rewound = true
+        end
+      end
     end
   end
   local offset = first_block == 1 and 0 or ((view.row_starts[first_block] or (#view.lines_cache + 1)) - 1)
   local lines, meta, present, present_groups = {}, {}, {}, {}
+  local rendered_groups = {}
   local turn = first_block == 1 and 0 or (view.turn_counts[first_block] or view.render_turns or 0)
   if first_block == 1 and session.trimmed then
     lines[1] = TRIMMED_HINT
@@ -447,6 +470,11 @@ function M.dirty(session, view, first_block)
       local header_row = offset + #lines + 1
       view.line_starts[group.id] = header_row
       present_groups[group.id] = true
+      rendered_groups[#rendered_groups + 1] = {
+        id = group.id,
+        start_idx = group.start_idx,
+        end_idx = group.end_idx,
+      }
       for idx = group.start_idx, group.end_idx do
         local block = session.blocks[idx]
         view.row_starts[idx], view.turn_counts[idx], view.render_order[idx] = header_row, turn, block.id
@@ -493,6 +521,21 @@ function M.dirty(session, view, first_block)
       view.line_starts[group_id] = nil
     end
   end
+  local next_groups = {}
+  for _, group in ipairs(previous_groups) do
+    if type(group.start_idx) == "number" and group.start_idx < first_block then
+      next_groups[#next_groups + 1] = group
+    elseif type(group.id) == "string" and not present_groups[group.id] then
+      view.line_starts[group.id] = nil
+    end
+  end
+  for _, group in ipairs(rendered_groups) do
+    next_groups[#next_groups + 1] = group
+  end
+  table.sort(next_groups, function(a, b)
+    return (a.start_idx or 0) < (b.start_idx or 0)
+  end)
+  view.work_groups = next_groups
   for i = #view.render_order, #session.blocks + 1, -1 do
     view.render_order[i], view.row_starts[i], view.turn_counts[i] = nil, nil, nil
   end
@@ -505,6 +548,7 @@ function M.dirty(session, view, first_block)
     lines = lines,
     meta = meta,
     offset = offset,
+    work_groups = next_groups,
     turns = turn,
   }
 end

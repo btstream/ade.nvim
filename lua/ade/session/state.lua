@@ -297,7 +297,7 @@ function Session:toggle_work_group(group_id)
   local index = 1
   if block_id then
     for i, block in ipairs(self.blocks or {}) do
-      if block.id == block_id then
+      if tostring(block.id) == block_id then
         index = i
         break
       end

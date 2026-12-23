@@ -2,11 +2,11 @@
 return function(t)
   local Config = require("ade.config")
   local State = require("ade.session.state")
-  local blocks_renderer = require("ade.ui.blocks")
   local transcript = require("ade.ui.transcript")
   local work = require("ade.ui.work_summary")
   local icons = require("ade.ui.icons")
   local Chat = require("ade.ui.chat")
+  local viewport = require("ade.ui.viewport")
   local highlights = require("ade.ui.highlights")
 
   local function config(over)
@@ -99,6 +99,16 @@ return function(t)
     return table.concat(vim.api.nvim_buf_get_lines(chat.buf, 0, -1, false), "\n")
   end
 
+  local function count_groups_for(chat)
+    local count = 0
+    for _, entry in ipairs(chat.meta or {}) do
+      if entry.kind == "work_summary" then
+        count = count + 1
+      end
+    end
+    return count
+  end
+
   local function ensure_columns()
     if vim.o.columns < 120 then
       vim.o.columns = 120
@@ -136,7 +146,9 @@ return function(t)
       for _, segment in ipairs(collapsed[1].segments or {}) do
         local piece = collapsed[1].text:sub(segment.s + 1, segment.e)
         t.truthy(#piece > 0, "empty highlight segment")
-        t.eq(segment.group, segment_group(summary, piece) or segment.group)
+        local expected_group = segment_group(summary, piece)
+        t.truthy(expected_group, "unexpected segment piece: " .. piece)
+        t.eq(expected_group, segment.group)
       end
 
       local expanded = work.render_header(summary, ctx, true, cfg.ui.work_summary)
@@ -158,6 +170,57 @@ return function(t)
       for _, line in ipairs(narrow) do
         t.truthy(vim.api.nvim_strwidth(line.text) <= 12, "line exceeded width: " .. line.text)
         t.falsy(line.text:find("[\r\n]"), "summary row contains a newline")
+      end
+    end)
+
+    t.it("truncates narrow rows on UTF-8 glyph boundaries", function()
+      local cfg = config({ ui = { icons = true } })
+      local ic = icons.get(true)
+      local summary = work.summarize({
+        tool("e", "execute"),
+        tool("s1", "search"),
+        tool("s2", "search"),
+      })
+      local function valid_utf8(text)
+        local index = 1
+        while index <= #text do
+          local byte = text:byte(index)
+          local length = 1
+          if not byte then
+            return false
+          elseif byte >= 0xF0 then
+            length = 4
+          elseif byte >= 0xE0 then
+            length = 3
+          elseif byte >= 0xC0 then
+            length = 2
+          end
+          if byte >= 0x80 and length == 1 then
+            return false
+          end
+          for offset = 1, length - 1 do
+            local continuation = text:byte(index + offset)
+            if not continuation or continuation < 0x80 or continuation >= 0xC0 then
+              return false
+            end
+          end
+          index = index + length
+        end
+        return true
+      end
+      for _, expanded in ipairs({ false, true }) do
+        for width = 1, 36 do
+          local lines = work.render_header(summary, { icons = ic, width = width }, expanded, cfg.ui.work_summary)
+          for _, line in ipairs(lines) do
+            t.truthy(vim.api.nvim_strwidth(line.text) <= width, "width " .. width .. ": " .. line.text)
+            t.falsy(line.text:find("[\r\n]"), "summary row contains a newline")
+            t.truthy(valid_utf8(line.text), "invalid UTF-8 at width " .. width .. ": " .. vim.inspect(line.text))
+            for _, segment in ipairs(line.segments or {}) do
+              t.truthy(segment.s >= 0 and segment.e <= #line.text and segment.s <= segment.e)
+              t.truthy(valid_utf8(line.text:sub(segment.s + 1, segment.e)))
+            end
+          end
+        end
       end
     end)
 
@@ -382,6 +445,107 @@ return function(t)
       t.truthy(find_meta(layout.meta, "work_summary"))
     end)
 
+    t.it("keeps earlier turns collapsed on on_turn_end and repaints multi-segment status flips", function()
+      local cfg = config({ ui = { icons = false, work_summary = { trigger = "on_turn_end" } } })
+
+      -- A later user block proves the first run belongs to a finished turn.
+      local earlier = work.analyze({
+        thought("w1", "reasoning"),
+        agent("a1", "reply"),
+        { id = "u2", kind = "user", text = "next turn" },
+        tool("w2", "execute"),
+        agent("a2", "reply two"),
+      }, { work_summary = cfg.ui.work_summary, status = "running" })
+      t.eq(1, #earlier)
+      t.eq("work:w1", earlier[1].id)
+      t.eq(false, earlier[1].expanded)
+
+      local s = State.new("s", "/proj")
+      s:track_changes()
+      s.status = "running"
+      s:append({ id = "u1", kind = "user", text = "turn one" })
+      s:append(thought("w1", "reasoning"))
+      s:append(tool("w2", "execute"))
+      s:append(agent("a1", "first reply"))
+      s:append(tool("w3", "read", { raw_input = { path = "a.lua" } }))
+      s:append(agent("a2", "second reply"))
+      s:append({ id = "n1", kind = "notice", text = "tail notice" })
+      local chat = Chat.new({ config = cfg })
+      t.cleanup(function()
+        pcall(chat.destroy, chat)
+      end)
+      chat:set_session(s)
+      chat:render(true)
+      local function count_groups()
+        local count = 0
+        for _, entry in ipairs(chat.meta) do
+          if entry.kind == "work_summary" then
+            count = count + 1
+          end
+        end
+        return count
+      end
+      t.eq(0, count_groups(), "on_turn_end must wait for idle")
+      s.status = "idle"
+      chat:render()
+      t.eq(2, count_groups(), "both narration segments collapse when the turn settles")
+      local ref = Chat.new({ config = cfg })
+      ref:set_session(s)
+      ref:render(true)
+      t.eq(table.concat(vim.api.nvim_buf_get_lines(ref.buf, 0, -1, false), "\n"), chat_text(chat))
+      t.eq(vim.inspect(ref.meta), vim.inspect(chat.meta))
+      ref:destroy()
+
+      -- A block mutation and the status flip in the same render must still do
+      -- a full layout (a trailing notice means the changed block is not
+      -- adjacent to the run).
+      local both = State.new("both", "/proj")
+      both:track_changes()
+      both.status = "running"
+      both:append(tool("w1", "execute"))
+      both:append(agent("a1", "reply"))
+      local notice = both:append({ id = "n1", kind = "notice", text = "tail" })
+      local chat2 = Chat.new({ config = cfg })
+      chat2:set_session(both)
+      chat2:render(true)
+      t.eq(0, count_groups_for(chat2))
+      both:update(notice, { text = "tail updated" }, false)
+      both.status = "idle"
+      chat2:render()
+      t.eq(1, count_groups_for(chat2))
+      local ref2 = Chat.new({ config = cfg })
+      ref2:set_session(both)
+      ref2:render(true)
+      t.eq(table.concat(vim.api.nvim_buf_get_lines(ref2.buf, 0, -1, false), "\n"), chat_text(chat2))
+      ref2:destroy()
+      chat2:destroy()
+
+      -- Starting a newer running turn must keep the earlier turn collapsed.
+      local multi = State.new("multi", "/proj")
+      multi:track_changes()
+      multi.status = "idle"
+      multi:append({ id = "u1", kind = "user", text = "turn one" })
+      multi:append(tool("w1", "execute"))
+      multi:append(agent("a1", "first reply"))
+      local chat3 = Chat.new({ config = cfg })
+      t.cleanup(function()
+        pcall(chat3.destroy, chat3)
+      end)
+      chat3:set_session(multi)
+      chat3:render(true)
+      t.eq(1, count_groups_for(chat3))
+      multi:begin_turn()
+      multi:append({ id = "u2", kind = "user", text = "turn two" })
+      multi:append(tool("w2", "execute", { status = "in_progress" }))
+      chat3:render()
+      t.eq(1, count_groups_for(chat3), "Turn 1 stays collapsed while Turn 2 runs")
+      local ref3 = Chat.new({ config = cfg })
+      ref3:set_session(multi)
+      ref3:render(true)
+      t.eq(table.concat(vim.api.nvim_buf_get_lines(ref3.buf, 0, -1, false), "\n"), chat_text(chat3))
+      ref3:destroy()
+    end)
+
     t.it("enforces awaiting, active-status, boundary and show_thoughts exemptions", function()
       local cfg = config({ ui = { icons = false } })
       for _, awaiting in ipairs({ "approval", "answer" }) do
@@ -449,6 +613,74 @@ return function(t)
       t.truthy(lines_text(shown_layout):find("visible reasoning", 1, true))
     end)
 
+    t.it("rewinds across previous collapsed and expanded groups when an inner block invalidates the run", function()
+      local cfg = config({ ui = { icons = false } })
+      local mutations = {
+        {
+          name = "awaiting approval",
+          apply = function(session, block)
+            session:update(block, { awaiting = "approval" }, false)
+          end,
+        },
+        {
+          name = "in_progress",
+          apply = function(session, block)
+            session:update(block, { status = "in_progress" }, false)
+          end,
+        },
+        {
+          name = "plan boundary",
+          apply = function(session, block)
+            session:update(block, {
+              kind = "plan",
+              entries = { { content = "step one", status = "pending" } },
+            }, false)
+          end,
+        },
+      }
+      for _, expanded in ipairs({ false, true }) do
+        for _, mutation in ipairs(mutations) do
+          local s = State.new("s", "/proj")
+          s:track_changes()
+          s:append({ id = "u", kind = "user", text = "question" })
+          s:append(thought("w1", "reasoning"))
+          local inner = s:append(tool("w2", "execute", { title = "cmd" }))
+          s:append(tool("w3", "read", { raw_input = { path = "a.lua" } }))
+          s:append(agent("a", "reply"))
+          if expanded then
+            s.expanded_work_groups["work:w1"] = true
+          end
+          local chat = Chat.new({ config = cfg })
+          t.cleanup(function()
+            pcall(chat.destroy, chat)
+          end)
+          chat:set_session(s)
+          chat:render(true)
+          local _, meta = find_meta(chat.meta, "work_summary")
+          t.truthy(meta)
+          t.eq(expanded, meta.expanded)
+
+          mutation.apply(s, inner)
+          chat:render()
+          local ref = Chat.new({ config = cfg })
+          t.cleanup(function()
+            pcall(ref.destroy, ref)
+          end)
+          ref:set_session(s)
+          ref:render(true)
+          local label = (expanded and "expanded " or "collapsed ") .. mutation.name
+          t.eq(
+            table.concat(vim.api.nvim_buf_get_lines(ref.buf, 0, -1, false), "\n"),
+            chat_text(chat),
+            label .. ": dirty render diverged from full"
+          )
+          t.eq(vim.inspect(ref.meta), vim.inspect(chat.meta), label .. ": meta diverged from full")
+          t.eq(nil, chat.line_starts["work:w1"], label .. ": stale group line start leaked")
+          t.truthy(chat.line_starts.w1, label .. ": first work block disappeared from the render")
+        end
+      end
+    end)
+
     t.it("snaps a history page boundary out of a work run", function()
       local cfg = config({ ui = { icons = false } })
       local s = State.new("paged", "/proj")
@@ -464,6 +696,47 @@ return function(t)
       local text = lines_text(layout)
       t.truthy(text:find("  Ran 1 command", 1, true))
       t.falsy(text:find("Run Command · build", 1, true))
+    end)
+
+    t.it("syncs page.first when a paginated page boundary snaps to a run start", function()
+      local cfg = config({
+        ui = {
+          icons = false,
+          render = {
+            lazy_syntax = true,
+            pagination = { enabled = true, page_blocks = 2, max_blocks = 10, page_bytes = 4096 },
+          },
+        },
+      })
+      local s = State.new("paged", "/proj")
+      s:track_changes()
+      s:append({ id = "u1", kind = "user", text = "question" })
+      s:append(agent("a0", "intro"))
+      s:append(thought("w1", "reasoning"))
+      s:append(tool("w2", "execute"))
+      s:append(tool("w3", "read", { raw_input = { path = "a.lua" } }))
+      s:append(agent("a1", "reply"))
+      ensure_columns()
+      local chat = Chat.new({ config = cfg })
+      local win = vim.api.nvim_open_win(chat.buf, true, {
+        relative = "editor",
+        row = 0,
+        col = 0,
+        width = 78,
+        height = 16,
+      })
+      chat.win = win
+      chat:set_session(s)
+      t.truthy(vim.wait(5000, function()
+        return chat.render_version == s.version and not chat.layout_job
+      end, 10))
+      t.eq(3, chat.page.first, "page.first must follow the snapped run start")
+      t.eq(6, chat.page.last)
+      t.truthy(find_meta(chat.meta, "work_summary"))
+      if vim.api.nvim_win_is_valid(win) then
+        vim.api.nvim_win_close(win, true)
+      end
+      chat:destroy()
     end)
 
     t.it("opens replayed sessions with work already collapsed", function()
@@ -581,6 +854,43 @@ return function(t)
       t.falsy(chat_text(chat):find("cargo build", 1, true))
     end)
 
+    t.it("does not persist expanded_work_groups when toggling a show_thoughts-pinned summary", function()
+      local cfg = config({ ui = { icons = false, show_thoughts = true } })
+      local s = State.new("s", "/proj")
+      s:track_changes()
+      s:append(thought("w1", "visible reasoning"))
+      s:append(tool("w2", "execute"))
+      s:append(agent("a", "answer"))
+      local chat = Chat.new({ config = cfg })
+      local win = vim.api.nvim_get_current_win()
+      local original_buf = vim.api.nvim_win_get_buf(win)
+      vim.api.nvim_win_set_buf(win, chat.buf)
+      chat.win = win
+      t.cleanup(function()
+        if vim.api.nvim_win_is_valid(win) and vim.api.nvim_buf_is_valid(original_buf) then
+          pcall(vim.api.nvim_win_set_buf, win, original_buf)
+        end
+        pcall(chat.destroy, chat)
+      end)
+      chat:set_session(s)
+      chat:render(true)
+      local row, meta = find_meta(chat.meta, "work_summary")
+      t.truthy(row)
+      t.eq(true, meta.expanded, "show_thoughts pins the group open")
+      t.truthy(chat_text(chat):find("visible reasoning", 1, true))
+      vim.api.nvim_win_set_cursor(win, { row, 0 })
+      t.truthy(chat:toggle_current())
+      t.eq(nil, s.expanded_work_groups["work:w1"], "pinned header toggle must not pollute session state")
+      chat:render()
+      local _, pinned = find_meta(chat.meta, "work_summary")
+      t.eq(true, pinned.expanded)
+      t.truthy(chat_text(chat):find("visible reasoning", 1, true))
+      chat:set_show_thoughts(false)
+      local _, collapsed = find_meta(chat.meta, "work_summary")
+      t.eq(false, collapsed.expanded)
+      t.falsy(chat_text(chat):find("visible reasoning", 1, true))
+    end)
+
     t.it("keeps work_summary rows as block-navigation stops", function()
       local cfg = config({ ui = { icons = false } })
       local s = State.new("s", "/proj")
@@ -613,7 +923,13 @@ return function(t)
       t.eq(summary_row, vim.api.nvim_win_get_cursor(win)[1], "collapsed run must be one navigation stop")
       chat:jump_block(1)
       t.eq(chat.line_starts.a1, vim.api.nvim_win_get_cursor(win)[1], "hidden inner blocks must be skipped")
+      chat:jump_block(-1)
+      t.eq(summary_row, vim.api.nvim_win_get_cursor(win)[1], "going back lands on the collapsed summary")
+      chat:jump_block(-1)
+      t.eq(chat.line_starts.a0, vim.api.nvim_win_get_cursor(win)[1])
 
+      vim.api.nvim_win_set_cursor(win, { chat.line_starts.a0, 0 })
+      chat:jump_block(1)
       vim.api.nvim_win_set_cursor(win, { summary_row, 0 })
       t.truthy(chat:toggle_current())
       chat:render()
@@ -623,6 +939,50 @@ return function(t)
       t.eq(chat.line_starts.w1, vim.api.nvim_win_get_cursor(win)[1], "expanded header then first inner block")
       chat:jump_block(1)
       t.eq(chat.line_starts.w2, vim.api.nvim_win_get_cursor(win)[1])
+      chat:jump_block(1)
+      t.eq(chat.line_starts.a1, vim.api.nvim_win_get_cursor(win)[1])
+      chat:jump_block(-1)
+      t.eq(chat.line_starts.w2, vim.api.nvim_win_get_cursor(win)[1])
+      chat:jump_block(-1)
+      t.eq(chat.line_starts.w1, vim.api.nvim_win_get_cursor(win)[1])
+      chat:jump_block(-1)
+      t.eq(chat.line_starts["work:w1"], vim.api.nvim_win_get_cursor(win)[1], "backward jump reaches the header")
+      chat:jump_block(-1)
+      t.eq(chat.line_starts.a0, vim.api.nvim_win_get_cursor(win)[1])
+
+      -- Viewport anchors use the stable group id across expand/collapse.
+      chat.follow = false
+      vim.api.nvim_win_set_cursor(win, { chat.line_starts["work:w1"], 0 })
+      local saved = viewport.capture(chat)
+      t.eq("work:w1", saved.cursor.id)
+      s:toggle_work_group("work:w1")
+      chat:render()
+      viewport.restore(chat, saved)
+      t.eq(
+        chat.line_starts["work:w1"],
+        vim.api.nvim_win_get_cursor(win)[1],
+        "viewport restore lands on the summary row"
+      )
+      local collapsed = viewport.capture(chat)
+      t.eq("work:w1", collapsed.cursor.id)
+      s:toggle_work_group("work:w1")
+      chat:render()
+      viewport.restore(chat, collapsed)
+      t.eq(chat.line_starts["work:w1"], vim.api.nvim_win_get_cursor(win)[1], "viewport restore survives expansion")
+    end)
+  end)
+
+  t.describe("work summary state", function()
+    t.it("matches numeric block ids when toggling a work group", function()
+      local s = State.new("s", "/proj")
+      s:track_changes()
+      s:append(tool(42, "execute"))
+      s:append(agent(43, "done"))
+      s:toggle_work_group("work:42")
+      t.eq(true, s.expanded_work_groups["work:42"])
+      t.eq(1, s:changed_since(0), "the change log points at the numeric-id group")
+      s:toggle_work_group("work:42")
+      t.eq(nil, s.expanded_work_groups["work:42"])
     end)
   end)
 
@@ -654,8 +1014,8 @@ return function(t)
       t.eq("AdeMuted", highlights.groups.AdeWorkSummaryMuted.link)
       t.eq("Normal", highlights.groups.AdeWorkSummaryCount.link)
       highlights.setup()
-      t.truthy(vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryMuted" }) ~= nil)
-      t.truthy(vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryCount" }) ~= nil)
+      t.eq("AdeMuted", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryMuted" }).link)
+      t.eq("Normal", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryCount" }).link)
     end)
   end)
 end

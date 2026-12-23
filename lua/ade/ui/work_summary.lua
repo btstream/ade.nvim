@@ -462,6 +462,16 @@ function M.analyze(blocks, opts)
   local groups = {}
   local i = 1
   local total = #(blocks or {})
+  local last_user_idx = nil
+  if trigger == "on_turn_end" then
+    for index = total, 1, -1 do
+      local item = blocks[index]
+      if type(item) == "table" and item.kind == "user" then
+        last_user_idx = index
+        break
+      end
+    end
+  end
   while i <= total do
     local block = blocks[i]
     if M.is_work_block(block, work_cfg) then
@@ -476,7 +486,9 @@ function M.analyze(blocks, opts)
         eligible = next_kind == "agent"
       else
         if next_kind == "agent" then
-          eligible = finished
+          -- A later user block proves this agent reply belonged to an earlier
+          -- finished turn, even while a newer turn is running.
+          eligible = finished or (last_user_idx ~= nil and last_user_idx > j)
         elseif next_kind == "user" or j == total then
           eligible = next_kind == "user" or finished
         else

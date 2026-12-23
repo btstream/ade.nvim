@@ -185,6 +185,7 @@ function Chat:set_session(session)
   self.render_version = nil
   self.render_status = session and session.status or nil
   self.row_starts, self.turn_counts, self.render_order = {}, {}, {}
+  self.work_groups = {}
   self.cache = {}
   self.line_starts = {}
   self.meta = {}
@@ -234,6 +235,9 @@ function Chat:apply_dirty(layout, saved_view)
   end
 
   self.render_version, self.render_turns = session.version, layout.turns
+  if layout.work_groups then
+    self.work_groups = layout.work_groups
+  end
   if not self.follow then
     viewport.refresh_tail(self)
   end
@@ -414,6 +418,11 @@ function Chat:render(force, reason)
   local content_changed = self.render_version ~= nil and self.session.version ~= self.render_version
   local status_changed = self.render_status ~= nil and self.session.status ~= self.render_status
   self.render_status = self.session.status
+  local work_cfg = (self.config.ui and self.config.ui.work_summary) or {}
+  local status_work = status_changed and work_cfg.enabled ~= false and work_cfg.trigger == "on_turn_end"
+  if status_work then
+    force = true
+  end
   local layout_only = (reason == "layout" or width_changed) and not content_changed and not self.full_rewrite
   local saved_view
   if (reason == "layout" or width_changed) and not self.follow then
@@ -424,13 +433,15 @@ function Chat:render(force, reason)
     return self:render_async(force, layout_only)
   end
 
-  if self.session.tracked and self.render_version ~= nil and not force and not self.full_rewrite then
+  if
+    self.session.tracked
+    and self.render_version ~= nil
+    and not force
+    and not self.full_rewrite
+    and not status_work
+  then
     local first = self.session:changed_since(self.render_version)
     if not first then
-      if status_changed and #(self.session.blocks or {}) > 0 then
-        -- `on_turn_end` work summaries become eligible when the turn settles.
-        return self:render_dirty(#self.session.blocks)
-      end
       return
     end
     return self:render_dirty(first)
@@ -583,6 +594,7 @@ function Chat:finish_layout(layout, layout_only, saved_view)
   end
   self.cache = layout.cache
   self.render_version, self.render_turns = self.session.version, layout.turns
+  self.work_groups = layout.work_groups or {}
   if not self.follow then
     viewport.refresh_tail(self)
   end
@@ -703,6 +715,13 @@ function Chat:render_async(force, layout_only)
     if current() then
       self.layout_job = nil
       metrics.record(self, "layout", job.started)
+      if self.page and type(result.first) == "number" and result.first < first then
+        self.page.first = result.first
+        local first_block = session.blocks[result.first]
+        if first_block then
+          self.page.first_id = first_block.id
+        end
+      end
       local saved = not self.follow and viewport.capture(self) or nil
       self:apply_layout(result, layout_only, saved)
     end
@@ -972,6 +991,12 @@ function Chat:toggle_current()
   if not self.commit_job and not self.full_rewrite and win and vim.api.nvim_win_get_buf(win) == self.buf then
     local entry = self.meta[vim.api.nvim_win_get_cursor(win)[1]]
     if entry and entry.kind == "work_summary" and entry.group_id and self.session then
+      local expanded_groups = self.session.expanded_work_groups or {}
+      if self.show_thoughts and entry.expanded == true and expanded_groups[entry.group_id] ~= true then
+        -- The header is pinned open by the global show_thoughts switch. Pressing
+        -- <CR> must not silently persist an expanded_work_groups entry.
+        return true
+      end
       self.session:toggle_work_group(entry.group_id)
       self.keep_block = entry.group_id
       self:schedule_render()
