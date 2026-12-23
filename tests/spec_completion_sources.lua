@@ -564,21 +564,21 @@ return function(t)
       end)
     end)
 
-    t.it("passes safe labels to fzf-lua and inserts the original selected path", function()
-      local old = package.loaded["fzf-lua"]
+    t.it("passes safe labels to the built-in picker and inserts the original selected path", function()
+      local picker_mod = require("ade.ui.picker")
+      local old = picker_mod.select
       local ok, problem = pcall(function()
         fixture(function(f)
           local name = 'dir/line\nbreak "quote".txt'
           f.write(name)
           f.cursor("@old")
-          package.loaded["fzf-lua"] = {
-            fzf_exec = function(labels, opts)
-              t.eq({ mentions.encode(name):sub(2) }, labels)
-              t.falsy(labels[1]:find("\n", 1, true))
-              opts.actions.default({ labels[1] })
-            end,
-          }
-          require("ade.completion.picker").open(f.buf, f.win, { backend = "fzf-lua" })
+          picker_mod.select = function(opts)
+            t.eq(1, #opts.items)
+            t.eq(mentions.encode(name):sub(2), opts.items[1].label)
+            t.falsy(opts.items[1].label:find("\n", 1, true))
+            opts.on_choice(opts.items[1].value)
+          end
+          require("ade.completion.picker").open(f.buf, f.win, {})
           t.truthy(vim.wait(2000, function()
             return vim.api.nvim_get_current_line() == mentions.encode(name) .. " "
           end, 1))
@@ -587,7 +587,7 @@ return function(t)
           vim.cmd("stopinsert")
         end)
       end)
-      package.loaded["fzf-lua"] = old
+      picker_mod.select = old
       if not ok then
         error(problem, 0)
       end

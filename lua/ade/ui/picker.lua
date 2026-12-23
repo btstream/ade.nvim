@@ -1,15 +1,14 @@
--- Selectors for models, modes, sessions and permissions.
+-- Built-in floating selector styled after `ade.ui.model_switcher`.
 --
--- By default every choice goes through `vim.ui.select`, so whatever the user
--- already uses for that (telescope, fzf-lua, snacks.nvim, dressing, the plain
--- built-in prompt) applies here too. The built-in floating picker stays
--- available as an explicit opt-in.
+-- All choice pickers (models, modes, thinking levels, permissions, `@file`,
+-- team actions, etc.) go through this single built-in float with zero external
+-- picker dependencies (`snacks`, `telescope`, `fzf-lua`, `vim.ui.select`).
+-- Confirmations and free-text prompts use Neovim's `vim.ui.input` directly.
+local float = require("ade.ui.float")
 local highlights = require("ade.ui.highlights")
 
--- Highlight groups of the plugin's own pickers, resolved once. Everything the
--- pickers draw uses these through `AdePicker*`, so a user can restyle the
--- dialogs without touching the panel's groups.
 local HL = highlights.picker
+local FHL = highlights.float
 
 local M = {}
 
@@ -74,28 +73,6 @@ local function format_item(item, width)
   return string.format("%s  %s", label, desc)
 end
 
----Build the `format_item` callback handed to `vim.ui.select`.
----@param items AdePickerItem[]
----@param opts {format?: fun(item: AdePickerItem): string}
----@return fun(item: AdePickerItem): string
-local function make_formatter(items, opts)
-  local columns = vim.o.columns
-  local max_label = 0
-  for _, item in ipairs(items) do
-    local len = vim.fn.strdisplaywidth(item.label or "")
-    if len > max_label then
-      max_label = len
-    end
-  end
-  max_label = math.min(max_label, math.max(20, columns - 30))
-  return function(item)
-    if opts.format then
-      return opts.format(item)
-    end
-    return format_item(item, max_label)
-  end
-end
-
 ---Add the current-value marker used by the config option pickers.
 ---@param items AdePickerItem[]
 ---@param current any
@@ -105,24 +82,24 @@ function M.mark_current(items, current)
 end
 
 ---------------------------------------------------------------------------
--- Built-in floating picker (opt-in)
+-- Built-in floating picker (styled after `ade.ui.model_switcher`)
 ---------------------------------------------------------------------------
 
----@param opts {title: string, items: AdePickerItem[], on_choice: fun(value: any), on_cancel?: fun(), width?: integer, height?: integer, format?: fun(item: AdePickerItem): string, filter?: boolean}
+---@param opts {title: string, items: AdePickerItem[], on_choice: fun(value: any, item?: AdePickerItem), on_cancel?: fun(), width?: integer, height?: integer, format?: fun(item: AdePickerItem): string, filter?: boolean, focus?: boolean, dismiss_on_leave?: boolean}
 local function internal_select(opts)
   local all_items = opts.items or {}
   local filter_enabled = opts.filter ~= false and #all_items > 8
-  local max_width = math.max(40, math.min(96, vim.o.columns - 12))
+  local max_width = math.max(44, math.min(96, (vim.o.columns or 80) - 8))
   local width = opts.width or max_width
-  local max_height = opts.height or math.min(#all_items, 14)
-  local height = math.max(1, max_height)
-  -- One extra line holds the filter prompt when filtering is on.
-  local prompt_rows = filter_enabled and 1 or 0
+  local max_list_height = opts.height or math.max(1, math.min(#all_items, math.min(14, (vim.o.lines or 24) - 8)))
+  local header_rows = filter_enabled and 2 or 0
+  local footer_rows = 2
 
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].swapfile = false
+  vim.bo[buf].filetype = "ade_picker"
   vim.b[buf].ade_picker = true
 
   local format = opts.format or function(item)
@@ -131,30 +108,35 @@ local function internal_select(opts)
 
   local query = ""
   local visible = all_items
+  local selected = #visible > 0 and 1 or nil
   local ns = vim.api.nvim_create_namespace("ade_picker")
   local settled = false
   local prev_win = vim.api.nvim_get_current_win()
+  local custom_item = highlights.is_customized(HL.item) or highlights.is_customized(FHL.item)
 
   local enter = opts.focus ~= false
-  local win = vim.api.nvim_open_win(buf, enter, {
-    relative = "editor",
-    style = "minimal",
-    border = "rounded",
-    title = " " .. opts.title .. " ",
-    title_pos = "center",
-    width = width,
-    height = height + prompt_rows,
-    row = math.max(0, math.floor((vim.o.lines - height - prompt_rows) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-  })
+  local init_height = math.max(4, max_list_height + header_rows + footer_rows)
+  local win = vim.api.nvim_open_win(
+    buf,
+    enter,
+    float.win_config({
+      title = opts.title or "Select",
+      width = width,
+      height = init_height,
+    })
+  )
   -- `style = "minimal"` installs its own Normal/FloatBorder mapping, so the
   -- picker groups have to be applied after the window exists.
-  vim.wo[win].winhighlight = highlights.picker_winhl()
+  float.style_window(win, {
+    winhighlight = highlights.picker_winhl(),
+    wrap = false,
+    cursorline = false,
+  })
 
   local function close()
     local was_current = vim.api.nvim_get_current_win() == win
     if vim.api.nvim_win_is_valid(win) then
-      vim.api.nvim_win_close(win, true)
+      pcall(vim.api.nvim_win_close, win, true)
     end
     if was_current and prev_win and vim.api.nvim_win_is_valid(prev_win) and prev_win ~= win then
       pcall(vim.api.nvim_set_current_win, prev_win)
@@ -176,8 +158,7 @@ local function internal_select(opts)
     if settled then
       return
     end
-    local cursor = vim.api.nvim_win_get_cursor(win)[1]
-    local item = visible[cursor]
+    local item = selected and visible[selected] or nil
     if not item then
       return
     end
@@ -189,95 +170,123 @@ local function internal_select(opts)
   end
 
   local function render()
-    local lines = {}
-    for _, item in ipairs(visible) do
-      -- A buffer line cannot contain a newline; agent supplied labels may.
-      lines[#lines + 1] = (format(item) or ""):gsub("[\r\n]", " ")
+    if settled or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(win) then
+      return
     end
-    local empty = #lines == 0
-    if empty then
-      lines[1] = "  no match"
-    end
-    local prompt_line
+    local builders = {}
+    local cursor_row = 1
+    local cursor_col = 0
+
+    -- Optional top search bar (matches `model_switcher`).
     if filter_enabled then
-      lines[#lines + 1] = "> " .. query
-      prompt_line = #lines
-    end
-    vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    vim.bo[buf].modifiable = false
-
-    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-
-    ---Paint one row: the item's own group first, then the selection over it,
-    ---then the filter matches on top. Neovim merges extmarks by priority, so a
-    ---foreground-only override still combines with the row's background.
-    ---@param row integer zero-based
-    ---@param text string
-    ---@param selected boolean
-    local function paint_row(row, text, selected)
-      if #text == 0 then
-        return
+      local top = float.new_line()
+      local count_text = string.format("%d / %d", #visible, #all_items)
+      if query == "" then
+        float.add_chunk(top, " Search...", FHL.placeholder, 12)
+        cursor_col = 1
+      else
+        local room = math.max(8, width - float.dw(count_text) - 5)
+        float.add_chunk(top, " ", nil, 5)
+        local _, query_end = float.add_chunk(top, float.truncate(query, room), HL.prompt, 15)
+        cursor_col = query_end
       end
-      vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
-        end_row = row,
-        end_col = #text,
-        hl_group = HL.item,
-        priority = 5,
-      })
-      if selected then
-        vim.api.nvim_buf_set_extmark(buf, ns, row, 0, {
-          end_row = row,
-          end_col = #text,
-          hl_group = HL.selection,
-          priority = 10,
-        })
-      end
-      local ranges = query ~= "" and M.fuzzy_ranges(query, text) or nil
-      for _, range in ipairs(ranges or {}) do
-        vim.api.nvim_buf_set_extmark(buf, ns, row, range.s, {
-          end_col = range.e,
-          hl_group = HL.match,
-          priority = 30,
-        })
-      end
+      local pad = math.max(1, width - float.dw(float.line_text(top)) - float.dw(count_text) - 1)
+      float.add_chunk(top, string.rep(" ", pad))
+      float.add_chunk(top, count_text, HL.meta, 12)
+      builders[#builders + 1] = top
+      builders[#builders + 1] = float.rule(width, HL.separator)
     end
 
-    if empty then
-      vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, {
-        end_col = #lines[1],
-        hl_group = HL.empty,
-      })
+    local list_height = math.max(1, math.min(max_list_height, math.max(#visible, 1)))
+    local start_idx = 1
+    if #visible > list_height then
+      local focus = selected or 1
+      start_idx = math.max(1, math.min(focus - math.floor(list_height / 2), #visible - list_height + 1))
     end
 
-    local cursor = math.min(vim.api.nvim_win_get_cursor(win)[1], math.max(1, #visible))
-    if #visible > 0 then
-      pcall(vim.api.nvim_win_set_cursor, win, { cursor, 0 })
-      for i = 1, #visible do
-        paint_row(i - 1, lines[i] or "", i == cursor)
-      end
-      local line = visible[cursor]
-      if line and line.description and line.description ~= "" then
-        local desc = line.description:gsub("\n", " ")
-        if #desc > width - 6 then
-          desc = desc:sub(1, width - 8) .. "…"
+    if #visible == 0 then
+      local empty = float.new_line()
+      float.add_chunk(empty, "  no match", HL.empty, 12)
+      builders[#builders + 1] = empty
+    else
+      for slot = 1, list_height do
+        local idx = start_idx + slot - 1
+        local item = visible[idx]
+        if item then
+          local is_sel = idx == selected
+          local b = float.new_line()
+          local raw_label = float.one_line(format(item) or "")
+          local desc = (not opts.format and type(item.description) == "string") and float.one_line(item.description)
+            or ""
+          local desc_part = ""
+          if desc ~= "" and width > 28 then
+            local desc_room = math.min(math.floor(width * 0.42), 36)
+            desc_part = float.truncate(desc, math.max(6, desc_room))
+          end
+          local prefix = "  "
+          local gap = desc_part ~= "" and 2 or 0
+          local label_room = math.max(6, width - float.dw(prefix) - float.dw(desc_part) - gap - 1)
+          local label = float.truncate(raw_label, label_room)
+          float.add_chunk(b, prefix)
+          local label_hl, label_prio
+          if is_sel then
+            label_hl, label_prio = FHL.selection_item, 15
+          elseif custom_item then
+            label_hl, label_prio = HL.item, 5
+          end
+          local ls, le = float.add_chunk(b, label, label_hl, label_prio)
+          if desc_part ~= "" then
+            local pad = math.max(2, width - float.dw(float.line_text(b)) - float.dw(desc_part) - 1)
+            float.add_chunk(b, string.rep(" ", pad))
+            float.add_chunk(b, desc_part, HL.description, 15)
+          end
+          local used = float.dw(float.line_text(b))
+          if used < width then
+            float.add_chunk(b, string.rep(" ", width - used))
+          end
+          if is_sel then
+            b.spans[#b.spans + 1] = { s = 0, e = b.col, hl = HL.selection, priority = 10 }
+            if not filter_enabled then
+              cursor_row = #builders + 1
+              cursor_col = 0
+            end
+          end
+          if query ~= "" and le > ls then
+            local label_text = float.line_text(b):sub(ls + 1, le)
+            for _, range in ipairs(M.fuzzy_ranges(query, label_text) or {}) do
+              b.spans[#b.spans + 1] = {
+                s = ls + range.s,
+                e = ls + range.e,
+                hl = HL.match,
+                priority = 30,
+              }
+            end
+          end
+          builders[#builders + 1] = b
         end
-        vim.api.nvim_buf_set_extmark(buf, ns, cursor - 1, 0, {
-          virt_text = { { desc, HL.description } },
-          virt_text_pos = "eol",
-        })
       end
     end
-    if prompt_line then
-      vim.api.nvim_buf_set_extmark(buf, ns, prompt_line - 1, 0, {
-        end_row = prompt_line - 1,
-        end_col = #(lines[prompt_line] or ""),
-        hl_group = HL.prompt,
-      })
-    end
-    -- Keep the window height in sync with the filtered list.
-    local target = math.max(1, math.min(max_height, math.max(1, #visible))) + prompt_rows
+
+    -- Bottom rule + keycap footer.
+    builders[#builders + 1] = float.rule(width, HL.separator)
+    local hints = filter_enabled
+        and {
+          { "↑↓", "select" },
+          { "<C-u>", "clear" },
+          { "<CR>", "confirm" },
+          { "Esc", "close" },
+        }
+      or {
+        { "j/k", "select" },
+        { "<CR>", "confirm" },
+        { "Esc", "close" },
+      }
+    builders[#builders + 1] = float.footer(hints, width, { key_hl = FHL.key, text_hl = HL.footer })
+
+    float.render_lines(buf, ns, builders)
+    local target = math.max(3, math.min(#builders, (vim.o.lines or 24) - 2))
     pcall(vim.api.nvim_win_set_height, win, target)
+    pcall(vim.api.nvim_win_set_cursor, win, { cursor_row, cursor_col })
   end
 
   local function refilter()
@@ -293,6 +302,7 @@ local function internal_select(opts)
       end
       visible = matched
     end
+    selected = #visible > 0 and 1 or nil
     render()
   end
 
@@ -300,15 +310,21 @@ local function internal_select(opts)
     vim.keymap.set("n", lhs, rhs, { buffer = buf, nowait = true, silent = true })
   end
   local function move(delta)
-    local row = vim.api.nvim_win_get_cursor(win)[1] + delta
-    if row >= 1 and row <= #visible then
-      vim.api.nvim_win_set_cursor(win, { row, 0 })
-      render()
+    if #visible == 0 then
+      return
     end
+    selected = math.max(1, math.min(#visible, (selected or 1) + delta))
+    render()
   end
   map("<CR>", choose)
   map("<Esc>", cancel)
   map("<C-c>", cancel)
+  map("<Down>", function()
+    move(1)
+  end)
+  map("<Up>", function()
+    move(-1)
+  end)
   map("<C-n>", function()
     move(1)
   end)
@@ -316,34 +332,68 @@ local function internal_select(opts)
     move(-1)
   end)
   map("j", function()
-    move(1)
+    if not filter_enabled or query == "" then
+      move(1)
+    else
+      query = query .. "j"
+      refilter()
+    end
   end)
   map("k", function()
-    move(-1)
+    if not filter_enabled or query == "" then
+      move(-1)
+    else
+      query = query .. "k"
+      refilter()
+    end
+  end)
+  map("q", function()
+    if not filter_enabled or query == "" then
+      cancel()
+    else
+      query = query .. "q"
+      refilter()
+    end
   end)
   map("G", function()
-    if #visible > 0 then
-      vim.api.nvim_win_set_cursor(win, { #visible, 0 })
-      render()
+    if not filter_enabled or query == "" then
+      if #visible > 0 then
+        selected = #visible
+        render()
+      end
+    else
+      query = query .. "G"
+      refilter()
     end
   end)
   map("gg", function()
-    vim.api.nvim_win_set_cursor(win, { 1, 0 })
-    render()
-  end)
-  map("<BS>", function()
-    if query ~= "" then
-      query = query:sub(1, -2)
-      refilter()
+    if #visible > 0 then
+      selected = 1
+      render()
     end
   end)
 
   if filter_enabled then
-    for _, char in ipairs(vim.fn.split("abcdefghijklmnopqrstuvwxyz0123456789/-_.@", "\\zs")) do
-      vim.keymap.set("n", char, function()
-        query = query .. char
+    map("<BS>", function()
+      if query ~= "" then
+        local count = vim.fn.strchars(query)
+        query = vim.fn.strcharpart(query, 0, math.max(0, count - 1))
         refilter()
-      end, { buffer = buf, nowait = true, silent = true })
+      end
+    end)
+    map("<C-u>", function()
+      if query ~= "" then
+        query = ""
+        refilter()
+      end
+    end)
+    for _, char in ipairs(vim.fn.split("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-_.@: ", "\\zs")) do
+      if char ~= "j" and char ~= "k" and char ~= "q" and char ~= "G" then
+        vim.keymap.set("n", char, function()
+          query = query .. char
+          refilter()
+        end, { buffer = buf, nowait = true, silent = true })
+      end
     end
   end
 
@@ -365,109 +415,40 @@ local function internal_select(opts)
       end,
     })
   end
-  return { close = cancel }
+  return {
+    buf = buf,
+    win = win,
+    close = cancel,
+    move = move,
+    choose = choose,
+  }
 end
 
 ---------------------------------------------------------------------------
 -- public API
 ---------------------------------------------------------------------------
 
----@return "vim"|"internal"
-local function backend()
-  local ok, config = pcall(require, "ade.config")
-  if not ok then
-    return "vim"
-  end
-  local ui = config and config.defaults and config.defaults.ui
-  -- Prefer the live controller configuration when available.
-  local ok_state, controller = pcall(require, "ade.controller")
-  if ok_state then
-    local cfg = controller.state().config
-    if cfg and cfg.ui and cfg.ui.picker then
-      return cfg.ui.picker
-    end
-  end
-  if ui and ui.picker then
-    return ui.picker
-  end
-  return "vim"
-end
-
----Show a selector.
----
----With the default `ui.picker = "vim"` this delegates to `vim.ui.select`, so
----the user's own picker plugin is used. Choosing nothing (or dismissing the
----prompt) invokes `on_cancel`, which is what permission handling relies on.
----@param opts {title: string, items: AdePickerItem[], on_choice: fun(value: any), on_cancel?: fun(), width?: integer, height?: integer, format?: fun(item: AdePickerItem): string, filter?: boolean}
----@return {close: fun()}|nil handle when the picker can be closed from outside
+---Show a selector using the built-in floating picker.
+---@param opts {title: string, items: AdePickerItem[], on_choice: fun(value: any, item?: AdePickerItem), on_cancel?: fun(), width?: integer, height?: integer, format?: fun(item: AdePickerItem): string, filter?: boolean, focus?: boolean, dismiss_on_leave?: boolean}
+---@return {close: fun(), buf: integer, win: integer}|nil handle
 function M.select(opts)
   local items = opts.items or {}
   if #items == 0 then
     vim.notify("ade.nvim: nothing to select", vim.log.levels.WARN)
-    return
+    return nil
   end
-
-  if backend() == "internal" then
-    return internal_select(opts)
-  end
-
-  local format_item = make_formatter(items, opts)
-  local settled = false
-
-  local function settle()
-    if settled then
-      return false
-    end
-    settled = true
-    return true
-  end
-
-  local select_opts = {
-    prompt = opts.title,
-    format_item = format_item,
-    kind = "ade_select",
-  }
-  local snacks_config = highlights.snacks_picker_config()
-  if snacks_config then
-    select_opts.snacks = { config = snacks_config }
-  end
-
-  vim.ui.select(items, select_opts, function(item)
-    if not settle() then
-      return
-    end
-    if item == nil then
-      -- Dismissing the prompt is a cancellation, not a silent no-op: callers
-      -- such as permission handling depend on being told.
-      if opts.on_cancel then
-        opts.on_cancel()
-      end
-      return
-    end
-    if opts.on_choice then
-      opts.on_choice(item.value, item)
-    end
-  end)
-  return {
-    close = function()
-      settled = true
-    end,
-  }
+  return internal_select(opts)
 end
 
----Yes/no confirmation, also routed through `vim.ui.select`.
+---Yes/no confirmation routed through Neovim's `vim.ui.input`.
 ---@param title string
 ---@param on_choice fun(choice: string)
 function M.confirm(title, on_choice)
-  M.select({
-    title = title,
-    items = {
-      { label = "Yes", value = "yes" },
-      { label = "No", value = "no" },
-    },
-    on_choice = on_choice,
-    filter = false,
-  })
+  float.confirm(title, function(accepted)
+    if on_choice then
+      on_choice(accepted and "yes" or "no")
+    end
+  end)
 end
 
 -- Exposed for tests.

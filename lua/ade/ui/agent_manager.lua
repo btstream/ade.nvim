@@ -1,17 +1,21 @@
--- The agent manager window, modelled on `:Mason`.
+-- The agent package manager window (`:Ade agents install` / `I` in `:Ade agents`).
 --
--- One float lists every agent grouped by state (running, installed, available,
--- not managed). Keys act on the agent under the cursor; installs run in the
--- background, several at once, and their npm output streams under the row. The
--- window stays usable while that happens: it re-renders on every service event
--- and keeps the cursor on the same agent.
+-- Styled after `ade.ui.model_switcher` using the shared `ade.ui.float` chrome:
+-- top summary bar + refresh glyph, horizontal rules, section-grouped rows with
+-- full-width selection highlight and right-aligned status badges, expandable
+-- `<CR>` details, live install log streaming, adaptive height, and a keycap
+-- footer.
 --
 -- The window owns no decisions. It renders what `app/agent_manager` reports and
 -- calls its actions; locking, npm and the transaction live behind that boundary.
 local M = {}
 
 local NS = vim.api.nvim_create_namespace("ade_agent_manager")
+local float = require("ade.ui.float")
+local highlights = require("ade.ui.highlights")
 local Icons = require("ade.ui.icons")
+
+local FHL = highlights.float
 
 local function frames()
   return Icons.frames(true) or { "" }
@@ -21,25 +25,29 @@ local function marker(key)
   local icon = Icons.glyph(key)
   return icon ~= "" and (icon .. " ") or ""
 end
+
 local LIVE_LOG_LINES = 6
 local DETAIL_LOG_LINES = 20
 
-local HL = {
-  AdeAgentsHeader = { link = "Title" },
-  AdeAgentsHeading = { link = "Label" },
-  AdeAgentsKey = { link = "Special" },
-  AdeAgentsInstalled = { link = "DiagnosticOk" },
-  AdeAgentsPending = { link = "DiagnosticWarn" },
-  AdeAgentsError = { link = "DiagnosticError" },
-  AdeAgentsMuted = { link = "Comment" },
-  AdeAgentsName = { link = "Function" },
-  AdeAgentsVersion = { link = "Number" },
-  AdeAgentsUpdate = { link = "DiagnosticInfo" },
+local HL_NAMES = {
+  "AdeAgentsHeader",
+  "AdeAgentsHeading",
+  "AdeAgentsKey",
+  "AdeAgentsInstalled",
+  "AdeAgentsPending",
+  "AdeAgentsError",
+  "AdeAgentsMuted",
+  "AdeAgentsName",
+  "AdeAgentsVersion",
+  "AdeAgentsUpdate",
 }
 
 local function define_highlights()
-  for name, spec in pairs(HL) do
-    pcall(vim.api.nvim_set_hl, 0, name, vim.tbl_extend("force", { default = true }, spec))
+  for _, name in ipairs(HL_NAMES) do
+    local spec = highlights.groups[name]
+    if spec then
+      pcall(vim.api.nvim_set_hl, 0, name, vim.tbl_extend("force", { default = true }, spec))
+    end
   end
 end
 
@@ -51,30 +59,48 @@ local PHASE_TEXT = {
   removed = "removing",
 }
 
----A line builder that records highlight spans as it goes.
+---A line builder that records highlight spans (with priorities) and row metadata.
 local function builder()
-  local b = { lines = {}, hls = {}, ids = {} }
+  local b = { lines = {}, hls = {}, ids = {}, headlines = {} }
 
-  ---Append one line made of `{text, hl}` chunks.
+  ---Append one line made of `{text, hl, priority}` chunks.
   ---@param chunks table[]
   ---@param id string|nil agent the line belongs to (for cursor actions)
-  function b.add(chunks, id)
+  ---@param is_headline boolean|nil
+  function b.add(chunks, id, is_headline)
     local text, col = "", 0
     local lnum = #b.lines
     for _, chunk in ipairs(chunks) do
-      local piece = chunk[1] or ""
+      local piece = (tostring(chunk[1] or "")):gsub("[\r\n]", " ")
       if chunk[2] and piece ~= "" then
-        b.hls[#b.hls + 1] = { lnum, col, col + #piece, chunk[2] }
+        b.hls[#b.hls + 1] = { lnum, col, col + #piece, chunk[2], chunk[3] or 12 }
       end
       text = text .. piece
       col = col + #piece
     end
     b.lines[#b.lines + 1] = text
     b.ids[#b.lines] = id
+    if is_headline and id then
+      b.headlines[#b.headlines + 1] = { lnum = #b.lines, id = id }
+    end
+    return #b.lines, col
   end
 
-  function b.blank()
-    b.add({ { "" } })
+  function b.add_span(lnum, s, e, hl, priority)
+    if e > s and hl then
+      b.hls[#b.hls + 1] = { lnum - 1, s, e, hl, priority or 12 }
+    end
+  end
+
+  function b.add_line_builder(line_buf, id)
+    local text = float.line_text(line_buf):gsub("[\r\n]", " ")
+    local lnum = #b.lines
+    b.lines[#b.lines + 1] = text
+    b.ids[#b.lines] = id
+    for _, span in ipairs(line_buf.spans or {}) do
+      b.hls[#b.hls + 1] = { lnum, span.s, span.e, span.hl, span.priority or 12 }
+    end
+    return #b.lines
   end
 
   return b
@@ -114,35 +140,90 @@ local function command_line(row)
 end
 
 ---Append the last `count` log lines, indented.
-local function add_log(b, row, count)
+local function add_log(b, row, count, width)
   local log = row.log or {}
   local first = math.max(1, #log - count + 1)
+  local room = math.max(12, width - 8)
   for index = first, #log do
-    b.add({ { "      " }, { log[index], "AdeAgentsMuted" } }, row.id)
+    b.add({ { "      " }, { float.truncate(log[index], room), "AdeAgentsMuted", 12 } }, row.id)
   end
 end
 
----The headline for one agent.
+---@param row table
+---@param section string
+---@return string|nil text, string|nil hl
+local function right_badge(row, section)
+  if row.current then
+    return "active", FHL.active_item
+  end
+  if section == "running" then
+    return "running", "AdeAgentsPending"
+  elseif section == "installed" then
+    return row.status == "broken" and "broken" or "managed",
+      row.status == "broken" and "AdeAgentsError" or "AdeAgentsMuted"
+  elseif section == "available" then
+    if row.available and row.source == "external" and executable(row.command) then
+      return "PATH", "AdeAgentsMuted"
+    end
+    return "not installed", "AdeAgentsMuted"
+  end
+  if row.available then
+    return executable(row.command) and "PATH" or "missing",
+      executable(row.command) and "AdeAgentsMuted" or "AdeAgentsError"
+  end
+  return "unavailable", "AdeAgentsError"
+end
+
+---The headline and expanded detail for one agent.
 ---@param b table
 ---@param row table
 ---@param opts table
-local function add_row(b, row, opts)
-  local chunks = { { "    " } }
+---@param width integer
+---@param name_col integer
+local function add_row(b, row, opts, width, name_col)
   local section = M.section(row)
   local outcome = row.outcome
+  local selected = opts.selected_id ~= nil and opts.selected_id == row.id
+
+  local line = float.new_line()
+  float.add_chunk(line, "  ")
   if section == "running" then
-    chunks[#chunks + 1] = { opts.spinner .. " ", "AdeAgentsPending" }
+    float.add_chunk(line, opts.spinner .. " ", "AdeAgentsPending", 18)
   elseif row.status == "broken" or (outcome and outcome.phase == "failed") then
-    chunks[#chunks + 1] = { marker("agent_error"), "AdeAgentsError" }
+    float.add_chunk(line, marker("agent_error"), "AdeAgentsError", 18)
   elseif section == "installed" then
-    chunks[#chunks + 1] = { marker("agent_installed"), "AdeAgentsInstalled" }
+    float.add_chunk(line, marker("agent_installed"), "AdeAgentsInstalled", 18)
   elseif section == "external" then
-    chunks[#chunks + 1] =
-      { marker("agent_system"), executable(row.command) and "AdeAgentsInstalled" or "AdeAgentsMuted" }
+    float.add_chunk(
+      line,
+      marker("agent_system"),
+      executable(row.command) and "AdeAgentsInstalled" or "AdeAgentsMuted",
+      18
+    )
   else
-    chunks[#chunks + 1] = { marker("agent_missing"), "AdeAgentsMuted" }
+    float.add_chunk(line, marker("agent_missing"), "AdeAgentsMuted", 18)
   end
-  chunks[#chunks + 1] = { row.id, "AdeAgentsName" }
+
+  local id_text = float.one_line(row.id)
+  local name_hl = selected and FHL.selection_item or (row.current and FHL.active_item or nil)
+  float.add_chunk(line, id_text, name_hl, 15)
+  local name_pad = math.max(1, name_col - float.dw(id_text))
+  float.add_chunk(line, string.rep(" ", name_pad))
+
+  local badge_text, badge_hl = right_badge(row, section)
+  local badge_w = badge_text and (float.dw(badge_text) + 2) or 0
+  local middle_room = math.max(8, width - float.dw(float.line_text(line)) - badge_w - 1)
+
+  local function push_mid(text, hl)
+    if middle_room <= 0 or not text or text == "" then
+      return
+    end
+    local piece = float.dw(text) <= middle_room and text or float.truncate(text, middle_room)
+    if piece ~= "" then
+      float.add_chunk(line, piece, hl, 15)
+      middle_room = middle_room - float.dw(piece)
+    end
+  end
 
   if section == "running" then
     local task = row.task
@@ -150,55 +231,70 @@ local function add_row(b, row, opts)
     if task.action == "uninstall" then
       text = "uninstalling"
     end
-    chunks[#chunks + 1] = { " " }
-    chunks[#chunks + 1] = { text, "AdeAgentsPending" }
+    push_mid(text, "AdeAgentsPending")
     if task.version then
-      chunks[#chunks + 1] = { " " .. task.version, "AdeAgentsVersion" }
+      push_mid(" " .. tostring(task.version), "AdeAgentsVersion")
     end
   elseif section == "installed" then
     if row.install and row.install.version then
-      chunks[#chunks + 1] = { " " .. row.install.version, "AdeAgentsVersion" }
+      push_mid(tostring(row.install.version), "AdeAgentsVersion")
     end
     if row.status == "broken" then
-      chunks[#chunks + 1] = { " broken — press i to reinstall", "AdeAgentsError" }
+      push_mid(" broken — press i to reinstall", "AdeAgentsError")
     elseif row.outdated then
-      chunks[#chunks + 1] = { " " .. marker("agent_update") .. row.latest, "AdeAgentsUpdate" }
-      chunks[#chunks + 1] = { " (press u to update)", "AdeAgentsMuted" }
+      push_mid(" " .. marker("agent_update") .. tostring(row.latest), "AdeAgentsUpdate")
     end
   elseif section == "available" then
-    chunks[#chunks + 1] = { " " .. tostring(row.package), "AdeAgentsMuted" }
-    if row.available and row.source == "external" and executable(row.command) then
-      chunks[#chunks + 1] = { "  using " .. command_line(row) .. " from PATH", "AdeAgentsMuted" }
-    end
+    push_mid(tostring(row.package or ""), "AdeAgentsMuted")
   else
     if row.available then
-      local found = executable(row.command)
-      chunks[#chunks + 1] = { " " .. command_line(row), "AdeAgentsMuted" }
-      if not found then
-        chunks[#chunks + 1] = { "  not found on PATH", "AdeAgentsError" }
+      push_mid(command_line(row), "AdeAgentsMuted")
+      if not executable(row.command) then
+        push_mid("  not found on PATH", "AdeAgentsError")
       end
     else
-      chunks[#chunks + 1] = { " unavailable", "AdeAgentsError" }
+      push_mid("unavailable", "AdeAgentsError")
     end
   end
   if outcome and outcome.phase == "failed" and section ~= "running" then
-    chunks[#chunks + 1] = { "  " .. (outcome.action or "") .. " failed", "AdeAgentsError" }
+    push_mid("  " .. (outcome.action or "") .. " failed", "AdeAgentsError")
   end
-  if row.current then
-    chunks[#chunks + 1] = { "  (current)", "AdeAgentsKey" }
+
+  if badge_text then
+    local pad = math.max(2, width - float.dw(float.line_text(line)) - float.dw(badge_text) - 1)
+    float.add_chunk(line, string.rep(" ", pad))
+    float.add_chunk(line, badge_text, badge_hl, 15)
   end
-  b.add(chunks, row.id)
+  local used = float.dw(float.line_text(line))
+  if used < width then
+    float.add_chunk(line, string.rep(" ", width - used))
+  end
+
+  local lnum = b.add_line_builder(line, row.id)
+  b.headlines[#b.headlines + 1] = { lnum = lnum, id = row.id }
+  if selected then
+    b.add_span(lnum, 0, line.col, FHL.selection, 10)
+  end
 
   if section == "running" then
-    add_log(b, row, LIVE_LOG_LINES)
+    add_log(b, row, LIVE_LOG_LINES, width)
   elseif not opts.expanded[row.id] and outcome and outcome.phase == "failed" then
-    b.add({ { "      " }, { tostring(outcome.message), "AdeAgentsError" } }, row.id)
+    b.add(
+      { { "      " }, { float.truncate(tostring(outcome.message), math.max(12, width - 8)), "AdeAgentsError", 15 } },
+      row.id
+    )
   end
 
   if opts.expanded[row.id] then
     local function detail(label, value, hl)
       if value ~= nil and value ~= "" then
-        b.add({ { "      " }, { label .. ": ", "AdeAgentsHeading" }, { tostring(value), hl } }, row.id)
+        local padded_label = label .. string.rep(" ", math.max(1, 10 - #label))
+        local room = math.max(12, width - 17)
+        b.add({
+          { "      " },
+          { padded_label, "AdeAgentsMuted", 12 },
+          { float.truncate(tostring(value), room), hl, 15 },
+        }, row.id)
       end
     end
     detail("Title", row.title)
@@ -210,7 +306,7 @@ local function add_row(b, row, opts)
     end
     detail("Homepage", row.homepage)
     if row.status ~= "not_installed" then
-      detail("Location", row.root)
+      detail("Location", row.root, "AdeAgentsMuted")
     end
     if row.available then
       detail("Launch", string.format("[%s] %s", tostring(row.source), command_line(row)))
@@ -227,8 +323,8 @@ local function add_row(b, row, opts)
       detail("Error", outcome.message, "AdeAgentsError")
     end
     if row.log and #row.log > 0 and section ~= "running" then
-      b.add({ { "      " }, { "Last log:", "AdeAgentsHeading" } }, row.id)
-      add_log(b, row, DETAIL_LOG_LINES)
+      b.add({ { "      " }, { "Last log", "AdeAgentsHeading", 12 } }, row.id)
+      add_log(b, row, DETAIL_LOG_LINES, width)
     end
   end
 end
@@ -250,70 +346,128 @@ local HELP = {
 ---Render the whole window.
 ---@param rows table[]
 ---@param opts {expanded?: table<string, boolean>, spinner?: string, help?: boolean,
----  checking?: boolean, toolchain?: string|nil}|nil
----@return {lines: string[], hls: table[], ids: table<integer, string>}
+---  checking?: boolean, toolchain?: string|nil, width?: integer, selected_id?: string|nil}|nil
+---@return {lines: string[], hls: table[], ids: table<integer, string>, headlines: {lnum: integer, id: string}[]}
 function M.render(rows, opts)
   opts = opts or {}
   opts.expanded = opts.expanded or {}
   opts.spinner = opts.spinner or frames()[1]
+  local width = math.max(54, tonumber(opts.width) or 86)
   local b = builder()
-  b.add({ { " ade.nvim", "AdeAgentsHeader" }, { " · agents", "AdeAgentsMuted" } })
-  b.add({
-    { " " },
-    { "i", "AdeAgentsKey" },
-    { " install  " },
-    { "u", "AdeAgentsKey" },
-    { " update  " },
-    { "U", "AdeAgentsKey" },
-    { " update all  " },
-    { "X", "AdeAgentsKey" },
-    { " uninstall  " },
-    { "C", "AdeAgentsKey" },
-    { " check  " },
-    { "x", "AdeAgentsKey" },
-    { " cancel  " },
-    { "s", "AdeAgentsKey" },
-    { " use  " },
-    { "g?", "AdeAgentsKey" },
-    { " help" },
-  })
-  if opts.checking then
-    b.add({ { " " .. opts.spinner .. " checking for newer versions…", "AdeAgentsPending" } })
-  end
-  if opts.toolchain then
-    b.add({ { " " .. marker("agent_warning") .. opts.toolchain, "AdeAgentsError" } })
-  end
-  b.blank()
-
-  if opts.help then
-    b.add({ { " Keys", "AdeAgentsHeading" } })
-    for _, entry in ipairs(HELP) do
-      b.add({ { "    " }, { string.format("%-6s", entry[1]), "AdeAgentsKey" }, { entry[2] } })
-    end
-    b.blank()
-  end
 
   local groups = { running = {}, installed = {}, available = {}, external = {} }
-  for _, row in ipairs(rows) do
-    local list = groups[M.section(row)]
+  local outdated_count = 0
+  local max_id = 6
+  for _, row in ipairs(rows or {}) do
+    local sec = M.section(row)
+    local list = groups[sec]
     list[#list + 1] = row
+    if row.outdated then
+      outdated_count = outdated_count + 1
+    end
+    max_id = math.max(max_id, float.dw(row.id))
   end
+  local name_col = math.min(20, max_id) + 1
+
+  -- Top status bar (matches `Models & Agents` and `Running Agents`).
+  local top = float.new_line()
+  local refresh_glyph = Icons.glyph("refresh", "↻")
+  if opts.checking then
+    float.add_chunk(top, " " .. opts.spinner .. " Checking for newer versions…", "AdeAgentsPending", 15)
+  else
+    local parts = {}
+    if #groups.running > 0 then
+      parts[#parts + 1] = { string.format("%d running", #groups.running), "AdeAgentsPending" }
+    end
+    if #groups.installed > 0 then
+      parts[#parts + 1] = { string.format("%d installed", #groups.installed), "AdeAgentsMuted" }
+    end
+    if #groups.available > 0 then
+      parts[#parts + 1] = { string.format("%d available", #groups.available), "AdeAgentsMuted" }
+    end
+    if #groups.external > 0 then
+      parts[#parts + 1] = { string.format("%d unmanaged", #groups.external), "AdeAgentsMuted" }
+    end
+    if outdated_count > 0 then
+      parts[#parts + 1] = {
+        string.format("%d update%s", outdated_count, outdated_count == 1 and "" or "s"),
+        "AdeAgentsUpdate",
+      }
+    end
+    if #parts == 0 then
+      float.add_chunk(top, " No agents configured", "AdeAgentsMuted", 12)
+    else
+      float.add_chunk(top, " ")
+      for i, part in ipairs(parts) do
+        if i > 1 then
+          float.add_chunk(top, " · ", FHL.separator, 12)
+        end
+        float.add_chunk(top, part[1], part[2], 12)
+      end
+    end
+  end
+  local pad = math.max(1, width - float.dw(float.line_text(top)) - float.dw(refresh_glyph) - 1)
+  float.add_chunk(top, string.rep(" ", pad))
+  float.add_chunk(top, refresh_glyph, FHL.refresh, 15)
+  b.add_line_builder(top)
+  b.add_line_builder(float.rule(width))
+
+  if opts.toolchain then
+    b.add({
+      { "  " .. marker("agent_warning"), FHL.warn, 15 },
+      { float.truncate(opts.toolchain, math.max(16, width - 6)), FHL.warn, 15 },
+    })
+  end
+
+  if opts.help then
+    b.add({ { "  Keys", "AdeAgentsHeading", 12 } })
+    for _, entry in ipairs(HELP) do
+      b.add({
+        { "    " },
+        { string.format("%-6s", entry[1]), "AdeAgentsKey", 15 },
+        { entry[2], "AdeAgentsMuted", 12 },
+      })
+    end
+    b.add({ { "  " .. string.rep("─", math.max(4, width - 4)), FHL.separator, 5 } })
+  end
+
   local sections = {
     { "running", "Running" },
     { "installed", "Installed" },
     { "available", "Available" },
     { "external", "Not managed" },
   }
+  local shown_sections = 0
   for _, section in ipairs(sections) do
     local list = groups[section[1]]
     if #list > 0 then
-      b.add({ { "  " .. section[2], "AdeAgentsHeading" }, { string.format(" (%d)", #list), "AdeAgentsMuted" } })
-      for _, row in ipairs(list) do
-        add_row(b, row, opts)
+      if shown_sections > 0 then
+        b.add({ { "  " .. string.rep("─", math.max(4, width - 4)), FHL.separator, 5 } })
       end
-      b.blank()
+      shown_sections = shown_sections + 1
+      b.add({
+        { "  " .. section[2], "AdeAgentsHeading", 12 },
+        { string.format(" (%d)", #list), "AdeAgentsMuted", 12 },
+      })
+      for _, row in ipairs(list) do
+        add_row(b, row, opts, width, name_col)
+      end
     end
   end
+
+  b.add_line_builder(float.rule(width))
+  b.add_line_builder(float.footer({
+    { "i", "install" },
+    { "u", "update" },
+    { "U", "all" },
+    { "X", "remove" },
+    { "C", "check" },
+    { "x", "cancel" },
+    { "<CR>", "details" },
+    { "s", "use" },
+    { "g?", "help" },
+    { "q", "close" },
+  }, width, { key_hl = "AdeAgentsKey", text_hl = "AdeAgentsMuted" }))
   return b
 end
 
@@ -328,6 +482,9 @@ function M.new(deps)
     expanded = {},
     help = false,
     ids = {},
+    headlines = {},
+    selected_id = nil,
+    width = 86,
     frame = 1,
     timer = nil,
   }, { __index = M })
@@ -378,72 +535,100 @@ function M:close()
   end
 end
 
----The agent on the cursor line (or the nearest agent line above it).
+---The agent on the cursor line (or the currently selected agent).
 ---@return string|nil
 function M:current_id()
   if not self:is_open() then
     return nil
   end
   local lnum = vim.api.nvim_win_get_cursor(self.win)[1]
-  return self.ids[lnum]
+  return self.ids[lnum] or self.selected_id
 end
 
----Redraw from the manager's current state, keeping the cursor on its agent.
-function M:refresh()
+---Redraw from the manager's current state, keeping selection on the same agent.
+---@param opts {keep_selected?: boolean}|nil
+function M:refresh(opts)
   if not (self.buf and vim.api.nvim_buf_is_valid(self.buf)) then
     return
   end
   local manager = self.deps.manager
-  local cursor_id, offset
-  if self:is_open() then
+  local rows = manager:list()
+  local cursor_id = self.selected_id
+  if self:is_open() and not (opts and opts.keep_selected) then
     local lnum = vim.api.nvim_win_get_cursor(self.win)[1]
-    cursor_id = self.ids[lnum]
-    if cursor_id then
-      -- Remember how far into the agent's block the cursor is.
-      local first = lnum
-      while first > 1 and self.ids[first - 1] == cursor_id do
-        first = first - 1
-      end
-      offset = lnum - first
+    if self.ids[lnum] then
+      cursor_id = self.ids[lnum]
     end
   end
+  local valid_id = false
+  if cursor_id then
+    for _, row in ipairs(rows or {}) do
+      if row.id == cursor_id then
+        valid_id = true
+        break
+      end
+    end
+  end
+  if not valid_id then
+    cursor_id = nil
+    local first_probe = M.render(rows, {
+      expanded = self.expanded,
+      spinner = frames()[self.frame],
+      help = self.help,
+      checking = manager.is_checking and manager:is_checking() or false,
+      toolchain = self.toolchain_problem,
+      width = self.width,
+    })
+    if first_probe.headlines[1] then
+      cursor_id = first_probe.headlines[1].id
+    end
+  end
+  self.selected_id = cursor_id
 
-  local rendered = M.render(manager:list(), {
+  local rendered = M.render(rows, {
     expanded = self.expanded,
     spinner = frames()[self.frame],
     help = self.help,
     checking = manager.is_checking and manager:is_checking() or false,
     toolchain = self.toolchain_problem,
+    width = self.width,
+    selected_id = self.selected_id,
   })
   self.ids = rendered.ids
+  self.headlines = rendered.headlines
   vim.bo[self.buf].modifiable = true
   vim.api.nvim_buf_set_lines(self.buf, 0, -1, false, rendered.lines)
   vim.bo[self.buf].modifiable = false
   vim.api.nvim_buf_clear_namespace(self.buf, NS, 0, -1)
   for _, hl in ipairs(rendered.hls) do
-    pcall(vim.api.nvim_buf_set_extmark, self.buf, NS, hl[1], hl[2], { end_col = hl[3], hl_group = hl[4] })
+    pcall(vim.api.nvim_buf_set_extmark, self.buf, NS, hl[1], hl[2], {
+      end_col = hl[3],
+      hl_group = hl[4],
+      priority = hl[5] or 12,
+    })
   end
 
   if self:is_open() then
+    local target_height = math.max(8, math.min(#rendered.lines, (vim.o.lines or 24) - 6))
+    local row_pos, col_pos = float.center(self.width, target_height)
+    pcall(vim.api.nvim_win_set_config, self.win, {
+      relative = "editor",
+      width = self.width,
+      height = target_height,
+      row = row_pos,
+      col = col_pos,
+    })
     local target
-    if cursor_id then
-      for lnum = 1, #rendered.lines do
-        if rendered.ids[lnum] == cursor_id then
-          target = lnum + (offset or 0)
-          if rendered.ids[target] ~= cursor_id then
-            target = lnum
-          end
+    if self.selected_id then
+      for _, h in ipairs(self.headlines) do
+        if h.id == self.selected_id then
+          target = h.lnum
           break
         end
       end
     end
-    if not target then
-      for lnum = 1, #rendered.lines do
-        if rendered.ids[lnum] then
-          target = lnum
-          break
-        end
-      end
+    if not target and self.headlines[1] then
+      target = self.headlines[1].lnum
     end
     if target then
       pcall(vim.api.nvim_win_set_cursor, self.win, { target, 0 })
@@ -452,15 +637,31 @@ function M:refresh()
   self:sync_timer()
 end
 
+---Move selection across agent headlines.
+---@param delta integer
+function M:move(delta)
+  local list = self.headlines or {}
+  if #list == 0 then
+    return
+  end
+  local current = self:current_id() or self.selected_id
+  local index = 1
+  for i, h in ipairs(list) do
+    if h.id == current then
+      index = i
+      break
+    end
+  end
+  index = math.max(1, math.min(#list, index + delta))
+  self.selected_id = list[index].id
+  self:refresh({ keep_selected = true })
+end
+
 ---Put the cursor on an agent's headline.
 ---@param id string
 function M:focus_agent(id)
-  for lnum = 1, vim.api.nvim_buf_line_count(self.buf) do
-    if self.ids[lnum] == id then
-      pcall(vim.api.nvim_win_set_cursor, self.win, { lnum, 0 })
-      return
-    end
-  end
+  self.selected_id = id
+  self:refresh({ keep_selected = true })
 end
 
 ---@param lhs string
@@ -504,28 +705,59 @@ function M:open()
     return
   end
   self.buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[self.buf].buftype = "nofile"
   vim.bo[self.buf].bufhidden = "wipe"
+  vim.bo[self.buf].swapfile = false
   vim.bo[self.buf].filetype = "ade_agents"
   vim.bo[self.buf].modifiable = false
-  local width = math.min(110, math.max(60, math.floor(vim.o.columns * 0.8)))
-  local height = math.max(12, math.floor((vim.o.lines - vim.o.cmdheight) * 0.8))
-  self.win = vim.api.nvim_open_win(self.buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-    style = "minimal",
-    border = "rounded",
-    title = " Agents ",
-    title_pos = "center",
-  })
-  vim.wo[self.win].cursorline = true
-  vim.wo[self.win].wrap = false
+  self.width = math.min(104, math.max(60, (vim.o.columns or 80) - 8))
+  local height = math.max(8, math.min(16, (vim.o.lines or 24) - 6))
+  self.win = vim.api.nvim_open_win(
+    self.buf,
+    true,
+    float.win_config({
+      title = "Agent Packages",
+      width = self.width,
+      height = height,
+    })
+  )
+  float.style_window(self.win, { cursorline = false, wrap = false })
   self:probe_toolchain()
   self:refresh()
 
   local manager = self.deps.manager
+  self:map("j", function()
+    self:move(1)
+  end)
+  self:map("<Down>", function()
+    self:move(1)
+  end)
+  self:map("<C-n>", function()
+    self:move(1)
+  end)
+  self:map("k", function()
+    self:move(-1)
+  end)
+  self:map("<Up>", function()
+    self:move(-1)
+  end)
+  self:map("<C-p>", function()
+    self:move(-1)
+  end)
+  self:map("G", function()
+    local list = self.headlines or {}
+    if #list > 0 then
+      self.selected_id = list[#list].id
+      self:refresh({ keep_selected = true })
+    end
+  end)
+  self:map("gg", function()
+    local list = self.headlines or {}
+    if #list > 0 then
+      self.selected_id = list[1].id
+      self:refresh({ keep_selected = true })
+    end
+  end)
   self:map(
     "i",
     self:on_agent(function(id)
@@ -602,6 +834,27 @@ function M:open()
   end)
   self:map("<Esc>", function()
     self:close()
+  end)
+  self:map("<LeftMouse>", function()
+    if not self:is_open() then
+      return
+    end
+    local pos = vim.fn.getmousepos()
+    if not pos or pos.winid ~= self.win then
+      return
+    end
+    local lnum = tonumber(pos.line) or 0
+    if lnum == 1 and (tonumber(pos.column) or 0) >= self.width - 2 then
+      if manager.check_outdated then
+        manager:check_outdated()
+      end
+      self:refresh()
+      return
+    end
+    if self.ids[lnum] then
+      self.selected_id = self.ids[lnum]
+      self:refresh({ keep_selected = true })
+    end
   end)
 
   self.augroup = vim.api.nvim_create_augroup("AdeAgentManager", { clear = true })

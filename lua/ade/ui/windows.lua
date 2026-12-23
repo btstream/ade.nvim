@@ -44,27 +44,54 @@ end
 ---Open the keymap cheat sheet in a floating window.
 ---@param keymaps_config table|nil resolved `keymaps` configuration
 function M.show_help(keymaps_config)
-  local lines = M.help_lines(keymaps_config)
+  local float = require("ade.ui.float")
+  local highlights = require("ade.ui.highlights")
+  local FHL = highlights.float
+  local raw_lines = M.help_lines(keymaps_config)
+  local width = math.min(72, math.max(46, vim.o.columns - 8))
+  local builders = {}
+  local ns = vim.api.nvim_create_namespace("ade_help")
+  for _, line in ipairs(raw_lines) do
+    local b = float.new_line()
+    if line == "# ade.nvim" then
+      float.add_chunk(b, "ade.nvim", FHL.query, 15)
+    elseif line == "Composer" or line == "Transcript" then
+      float.add_chunk(b, line, FHL.section, 15)
+    elseif line:match("^  %S") then
+      local keys, desc = line:match("^(  .-%s%s+)(.+)$")
+      if keys and desc then
+        float.add_chunk(b, keys, FHL.key, 12)
+        float.add_chunk(b, desc, nil, 12)
+      else
+        float.add_chunk(b, line, nil, 12)
+      end
+    elseif line == "The panel hides without stopping the agent." then
+      float.add_chunk(b, line, FHL.description, 12)
+    else
+      float.add_chunk(b, line, nil, 12)
+    end
+    builders[#builders + 1] = b
+  end
+  builders[#builders + 1] = float.rule(width)
+  builders[#builders + 1] = float.footer({ { "q / Esc", "close" } }, width)
+
   local buf = vim.api.nvim_create_buf(false, true)
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].filetype = "markdown"
-  vim.bo[buf].modifiable = false
-  -- Closing the window must not leave the buffer behind; repeated `:Ade help`
-  -- used to accumulate one hidden buffer per invocation.
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].swapfile = false
   vim.bo[buf].bufhidden = "wipe"
-  local width = math.min(70, vim.o.columns - 8)
-  local height = math.min(#lines, vim.o.lines - 6)
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    style = "minimal",
-    border = "rounded",
-    title = " ade.nvim ",
-    title_pos = "center",
-    width = width,
-    height = height,
-    row = math.floor((vim.o.lines - height) / 2),
-    col = math.floor((vim.o.columns - width) / 2),
-  })
+  vim.bo[buf].filetype = "ade_help"
+  float.render_lines(buf, ns, builders)
+  local height = math.min(#builders, vim.o.lines - 6)
+  local win = vim.api.nvim_open_win(
+    buf,
+    true,
+    float.win_config({
+      title = "ade.nvim",
+      width = width,
+      height = height,
+    })
+  )
+  float.style_window(win, { wrap = false })
   local function close()
     pcall(vim.api.nvim_win_close, win, true)
   end

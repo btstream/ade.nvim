@@ -469,6 +469,79 @@ return function(t)
       pcall(vim.api.nvim_win_close, other, true)
     end)
 
+    t.it("moves selection across headlines with j, k, G, gg and mouse click", function()
+      local rows = rows_for({ claude = { status = "installed", source = "managed", install = { version = "1.0.0" } } })
+      rows[2].installable = true
+      rows[#rows + 1] = {
+        id = "opencode",
+        title = "opencode",
+        status = "not_installed",
+        source = "external",
+        command = "opencode",
+        available = true,
+        requires = {},
+      }
+      local ui = AgentManagerUI.new({
+        manager = {
+          list = function()
+            return rows
+          end,
+        },
+        config = function()
+          return { manager = {} }
+        end,
+        on_use = function() end,
+      })
+      ui:open()
+      t.cleanup(function()
+        ui:close()
+      end)
+
+      local maps = {}
+      for _, map in ipairs(vim.api.nvim_buf_get_keymap(ui.buf, "n")) do
+        maps[map.lhs] = map.callback
+      end
+
+      t.eq("claude", ui:current_id())
+      local first_line = vim.api.nvim_win_get_cursor(ui.win)[1]
+
+      maps.j()
+      t.eq("pi", ui:current_id(), "j must advance selection to the next agent")
+      t.truthy(vim.api.nvim_win_get_cursor(ui.win)[1] > first_line)
+
+      maps.j()
+      t.eq("opencode", ui:current_id(), "j must cross section dividers")
+
+      maps.k()
+      t.eq("pi", ui:current_id(), "k must move back to the previous agent")
+
+      maps.G()
+      t.eq("opencode", ui:current_id(), "G must jump to the last agent")
+
+      maps.gg()
+      t.eq("claude", ui:current_id(), "gg must jump to the first agent")
+
+      -- Clicking another agent row must move selection there.
+      local target_line
+      for _, h in ipairs(ui.headlines) do
+        if h.id == "opencode" then
+          target_line = h.lnum
+          break
+        end
+      end
+      t.truthy(target_line)
+      local orig_mouse = vim.fn.getmousepos
+      vim.fn.getmousepos = function()
+        return { winid = ui.win, line = target_line, column = 3 }
+      end
+      local ok, err = pcall(maps["<LeftMouse>"])
+      vim.fn.getmousepos = orig_mouse
+      if not ok then
+        error(err)
+      end
+      t.eq("opencode", ui:current_id(), "clicking an agent row must select it")
+    end)
+
     t.it("never opens a window until asked", function()
       local ui = AgentManagerUI.new({
         manager = {

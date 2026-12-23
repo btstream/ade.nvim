@@ -235,18 +235,20 @@ function M.open(request, opts)
   local width = math.min(90, math.max(50, vim.o.columns - 20))
   local message = request.message or (request.requestedSchema and request.requestedSchema.title) or "Agent question"
   local message_lines = vim.split(message, "\n", { plain = true })
-  local height = math.min(20, #message_lines + #fields + 3)
-  local win = vim.api.nvim_open_win(buf, pick_focus, {
-    relative = "editor",
-    style = "minimal",
-    border = "rounded",
-    title = " Agent question ",
-    title_pos = "center",
-    width = width,
-    height = height,
-    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-  })
+  local float = require("ade.ui.float")
+  local highlights = require("ade.ui.highlights")
+  local FHL = highlights.float
+  local height = math.min(20, #message_lines + #fields + 4)
+  local win = vim.api.nvim_open_win(
+    buf,
+    pick_focus,
+    float.win_config({
+      title = "Agent question",
+      width = width,
+      height = height,
+    })
+  )
+  float.style_window(win, { wrap = true, cursorline = false })
 
   local closed = false
   local alive = function()
@@ -316,7 +318,14 @@ function M.open(request, opts)
       end
     end
     rows[#rows + 1] = { text = "", kind = "message" }
-    rows[#rows + 1] = { text = "<CR> edit  <C-s> submit  q cancel  d decline", kind = "hint" }
+    rows[#rows + 1] = { text = string.rep("─", width), kind = "rule" }
+    local footer_line = float.footer({
+      { "<CR>", "edit" },
+      { "<C-s>", "submit" },
+      { "q", "cancel" },
+      { "d", "decline" },
+    }, width)
+    rows[#rows + 1] = { text = float.line_text(footer_line), kind = "hint", spans = footer_line.spans }
     local lines = {}
     for _, row in ipairs(rows) do
       lines[#lines + 1] = (row.text or ""):gsub("\r", "")
@@ -328,6 +337,20 @@ function M.open(request, opts)
     for index, row in ipairs(rows) do
       if row.kind == "field" and row.field.required then
         vim.api.nvim_buf_set_extmark(buf, ns, index - 1, 0, { end_col = 1, hl_group = "DiagnosticError" })
+      elseif row.kind == "rule" then
+        vim.api.nvim_buf_set_extmark(buf, ns, index - 1, 0, {
+          end_col = #lines[index],
+          hl_group = FHL.separator,
+          priority = 5,
+        })
+      elseif row.kind == "hint" and row.spans then
+        for _, span in ipairs(row.spans) do
+          pcall(vim.api.nvim_buf_set_extmark, buf, ns, index - 1, span.s, {
+            end_col = span.e,
+            hl_group = span.hl,
+            priority = span.priority or 12,
+          })
+        end
       end
     end
     pcall(vim.api.nvim_win_set_height, win, math.min(20, #rows))

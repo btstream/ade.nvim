@@ -187,25 +187,45 @@ return function(t)
   end
 
   local function stub_ui(t, opts)
-    local original_select = vim.ui.select
+    local picker = require("ade.ui.picker")
+    local original_select = picker.select
     local original_input = vim.ui.input
     local picked = {}
     local asked = {}
-    vim.ui.select = function(items, _, cb)
-      picked[#picked + 1] = vim.deepcopy(items)
-      local want = opts.select
-      if type(want) == "function" then
-        cb(want(items))
-        return
+    picker.select = function(sopts)
+      local items = sopts.items or {}
+      local labels = {}
+      for i, item in ipairs(items) do
+        labels[i] = item.label
       end
-      cb(items[1])
+      picked[#picked + 1] = labels
+      local want = opts.select
+      local chosen
+      if type(want) == "function" then
+        chosen = want(labels)
+        if chosen ~= nil then
+          for _, item in ipairs(items) do
+            if item.label == chosen or item.value == chosen then
+              chosen = item
+              break
+            end
+          end
+        end
+      else
+        chosen = items[1]
+      end
+      if chosen ~= nil then
+        sopts.on_choice(type(chosen) == "table" and chosen.value ~= nil and chosen.value or chosen)
+      elseif sopts.on_cancel then
+        sopts.on_cancel()
+      end
     end
     vim.ui.input = function(_, cb)
       asked[#asked + 1] = true
       cb(opts.task)
     end
     t.cleanup(function()
-      vim.ui.select = original_select
+      picker.select = original_select
       vim.ui.input = original_input
     end)
     return { picked = picked, asked = asked }

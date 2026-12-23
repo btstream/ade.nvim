@@ -144,30 +144,54 @@ function Panel:current()
 end
 
 function Panel:show()
+  local float = require("ade.ui.float")
+  local highlights = require("ade.ui.highlights")
   local width = math.min(100, math.max(60, vim.o.columns - 10))
-  local height = math.min(#self.entries * 2 + 8, math.max(10, vim.o.lines - 8))
-  local row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1)
-  local col = math.max(0, math.floor((vim.o.columns - width) / 2))
+  local lines, ids = self:lines()
+  lines[#lines + 1] = string.rep("─", width)
+  local footer_line = float.footer({
+    { "<CR>", "detail" },
+    { "d", "delete" },
+    { "q / Esc", "close" },
+  }, width)
+  lines[#lines + 1] = float.line_text(footer_line)
+  local height = math.min(#lines + 1, math.max(10, vim.o.lines - 8))
   if not self.buf or not vim.api.nvim_buf_is_valid(self.buf) then
     self.buf = vim.api.nvim_create_buf(false, true)
   end
-  local lines, ids = self:lines()
   self.ids = ids
+  vim.bo[self.buf].buftype = "nofile"
+  vim.bo[self.buf].bufhidden = "wipe"
+  vim.bo[self.buf].swapfile = false
   vim.bo[self.buf].modifiable = true
   vim.api.nvim_buf_set_lines(self.buf, 0, -1, false, lines)
   vim.bo[self.buf].modifiable = false
   vim.bo[self.buf].filetype = "ade-workflows"
-  if not self:is_open() then
-    self.win = vim.api.nvim_open_win(self.buf, true, {
-      relative = "editor",
-      width = width,
-      height = height,
-      row = row,
-      col = col,
-      style = "minimal",
-      border = "rounded",
-      title = " workflows ",
+  local ns = vim.api.nvim_create_namespace("ade_workflows")
+  vim.api.nvim_buf_clear_namespace(self.buf, ns, 0, -1)
+  vim.api.nvim_buf_set_extmark(self.buf, ns, #lines - 2, 0, {
+    end_col = #lines[#lines - 1],
+    hl_group = highlights.float.separator,
+    priority = 5,
+  })
+  for _, span in ipairs(footer_line.spans or {}) do
+    pcall(vim.api.nvim_buf_set_extmark, self.buf, ns, #lines - 1, span.s, {
+      end_col = span.e,
+      hl_group = span.hl,
+      priority = span.priority or 12,
     })
+  end
+  if not self:is_open() then
+    self.win = vim.api.nvim_open_win(
+      self.buf,
+      true,
+      float.win_config({
+        title = "Workflows",
+        width = width,
+        height = height,
+      })
+    )
+    float.style_window(self.win, { wrap = false, cursorline = true })
     vim.keymap.set("n", "q", function()
       self:close()
     end, { buffer = self.buf, nowait = true, silent = true })
@@ -233,28 +257,50 @@ function Panel:detail()
   if type(workflow.columns) == "table" and #workflow.columns > 0 then
     lines[#lines + 1] = "columns: " .. table.concat(workflow.columns, " / ")
   end
+  local float = require("ade.ui.float")
+  local highlights = require("ade.ui.highlights")
   local width = math.min(110, math.max(60, vim.o.columns - 10))
-  local height = math.max(6, math.min(#lines + 2, vim.o.lines - 8))
+  lines[#lines + 1] = string.rep("─", width)
+  local footer_line = float.footer({ { "q / Esc", "close" } }, width)
+  lines[#lines + 1] = float.line_text(footer_line)
+  local height = math.max(6, math.min(#lines + 1, vim.o.lines - 8))
   if not self.detail_buf or not vim.api.nvim_buf_is_valid(self.detail_buf) then
     self.detail_buf = vim.api.nvim_create_buf(false, true)
   end
+  vim.bo[self.detail_buf].buftype = "nofile"
+  vim.bo[self.detail_buf].bufhidden = "wipe"
+  vim.bo[self.detail_buf].swapfile = false
   vim.bo[self.detail_buf].modifiable = true
   vim.api.nvim_buf_set_lines(self.detail_buf, 0, -1, false, lines)
   vim.bo[self.detail_buf].modifiable = false
   vim.bo[self.detail_buf].filetype = "markdown"
+  local ns = vim.api.nvim_create_namespace("ade_workflows_detail")
+  vim.api.nvim_buf_clear_namespace(self.detail_buf, ns, 0, -1)
+  vim.api.nvim_buf_set_extmark(self.detail_buf, ns, #lines - 2, 0, {
+    end_col = #lines[#lines - 1],
+    hl_group = highlights.float.separator,
+    priority = 5,
+  })
+  for _, span in ipairs(footer_line.spans or {}) do
+    pcall(vim.api.nvim_buf_set_extmark, self.detail_buf, ns, #lines - 1, span.s, {
+      end_col = span.e,
+      hl_group = span.hl,
+      priority = span.priority or 12,
+    })
+  end
   if self.detail_win and vim.api.nvim_win_is_valid(self.detail_win) then
     vim.api.nvim_win_close(self.detail_win, true)
   end
-  self.detail_win = vim.api.nvim_open_win(self.detail_buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-    style = "minimal",
-    border = "rounded",
-    title = " " .. tostring(workflow.name) .. " ",
-  })
+  self.detail_win = vim.api.nvim_open_win(
+    self.detail_buf,
+    true,
+    float.win_config({
+      title = tostring(workflow.name),
+      width = width,
+      height = height,
+    })
+  )
+  float.style_window(self.detail_win, { wrap = true })
   for _, lhs in ipairs({ "q", "<Esc>" }) do
     vim.keymap.set("n", lhs, function()
       self:close_detail()

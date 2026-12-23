@@ -256,7 +256,7 @@ function M.scope_active_range(state)
   local offset = 0
   for _, scope in ipairs(state.scopes or {}) do
     if scope == state.scope then
-      return offset, offset + #scope + 1
+      return offset, offset + #scope + 2
     end
     offset = offset + #scope + 2
   end

@@ -646,11 +646,12 @@ function Pane:create_float(name)
   local geometry = self:float_geometry(ordered)
   -- Reposition the floats that are already up: two requested panes must not
   -- overlap each other.
+  local float = require("ade.ui.float")
   for _, other in ipairs(ordered) do
     local win = self:win(other)
     local geo = geometry[other]
     if is_float(win) and geo then
-      pcall(vim.api.nvim_win_set_config, win, {
+      local cfg = {
         relative = "editor",
         width = geo.width,
         height = geo.height,
@@ -658,28 +659,33 @@ function Pane:create_float(name)
         col = geo.col,
         style = "minimal",
         border = "rounded",
-      })
+      }
+      if TITLES[other] then
+        cfg.title = float.title(TITLES[other])
+        cfg.title_pos = "center"
+      end
+      pcall(vim.api.nvim_win_set_config, win, cfg)
     end
   end
   local geo = geometry[name]
   local buf = self:ensure_buffer(name)
-  local ok, win = pcall(vim.api.nvim_open_win, buf, true, {
-    relative = "editor",
-    width = geo.width,
-    height = geo.height,
-    row = geo.row,
-    col = geo.col,
-    style = "minimal",
-    border = "rounded",
-    title = TITLES[name] or nil,
-    title_pos = "center",
-  })
+  local ok, win = pcall(
+    vim.api.nvim_open_win,
+    buf,
+    true,
+    float.win_config({
+      title = TITLES[name],
+      width = geo.width,
+      height = geo.height,
+      row = geo.row,
+      col = geo.col,
+    })
+  )
   if not ok then
     return nil
   end
   self.floats[name] = true
-  vim.wo[win].cursorline = true
-  vim.wo[win].wrap = false
+  float.style_window(win, { cursorline = true, wrap = false })
   return win
 end
 
@@ -692,8 +698,9 @@ function Pane:apply_window_options(win, name)
     vim.wo[win].cursorline = true
     vim.wo[win].wrap = false
     if not self.floats[name] then
-      local bar = self.dashboard and self.dashboard.pane_winbar
-        and self.dashboard:pane_winbar(name, vim.api.nvim_win_get_width(win))
+      local bar = self.dashboard
+          and self.dashboard.pane_winbar
+          and self.dashboard:pane_winbar(name, vim.api.nvim_win_get_width(win))
         or (TITLES[name] or "")
       vim.wo[win].winbar = bar
     end

@@ -263,23 +263,31 @@ function Flow:on_workflows(ok, value, name, session, instance, cwd, generation)
       end
       return a < b
     end)
-    vim.ui.select(labels, {
-      prompt = "workflow for the team:",
-      format_item = function(item)
-        local workflow = by_label[item]
-        local summary = workflow and workflow.summary or ""
-        return summary ~= "" and (item .. " — " .. summary) or item
+    local items = {}
+    for _, label in ipairs(labels) do
+      local workflow = by_label[label]
+      items[#items + 1] = {
+        label = label,
+        description = workflow and workflow.summary or nil,
+        value = label,
+      }
+    end
+    require("ade.ui.picker").select({
+      title = "workflow for the team",
+      items = items,
+      on_choice = function(choice)
+        if not self:alive(generation) then
+          return
+        end
+        self:check_switch(by_label[choice], session, instance, cwd, generation)
       end,
-    }, function(choice)
-      if not self:alive(generation) then
-        return
-      end
-      if not choice then
+      on_cancel = function()
+        if not self:alive(generation) then
+          return
+        end
         self:finish()
-        return
-      end
-      self:check_switch(by_label[choice], session, instance, cwd, generation)
-    end)
+      end,
+    })
     return
   end
   local workflow
@@ -442,55 +450,66 @@ function Flow:offer_new_session(workflow, session, instance, cwd, generation, cb
   cb = cb or function() end
   local accept = "open a new session and hand over a summary"
   local cancel = "cancel"
-  vim.ui.select({ accept, cancel }, {
-    prompt = "this agent cannot reload tools in place",
-    format_item = function(item)
-      return item
+  require("ade.ui.picker").select({
+    title = "this agent cannot reload tools in place",
+    items = {
+      { label = accept, value = "accept" },
+      { label = cancel, value = "cancel" },
+    },
+    filter = false,
+    on_choice = function(choice)
+      if not self:alive(generation) then
+        cb(false, "the start was cancelled")
+        return
+      end
+      if choice ~= "accept" then
+        self:finish()
+        cb(false, "cancelled")
+        return
+      end
+      local summary = self:summary(session)
+      if self.deps.open then
+        pcall(self.deps.open)
+      end
+      if not self.deps.new_session then
+        self:finish()
+        self:notify("cannot open a replacement session here", vim.log.levels.WARN)
+        cb(false, "cannot open a session here")
+        return
+      end
+      self.deps.new_session({
+        on_created = function(created)
+          vim.schedule(function()
+            if not self:alive(generation) then
+              return
+            end
+            -- A terminal login during `session/new` restarts the agent: use the
+            -- replacement's own instance, not the one captured before it.
+            local owner = (type(created) == "table" and created.instance) or instance
+            self:handover(workflow, created, owner, cwd, generation, summary, cb)
+          end)
+        end,
+        on_failed = function(message)
+          vim.schedule(function()
+            if not self:alive(generation) then
+              return
+            end
+            self:finish()
+            self:notify("cannot open the replacement session: " .. tostring(message), vim.log.levels.WARN)
+            cb(false, message)
+          end)
+        end,
+      })
     end,
-  }, function(choice)
-    if not self:alive(generation) then
-      cb(false, "the start was cancelled")
-      return
-    end
-    if choice ~= accept then
+    on_cancel = function()
+      if not self:alive(generation) then
+        cb(false, "the start was cancelled")
+        return
+      end
       self:finish()
       cb(false, "cancelled")
-      return
-    end
-    local summary = self:summary(session)
-    if self.deps.open then
-      pcall(self.deps.open)
-    end
-    if not self.deps.new_session then
-      self:finish()
-      self:notify("cannot open a replacement session here", vim.log.levels.WARN)
-      cb(false, "cannot open a session here")
-      return
-    end
-    self.deps.new_session({
-      on_created = function(created)
-        vim.schedule(function()
-          if not self:alive(generation) then
-            return
-          end
-          -- A terminal login during `session/new` restarts the agent: use the
-          -- replacement's own instance, not the one captured before it.
-          local owner = (type(created) == "table" and created.instance) or instance
-          self:handover(workflow, created, owner, cwd, generation, summary, cb)
-        end)
-      end,
-      on_failed = function(message)
-        vim.schedule(function()
-          if not self:alive(generation) then
-            return
-          end
-          self:finish()
-          self:notify("cannot open the replacement session: " .. tostring(message), vim.log.levels.WARN)
-          cb(false, message)
-        end)
-      end,
-    })
-  end)
+    end,
+  })
 end
 
 ---A plain-text digest of the last exchanges, for the replacement session.
@@ -707,14 +726,19 @@ function Flow:offer_handover(value, workflow, session, instance, cwd, generation
     })
     return
   end
-  vim.ui.select({ "跳到 leader 会话", "移交到本会话", "取消" }, {
-    prompt = "团队已有 leader",
-    format_item = function(item)
-      return item
+  require("ade.ui.picker").select({
+    title = "团队已有 leader",
+    items = {
+      { label = "跳到 leader 会话", value = "jump" },
+      { label = "移交到本会话", value = "move" },
+      { label = "取消", value = "cancel" },
+    },
+    filter = false,
+    on_choice = choose,
+    on_cancel = function()
+      choose("cancel")
     end,
-  }, function(item)
-    choose(item == "跳到 leader 会话" and "jump" or (item == "移交到本会话" and "move" or "cancel"))
-  end)
+  })
 end
 
 ---Switch the leader's model when the workflow asks for one (2.6).

@@ -140,21 +140,22 @@ function M.open(request, opts)
   vim.bo[buf].swapfile = false
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
-  local ok, win = pcall(vim.api.nvim_open_win, buf, false, {
-    relative = "editor",
-    style = "minimal",
-    border = "rounded",
-    title = " " .. (opts.title or "Request details") .. " ",
-    title_pos = "center",
-    width = width,
-    height = math.max(1, height),
-    row = math.max(0, math.floor((vim.o.lines - height) / 2)),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-  })
+  local float = require("ade.ui.float")
+  local highlights = require("ade.ui.highlights")
+  local ok, win = pcall(
+    vim.api.nvim_open_win,
+    buf,
+    false,
+    float.win_config({
+      title = opts.title or "Request details",
+      width = width,
+      height = math.max(1, height),
+    })
+  )
   if not ok then
     return false
   end
-  vim.wo[win].winhighlight = "Normal:AdePickerNormal,FloatBorder:AdePickerBorder"
+  float.style_window(win, { winhighlight = highlights.picker_winhl(), wrap = false })
   current = win
   return true
 end

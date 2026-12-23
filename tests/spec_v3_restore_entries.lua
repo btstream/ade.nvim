@@ -326,12 +326,13 @@ return function(t)
       other.status = "idle"
       local UI = open_tree()
       cursor_on("s-other")
-      local original_select, original_input = vim.ui.select, vim.ui.input
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      picker.select = function(sopts)
+        sopts.on_choice(sopts.items[1].value)
       end
       vim.ui.input = function(_, cb)
         cb("row task")
@@ -362,12 +363,13 @@ return function(t)
       other.status = "idle"
       service.session_switches[tostring(inst) .. "\0s-other"] = { enabled = true, injected = false }
       state().view.team.session_states[tostring(inst) .. "\0s-other"] = nil
-      local original_select, original_input = vim.ui.select, vim.ui.input
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      picker.select = function(sopts)
+        sopts.on_choice(sopts.items[1].value)
       end
       local prompted = false
       vim.ui.input = function(_, cb)
@@ -410,12 +412,13 @@ return function(t)
       state().view.team.session_states[tostring(inst) .. "\0s-other"] = nil
       local UI = open_tree()
       cursor_on("s-other")
-      local original_select, original_input = vim.ui.select, vim.ui.input
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      picker.select = function(sopts)
+        sopts.on_choice(sopts.items[1].value)
       end
       local prompted = false
       vim.ui.input = function(_, cb)

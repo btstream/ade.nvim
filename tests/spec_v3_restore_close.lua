@@ -171,18 +171,37 @@ return function(t)
   end
 
   local function stub_select(t, answer)
-    local original = vim.ui.select
+    local picker = require("ade.ui.picker")
+    local original = picker.select
+    local original_input = vim.ui.input
     local prompts = {}
-    vim.ui.select = function(items, opts, cb)
-      prompts[#prompts + 1] = opts and opts.prompt or ""
+    picker.select = function(sopts)
+      prompts[#prompts + 1] = sopts and sopts.title or ""
+      local items = sopts.items or {}
+      local chosen
       if type(answer) == "function" then
-        cb(answer(items))
-        return
+        chosen = answer(items)
+      else
+        chosen = answer
       end
-      cb(answer)
+      if chosen ~= nil then
+        sopts.on_choice(type(chosen) == "table" and chosen.value ~= nil and chosen.value or chosen)
+      elseif sopts.on_cancel then
+        sopts.on_cancel()
+      end
+    end
+    vim.ui.input = function(opts, cb)
+      prompts[#prompts + 1] = opts and opts.prompt or ""
+      local items = { { label = "Yes", value = "yes" }, { label = "No", value = "no" } }
+      local chosen = type(answer) == "function" and answer(items) or answer
+      if type(chosen) == "table" then
+        chosen = chosen.value
+      end
+      cb(chosen == "yes" and "y" or "n")
     end
     t.cleanup(function()
-      vim.ui.select = original
+      picker.select = original
+      vim.ui.input = original_input
     end)
     return prompts
   end

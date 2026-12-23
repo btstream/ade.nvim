@@ -471,12 +471,15 @@ return function(t)
       end
       vim.api.nvim_set_current_win(UI.layout:win("members"))
       vim.api.nvim_win_set_cursor(UI.layout:win("members"), { line_of("t1|w1"), 0 })
-      local original_select = vim.ui.select
+      local picker = require("ade.ui.picker")
+      local original_select = picker.select
+      local original_input = vim.ui.input
       t.cleanup(function()
-        vim.ui.select = original_select
+        picker.select = original_select
+        vim.ui.input = original_input
       end)
-      vim.ui.select = function(_, _, cb)
-        cb({ label = "Remove worktree", value = false })
+      picker.select = function(opts)
+        opts.on_choice(false)
       end
       UI:handle_key("D")
       wait(function()
@@ -488,8 +491,8 @@ return function(t)
       wait(function()
         return #service.team_resets == 1
       end, 5000, "reset_limits while suspended")
-      vim.ui.select = function(_, _, cb)
-        cb({ label = "Close the team", value = true })
+      vim.ui.input = function(_, cb)
+        cb("y")
       end
       vim.api.nvim_set_current_win(UI.layout:win("members"))
       vim.api.nvim_win_set_cursor(UI.layout:win("members"), { line_of("team:t1"), 0 })

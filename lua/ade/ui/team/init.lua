@@ -1770,24 +1770,44 @@ function Dashboard:show_detail(lines, title)
 end
 
 function Dashboard:popup(title, lines)
+  local float = require("ade.ui.float")
+  local highlights = require("ade.ui.highlights")
+  local width = math.min(100, math.max(50, math.floor(vim.o.columns * 0.8)))
+  local body = vim.deepcopy(lines or {})
+  body[#body + 1] = string.rep("─", width)
+  local footer_line = float.footer({ { "q / Esc", "close" } }, width)
+  body[#body + 1] = float.line_text(footer_line)
   local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].swapfile = false
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].filetype = "ade_team_detail"
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, body)
   vim.bo[buf].modifiable = false
-  local width = math.min(100, math.max(50, math.floor(vim.o.columns * 0.8)))
-  local height = math.max(8, math.min(#lines, math.floor((vim.o.lines - vim.o.cmdheight) * 0.6)))
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-    style = "minimal",
-    border = "rounded",
-    title = " " .. tostring(title or "详情") .. " ",
-    title_pos = "center",
+  local ns = vim.api.nvim_create_namespace("ade_team_popup")
+  vim.api.nvim_buf_set_extmark(buf, ns, #body - 2, 0, {
+    end_col = #body[#body - 1],
+    hl_group = highlights.float.separator,
+    priority = 5,
   })
+  for _, span in ipairs(footer_line.spans or {}) do
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, #body - 1, span.s, {
+      end_col = span.e,
+      hl_group = span.hl,
+      priority = span.priority or 12,
+    })
+  end
+  local height = math.max(8, math.min(#body, math.floor((vim.o.lines - vim.o.cmdheight) * 0.6)))
+  local win = vim.api.nvim_open_win(
+    buf,
+    true,
+    float.win_config({
+      title = tostring(title or "详情"),
+      width = width,
+      height = height,
+    })
+  )
+  float.style_window(win, { wrap = true })
   vim.keymap.set("n", "q", function()
     pcall(vim.api.nvim_win_close, win, true)
   end, { buffer = buf, nowait = true, silent = true })
@@ -1800,27 +1820,34 @@ function Dashboard:send_to_participant(team, name)
   if self:refuse_stale(team) then
     return
   end
-  local kinds = { "notice", "task", "question", "answer", "review" }
+  local kinds = {
+    { label = "notice", value = "notice" },
+    { label = "task", value = "task" },
+    { label = "question", value = "question" },
+    { label = "answer", value = "answer" },
+    { label = "review", value = "review" },
+  }
   self.interacting = true
-  vim.ui.select(kinds, {
-    prompt = "kind for " .. name,
-    format_item = tostring,
-  }, function(choice)
-    if choice == nil then
-      self.interacting = false
-      return
-    end
-    vim.ui.input({ prompt = choice .. " to " .. name .. ": " }, function(body)
-      self.interacting = false
-      if not body or body == "" then
-        return
-      end
-      self.team:send(team, name, choice, body, nil, function(ok, value)
-        self:report(ok, value)
-        self.team:refresh()
+  require("ade.ui.picker").select({
+    title = "kind for " .. name,
+    items = kinds,
+    filter = false,
+    on_choice = function(choice)
+      vim.ui.input({ prompt = choice .. " to " .. name .. ": " }, function(body)
+        self.interacting = false
+        if not body or body == "" then
+          return
+        end
+        self.team:send(team, name, choice, body, nil, function(ok, value)
+          self:report(ok, value)
+          self.team:refresh()
+        end)
       end)
-    end)
-  end)
+    end,
+    on_cancel = function()
+      self.interacting = false
+    end,
+  })
 end
 
 function Dashboard:send_card(team, card)
@@ -1855,23 +1882,20 @@ function Dashboard:remove_worktree(team, name)
     self:notify("this worker has no worktree")
     return
   end
-  vim.ui.select({
-    { label = "Remove worktree (an unmerged branch is kept)", value = false },
-    { label = "Force remove worktree", value = true },
-  }, {
-    prompt = "remove " .. tostring(worktree.branch or worktree.path) .. "?",
-    format_item = function(choice)
-      return choice.label
+  require("ade.ui.picker").select({
+    title = "remove " .. tostring(worktree.branch or worktree.path) .. "?",
+    items = {
+      { label = "Remove worktree (an unmerged branch is kept)", value = false },
+      { label = "Force remove worktree", value = true },
+    },
+    filter = false,
+    on_choice = function(force)
+      self.team:remove_worktree(team, name, force, function(ok, value)
+        self:report(ok, value)
+        self.team:refresh()
+      end)
     end,
-  }, function(choice)
-    if not choice then
-      return
-    end
-    self.team:remove_worktree(team, name, choice.value, function(ok, value)
-      self:report(ok, value)
-      self.team:refresh()
-    end)
-  end)
+  })
 end
 
 function Dashboard:spawn_current(team)
@@ -1943,25 +1967,25 @@ function Dashboard:spawn_current(team)
       ask_task(template, name)
     end)
   end
-  vim.ui.select(names, { prompt = "template for the new worker", format_item = tostring }, function(template)
-    if template == nil then
-      return
-    end
-    ask_name(template)
-  end)
+  local items = {}
+  for _, template in ipairs(names) do
+    items[#items + 1] = { label = tostring(template), value = template }
+  end
+  require("ade.ui.picker").select({
+    title = "template for the new worker",
+    items = items,
+    on_choice = function(template)
+      ask_name(template)
+    end,
+  })
 end
 
 function Dashboard:close_team(team)
   if not team or self:refuse_stale(team) then
     return
   end
-  vim.ui.select({ { label = "Close the team", value = true }, { label = "Cancel", value = false } }, {
-    prompt = "close " .. team .. "?",
-    format_item = function(entry)
-      return entry.label
-    end,
-  }, function(choice)
-    if choice and choice.value then
+  require("ade.ui.float").confirm("Close " .. tostring(team) .. "?", function(accepted)
+    if accepted then
       self.team:close(team, function(ok, value)
         self:report(ok, value)
         self.team:refresh()

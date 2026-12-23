@@ -458,16 +458,28 @@ function Choices:ask(opts)
   if self:show(entry, open) then
     return true
   end
-  vim.ui.select(opts.options or {}, {
-    prompt = (opts.title or "选择") .. ": " .. tostring(opts.question or ""),
-    format_item = function(item)
-      return item.label or item.value
+  local items = {}
+  for _, option in ipairs(opts.options or {}) do
+    items[#items + 1] = {
+      label = option.label or tostring(option.value),
+      description = option.description,
+      value = option.value,
+    }
+  end
+  require("ade.ui.picker").select({
+    title = (opts.title or "选择") .. ": " .. tostring(opts.question or ""),
+    items = items,
+    on_choice = function(value)
+      if opts.on_choice then
+        opts.on_choice(value)
+      end
     end,
-  }, function(item)
-    if opts.on_choice then
-      opts.on_choice(item and item.value or nil)
-    end
-  end)
+    on_cancel = function()
+      if opts.on_choice then
+        opts.on_choice(nil)
+      end
+    end,
+  })
   return true
 end
 

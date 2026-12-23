@@ -1684,14 +1684,7 @@ return function(t)
       t.truthy(row)
       vim.api.nvim_win_set_cursor(win, { row, 0 })
 
-      local original_select = vim.ui.select
-      vim.ui.select = function(_, _, cb)
-        cb("Delete")
-      end
-      t.cleanup(function()
-        vim.ui.select = original_select
-      end)
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>y", true, false, true), "x", false)
 
       wait(function()
         return #service.session_deletes == 1
@@ -1753,14 +1746,7 @@ return function(t)
       local row = line_index(lines_of(buf), "Panel old session")
       vim.api.nvim_win_set_cursor(win, { row, 0 })
 
-      local original_select = vim.ui.select
-      vim.ui.select = function(_, _, cb)
-        cb("Delete")
-      end
-      t.cleanup(function()
-        vim.ui.select = original_select
-      end)
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>y", true, false, true), "x", false)
 
       wait(function()
         for _, frame in ipairs(service.sent) do
@@ -1779,186 +1765,6 @@ return function(t)
       wait(function()
         return line_index(lines_of(buf), "Panel old session") == nil
       end, 5000, "the row to disappear")
-    end)
-
-    local function snacks_browser()
-      local ok, sp = pcall(require, "snacks.picker")
-      if not ok then
-        return nil
-      end
-      for _, candidate in ipairs(sp.get()) do
-        if type(candidate.title) == "string" and candidate.title:find("Sessions", 1, true) then
-          return candidate
-        end
-      end
-    end
-
-    local function close_snacks(t)
-      t.cleanup(function()
-        local ok, sp = pcall(require, "snacks.picker")
-        if ok then
-          for _, candidate in ipairs(sp.get()) do
-            pcall(function()
-              candidate:close()
-            end)
-          end
-        end
-        -- Let snacks tear its layout down before the harness resets the
-        -- options; closing during a VimResized callback is its known race.
-        vim.wait(100)
-      end)
-    end
-
-    local function row_of(picker, id)
-      for _, item in ipairs(picker:items()) do
-        if item.session.sessionId == id then
-          return item
-        end
-      end
-    end
-
-    t.it("keeps the snacks browser open when the row's directory is gone", function()
-      if not require("ade.ui.session_browser.snacks").available() then
-        io.write("SKIP: snacks.nvim is not installed\n")
-        return
-      end
-      local dir_a, missing = tmpdir("snacka"), tmpdir("snackm")
-      vim.fn.delete(missing, "rf")
-      local service, service_dir = start_service("snacks-missing", {
-        session_catalog = {
-          {
-            agent = "opencode",
-            sessionId = "sess_gone",
-            cwd = missing,
-            title = "Gone session",
-            updatedAt = "2026-11-26T08:00:00Z",
-          },
-        },
-      })
-      local saved_cwd = vim.fn.getcwd()
-      vim.cmd("cd " .. vim.fn.fnameescape(dir_a))
-      t.cleanup(function()
-        pcall(vim.cmd, "cd " .. vim.fn.fnameescape(saved_cwd))
-      end)
-      setup_service(t, service_dir, { ui = { session_picker = "snacks" } })
-      close_snacks(t)
-      ade.session_manager()
-      local picker
-      wait(function()
-        picker = snacks_browser()
-        return picker ~= nil and row_of(picker, "sess_gone") ~= nil
-      end, 10000, "the snacks browser")
-      picker:action("ade_open", row_of(picker, "sess_gone"))
-      vim.wait(600)
-      t.falsy(picker.closed, "a missing directory must keep the browser open")
-      t.truthy(snacks_browser(), "the picker is still the session browser")
-    end)
-
-    t.it("keeps the snacks browser open on a pinned cwd refusal", function()
-      if not require("ade.ui.session_browser.snacks").available() then
-        io.write("SKIP: snacks.nvim is not installed\n")
-        return
-      end
-      local dir_a, dir_b = tmpdir("snackpina"), tmpdir("snackpinb")
-      local service, service_dir = start_service("snacks-pinned", {
-        session_catalog = {
-          {
-            agent = "opencode",
-            sessionId = "sess_other",
-            cwd = dir_b,
-            title = "Other folder",
-            updatedAt = "2026-11-26T08:00:00Z",
-          },
-        },
-      })
-      local saved_cwd = vim.fn.getcwd()
-      vim.cmd("cd " .. vim.fn.fnameescape(dir_a))
-      t.cleanup(function()
-        pcall(vim.cmd, "cd " .. vim.fn.fnameescape(saved_cwd))
-      end)
-      setup_service(t, service_dir, { cwd = dir_a, ui = { session_picker = "snacks" } })
-      close_snacks(t)
-      ade.session_manager()
-      local picker
-      wait(function()
-        picker = snacks_browser()
-        return picker ~= nil and row_of(picker, "sess_other") ~= nil
-      end, 10000, "the snacks browser")
-      picker:action("ade_open", row_of(picker, "sess_other"))
-      vim.wait(600)
-      t.falsy(picker.closed, "a pinned cwd must keep the browser open")
-      t.eq(dir_a, vim.fn.getcwd())
-    end)
-
-    t.it("keeps the snacks browser open when the switch is cancelled", function()
-      if not require("ade.ui.session_browser.snacks").available() then
-        io.write("SKIP: snacks.nvim is not installed\n")
-        return
-      end
-      local dir_a, dir_b = tmpdir("snackcancela"), tmpdir("snackcancelb")
-      local service, service_dir = start_service("snacks-cancel", {
-        session_catalog = {
-          {
-            agent = "opencode",
-            sessionId = "sess_other",
-            cwd = dir_b,
-            title = "Other folder",
-            updatedAt = "2026-11-26T08:00:00Z",
-          },
-        },
-      })
-      local saved_cwd = vim.fn.getcwd()
-      vim.cmd("cd " .. vim.fn.fnameescape(dir_a))
-      t.cleanup(function()
-        pcall(vim.cmd, "cd " .. vim.fn.fnameescape(saved_cwd))
-      end)
-      setup_service(t, service_dir, {
-        ui = { session_picker = "snacks", picker = "internal" },
-      })
-      close_snacks(t)
-      -- The user asked for a picker that survives focus loss.
-      local Snacks = require("snacks")
-      local previous_auto = Snacks.config.picker and Snacks.config.picker.auto_close
-      Snacks.config.picker.auto_close = false
-      t.cleanup(function()
-        Snacks.config.picker.auto_close = previous_auto
-      end)
-      controller.open()
-      wait(function()
-        local state = controller.state()
-        return state.conn.phase == "ready" and state.sess.current ~= nil
-      end, 25000, "the panel to be ready")
-      t.cleanup(function()
-        pcall(controller.hide)
-      end)
-      local S = controller.state()
-      S.sess.current.status = "running"
-
-      ade.session_manager()
-      local picker
-      wait(function()
-        picker = snacks_browser()
-        return picker ~= nil and row_of(picker, "sess_other") ~= nil
-      end, 10000, "the snacks browser")
-      t.eq(false, picker.opts.auto_close, "the configured auto_close must reach the picker")
-      picker:action("ade_open", row_of(picker, "sess_other"))
-
-      local confirm
-      wait(function()
-        for _, win in ipairs(vim.api.nvim_list_wins()) do
-          if vim.b[vim.api.nvim_win_get_buf(win)].ade_picker == true then
-            confirm = win
-            return true
-          end
-        end
-        return false
-      end, 5000, "the switch confirmation")
-      vim.api.nvim_set_current_win(confirm)
-      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
-      vim.wait(600)
-      t.falsy(picker.closed, "Cancel must keep the snacks browser open")
-      t.eq(false, picker.opts.auto_close, "Cancel must restore auto_close=false")
-      t.eq(dir_a, vim.fn.getcwd(), "Cancel must not switch folders")
     end)
 
     t.it("asks before interrupting pending work and Cancel keeps everything", function()

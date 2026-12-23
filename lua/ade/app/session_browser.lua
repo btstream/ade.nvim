@@ -858,14 +858,12 @@ end
 
 ---Open the configured picker with the current state.
 function Browser:open_window()
-  local cfg = self:config() or {}
-  local backend = type(cfg.ui) == "table" and cfg.ui.session_picker or nil
   local handle
   if self.deps.ui then
     handle = self.deps.ui.open(self:view())
   else
     local presenter = self.deps.presenter or require("ade.app.presenter")
-    handle = presenter.open_session_browser(self:view(), backend)
+    handle = presenter.open_session_browser(self:view())
   end
   self.ui = handle
   if handle then

@@ -373,15 +373,19 @@ return function(t)
         select_session = function() end,
         submit = function() end,
       })
-      local original_select, original_input = vim.ui.select, vim.ui.input
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
+      picker.select = function(sopts)
+        local first = sopts.items and sopts.items[1]
+        if first then
+          sopts.on_choice(first.value)
+        end
       end
       vim.ui.input = function(_, cb)
         cb(opts.task or "")
       end
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
       return flow, calls
     end
@@ -518,15 +522,19 @@ return function(t)
           submitted[#submitted + 1] = { text = text, id = target and target.id }
         end,
       })
-      local original_select, original_input = vim.ui.select, vim.ui.input
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
+      picker.select = function(sopts)
+        local first = sopts.items and sopts.items[1]
+        if first then
+          sopts.on_choice(first.value)
+        end
       end
       vim.ui.input = function(_, cb)
         cb("")
       end
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
       flow:start("default")
       wait_idle(flow)
@@ -621,15 +629,19 @@ return function(t)
         select_session = function() end,
         submit = function() end,
       })
-      local original_select, original_input = vim.ui.select, vim.ui.input
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
+      picker.select = function(sopts)
+        local first = sopts.items and sopts.items[1]
+        if first then
+          sopts.on_choice(first.value)
+        end
       end
       vim.ui.input = function(_, cb)
         cb("")
       end
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
       flow:start("default")
       wait_idle(flow)

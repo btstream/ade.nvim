@@ -214,21 +214,16 @@ return function(t)
       t.truthy(row, "target session not listed")
       vim.api.nvim_win_set_cursor(browser.win, { row, 0 })
 
-      -- Confirm via the vim.ui.select dialog.
-      local asked = false
-      local original = vim.ui.select
-      vim.ui.select = function(_, opts, cb)
-        asked = true
-        t.match("Old conversation", opts.prompt)
-        cb("Delete")
-      end
+      -- Inline confirmation bar in the session browser footer: <C-d> arms, y confirms.
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
+      local armed = table.concat(browser_lines(browser), "\n")
+      t.match('Delete "Old conversation"%?', armed)
+      t.match("delete%?", armed)
+      vim.api.nvim_feedkeys("y", "x", false)
       vim.wait(6000, function()
         return S.sess.all["sess_old"] == nil
       end, 20)
-      vim.ui.select = original
 
-      t.truthy(asked, "no confirmation was shown")
       t.eq(nil, S.sess.all["sess_old"])
       t.truthy(S.sess.current and S.sess.current.id == "sess_mock", "active session must survive")
 
@@ -248,14 +243,13 @@ return function(t)
       local row = find_row(browser, "Old conversation")
       vim.api.nvim_win_set_cursor(browser.win, { row, 0 })
 
-      local original = vim.ui.select
-      vim.ui.select = function(_, _, cb)
-        cb("Cancel")
-      end
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
-      vim.wait(800)
-      vim.ui.select = original
+      t.match('Delete "Old conversation"%?', table.concat(browser_lines(browser), "\n"))
+      vim.api.nvim_feedkeys("n", "x", false)
+      vim.wait(400)
 
+      t.truthy(vim.api.nvim_win_is_valid(browser.win), "cancelling inline delete must keep the browser open")
+      t.falsy(table.concat(browser_lines(browser), "\n"):find("Delete ", 1, true))
       t.truthy(find_row(browser, "Old conversation"), "session was deleted despite declining")
       pcall(vim.api.nvim_win_close, browser.win, true)
       controller.hide()
@@ -271,17 +265,11 @@ return function(t)
       t.truthy(browser)
       vim.api.nvim_win_set_cursor(browser.win, { 4, 0 })
 
-      local prompted = false
-      local original = vim.ui.select
-      vim.ui.select = function()
-        prompted = true
-      end
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-d>", true, false, true), "x", false)
-      vim.wait(500)
-      vim.ui.select = original
+      vim.wait(300)
 
-      t.falsy(prompted, "should not offer a confirmation it cannot honour")
       local joined = table.concat(browser_lines(browser), "\n")
+      t.falsy(joined:find("Delete ", 1, true), "should not arm delete confirmation when delete is unsupported")
       t.match("cannot delete", joined)
       pcall(vim.api.nvim_win_close, browser.win, true)
       controller.hide()

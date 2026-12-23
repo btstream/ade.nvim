@@ -340,19 +340,19 @@ return function(t)
       t.match("cannot be deleted", joined(notices))
       -- A stored workflow is deleted through the service, after a
       -- confirmation; the window refetches instead of closing.
-      local original_select = vim.ui.select
+      local original_input = vim.ui.input
       t.cleanup(function()
-        vim.ui.select = original_select
+        vim.ui.input = original_input
       end)
-      vim.ui.select = function(items, _, cb)
-        cb(items[2]) -- "No"
+      vim.ui.input = function(_, cb)
+        cb("n")
       end
       vim.api.nvim_win_set_cursor(ui.win, { 4, 0 })
       ui:delete_current()
       vim.wait(100)
       t.eq(0, #service.team_workflow_deletes, "a refused confirmation deletes nothing")
-      vim.ui.select = function(items, _, cb)
-        cb(items[1]) -- "Yes"
+      vim.ui.input = function(_, cb)
+        cb("y")
       end
       t.eq("review", ui:current().name)
       ui:delete_current()
@@ -405,12 +405,12 @@ return function(t)
         return ui and ui:is_open()
       end, 5000, "the workflows window")
       vim.api.nvim_win_set_cursor(ui.win, { 3, 0 })
-      local original_select = vim.ui.select
+      local original_input = vim.ui.input
       t.cleanup(function()
-        vim.ui.select = original_select
+        vim.ui.input = original_input
       end)
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      vim.ui.input = function(_, cb)
+        cb("y")
       end
       ui:delete_current()
       ui:close()

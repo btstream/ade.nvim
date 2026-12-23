@@ -194,64 +194,45 @@ return function(t)
   end)
 
   t.describe("picker", function()
-    t.it("uses vim.ui.select by default", function()
+    t.it("always uses the built-in float without invoking vim.ui.select", function()
       controller.setup({ ui = {} })
-      local called = nil
-      with_ui_select(function(items, opts, cb)
-        called = { count = #items, prompt = opts.prompt, kind = opts.kind }
-        cb(items[2])
+      local chosen
+      local invoked = false
+      with_ui_select(function()
+        invoked = true
       end, function()
-        local chosen
-        picker.select({
+        local handle = picker.select({
           title = "Pick",
           items = { { label = "one", value = 1 }, { label = "two", value = 2 } },
           on_choice = function(value)
             chosen = value
           end,
         })
-        t.eq(2, chosen)
+        t.truthy(handle and handle.win and vim.api.nvim_win_is_valid(handle.win))
+        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("j<CR>", true, false, true), "x", false)
+        vim.wait(200, function()
+          return chosen ~= nil
+        end, 10)
       end)
-      t.truthy(called)
-      t.eq(2, called.count)
-      t.eq("Pick", called.prompt)
-      t.eq("ade_select", called.kind)
+      t.falsy(invoked, "vim.ui.select must never be invoked")
+      t.eq(2, chosen)
     end)
 
-    t.it("treats a nil choice as cancellation", function()
+    t.it("calls on_cancel when dismissed with Esc", function()
       controller.setup({ ui = {} })
       local cancelled = false
-      with_ui_select(function(items, _, cb)
-        cb(items[1])
-        cb(nil) -- a second callback must be ignored
-        cb(nil)
-      end, function()
-        picker.select({
-          title = "Pick",
-          items = { { label = "one", value = 1 } },
-          on_choice = function() end,
-          on_cancel = function()
-            cancelled = true
-          end,
-        })
-      end)
-      t.falsy(cancelled, "the first choice should win")
-    end)
-
-    t.it("calls on_cancel when the prompt is dismissed", function()
-      controller.setup({ ui = {} })
-      local cancelled = false
-      with_ui_select(function(_, _, cb)
-        cb(nil)
-      end, function()
-        picker.select({
-          title = "Pick",
-          items = { { label = "one", value = 1 } },
-          on_choice = function() end,
-          on_cancel = function()
-            cancelled = true
-          end,
-        })
-      end)
+      picker.select({
+        title = "Pick",
+        items = { { label = "one", value = 1 } },
+        on_choice = function() end,
+        on_cancel = function()
+          cancelled = true
+        end,
+      })
+      vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
+      vim.wait(200, function()
+        return cancelled
+      end, 10)
       t.truthy(cancelled)
     end)
 
@@ -269,7 +250,7 @@ return function(t)
       t.truthy(vim.fn.strdisplaywidth(formatted) <= 40, "description was not truncated")
     end)
 
-    t.it("still supports the built-in picker when opted in", function()
+    t.it("still supports explicit internal picker selection", function()
       controller.setup({ ui = { picker = "internal" } })
       local chosen
       local invoked = false

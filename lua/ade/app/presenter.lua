@@ -43,22 +43,11 @@ M.form = {
   end,
 }
 
----Session browser backends.
----
----`backend` is the configured `ui.session_picker`: "snacks" tries snacks first
----and falls back to the built-in window, anything else uses the built-in window
----directly so an explicit choice is honoured even when snacks is installed.
+---Session browser backend (always uses the built-in floating window).
 ---Returns the backend handle (`update`, `close`, `is_open`) or nil.
 ---@param state table session browser state
----@param backend string|nil "snacks" | "internal"
 ---@return table|nil handle
-function M.open_session_browser(state, backend)
-  if backend == "snacks" then
-    local handle = require("ade.ui.session_browser.snacks").open(state)
-    if handle then
-      return handle
-    end
-  end
+function M.open_session_browser(state)
   return require("ade.ui.session_browser.internal").open(state)
 end
 

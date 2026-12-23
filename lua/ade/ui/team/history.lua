@@ -71,21 +71,38 @@ function M.open(team, card, versions)
       end
     end
   end
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable = false
+  local float = require("ade.ui.float")
+  local highlights = require("ade.ui.highlights")
   local width = math.min(100, math.max(50, math.floor(vim.o.columns * 0.8)))
   local height = math.max(10, math.floor((vim.o.lines - vim.o.cmdheight) * 0.7))
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    width = width,
-    height = height,
-    row = math.max(0, math.floor((vim.o.lines - height) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-    style = "minimal",
-    border = "rounded",
-    title = " Card history ",
-    title_pos = "center",
+  lines[#lines + 1] = string.rep("─", width)
+  local footer_line = float.footer({ { "q / Esc", "close" } }, width)
+  lines[#lines + 1] = float.line_text(footer_line)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  local ns = vim.api.nvim_create_namespace("ade_team_history")
+  vim.api.nvim_buf_set_extmark(buf, ns, #lines - 2, 0, {
+    end_col = #lines[#lines - 1],
+    hl_group = highlights.float.separator,
+    priority = 5,
   })
+  for _, span in ipairs(footer_line.spans or {}) do
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns, #lines - 1, span.s, {
+      end_col = span.e,
+      hl_group = span.hl,
+      priority = span.priority or 12,
+    })
+  end
+  local win = vim.api.nvim_open_win(
+    buf,
+    true,
+    float.win_config({
+      title = "Card history",
+      width = width,
+      height = height,
+    })
+  )
+  float.style_window(win, { wrap = true })
   vim.keymap.set("n", "q", function()
     pcall(vim.api.nvim_win_close, win, true)
   end, { buffer = buf, nowait = true, silent = true })

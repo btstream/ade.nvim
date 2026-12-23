@@ -6,72 +6,26 @@ local mentions = require("ade.completion.mentions")
 local M = {}
 local pending = {}
 
-local function select_paths(paths, backend, accept)
-  if backend == "vim" then
-    vim.ui.select(paths, {
-      prompt = "Insert @file",
-      kind = "ade_file",
-      format_item = function(path)
-        return mentions.encode(path):sub(2)
-      end,
-    }, accept)
-  elseif backend == "fzf-lua" then
-    local values, labels = {}, {}
-    for _, path in ipairs(paths) do
-      local label = mentions.encode(path):sub(2)
-      labels[#labels + 1], values[label] = label, path
-    end
-    require("fzf-lua").fzf_exec(labels, {
-      prompt = "@file> ",
-      actions = {
-        ["default"] = function(selected)
-          accept(selected and values[selected[1]])
-        end,
-      },
-      fzf_opts = { ["--no-multi"] = true },
-    })
-  elseif backend == "snacks" then
-    local items = {}
-    for _, path in ipairs(paths) do
-      items[#items + 1] = { text = mentions.encode(path):sub(2), path = path }
-    end
-    require("snacks").picker({
-      title = "Insert @file",
-      items = items,
-      layout = { preset = "select" },
-      format = function(item)
-        return { { item.text } }
-      end,
-      confirm = function(picker, item)
-        picker:close()
-        accept(item and item.path)
-      end,
-    })
-  elseif backend == "telescope" then
-    local actions, state = require("telescope.actions"), require("telescope.actions.state")
-    require("telescope.pickers")
-      .new({}, {
-        prompt_title = "Insert @file",
-        finder = require("telescope.finders").new_table({
-          results = paths,
-          entry_maker = function(path)
-            return { value = path, display = mentions.encode(path):sub(2), ordinal = path }
-          end,
-        }),
-        sorter = require("telescope.config").values.generic_sorter({}),
-        attach_mappings = function(prompt)
-          actions.select_default:replace(function()
-            local entry = state.get_selected_entry()
-            actions.close(prompt)
-            accept(entry and entry.value)
-          end)
-          return true
-        end,
-      })
-      :find()
-  else
-    error("unknown file picker: " .. tostring(backend))
+local function select_paths(paths, accept)
+  local items = {}
+  for _, path in ipairs(paths) do
+    local label = mentions.encode(path):sub(2)
+    items[#items + 1] = {
+      label = label,
+      value = path,
+    }
   end
+  require("ade.ui.picker").select({
+    title = "Insert @file",
+    items = items,
+    filter = true,
+    on_choice = function(value)
+      accept(value)
+    end,
+    on_cancel = function()
+      accept(nil)
+    end,
+  })
 end
 
 function M.open(buf, win, opts)
@@ -164,7 +118,7 @@ function M.open(buf, win, opts)
             if opts.select then
               opts.select(relative, accept)
             else
-              select_paths(relative, opts.backend or binding.config.completion.picker, accept)
+              select_paths(relative, accept)
             end
           end)
           if not ok then

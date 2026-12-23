@@ -1110,13 +1110,17 @@ return function(t)
       vim.ui.input = function(_, cb)
         cb("")
       end
-      local original_select = vim.ui.select
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      local picker = require("ade.ui.picker")
+      local original_select = picker.select
+      picker.select = function(sopts)
+        local first = sopts.items and sopts.items[1]
+        if first then
+          sopts.on_choice(first.value)
+        end
       end
       t.cleanup(function()
         vim.ui.input = original_input
-        vim.ui.select = original_select
+        picker.select = original_select
       end)
       -- The selection must not move: the flow addresses the target by pair.
       ade.start_team("default", other)

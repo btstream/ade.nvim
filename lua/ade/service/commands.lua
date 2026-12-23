@@ -367,7 +367,24 @@ end
 ---@param opts {cwd: string, connection?: table, timeout?: integer, notify?: function, select?: function, current_instance?: string, on_current_stopped?: fun(instances: table[])}
 function M.close_agent(name, opts)
   local show = opts.notify or notify
-  local select = opts.select or vim.ui.select
+  local select = opts.select
+    or function(items, sopts, cb)
+      local picker_items = {}
+      for _, item in ipairs(items or {}) do
+        picker_items[#picker_items + 1] = {
+          label = sopts and sopts.format_item and sopts.format_item(item) or tostring(item),
+          value = item,
+        }
+      end
+      require("ade.ui.picker").select({
+        title = sopts and sopts.prompt or "Select",
+        items = picker_items,
+        on_choice = cb,
+        on_cancel = function()
+          cb(nil)
+        end,
+      })
+    end
   local status = require("ade.service.status")
   -- Keep requests on one socket. Instance IDs can be reused after a
   -- daemon restart; reconnecting while a picker is open could stop a new one.
@@ -464,8 +481,6 @@ function M.close_agent(name, opts)
       end)
       select(candidates, {
         prompt = "Close agent in " .. opts.cwd,
-        -- Some pickers pass a second flag (e.g. Snacks' supports_chunks),
-        -- which instance_line would otherwise treat as the current time.
         format_item = function(instance)
           return status.instance_line(instance)
         end,

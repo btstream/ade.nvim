@@ -52,20 +52,7 @@ return function(t)
       maps.q.callback()
     end)
 
-    t.it("keeps the session browser open during floating delete confirmation", function()
-      local select = vim.ui.select
-      local confirmation, complete
-      vim.ui.select = function(_, _, cb)
-        complete = cb
-        confirmation = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), true, {
-          relative = "editor",
-          row = 1,
-          col = 1,
-          width = 20,
-          height = 2,
-          style = "minimal",
-        })
-      end
+    t.it("keeps the session browser open during inline delete confirmation", function()
       local browser
       local ok, err = pcall(function()
         browser = require("ade.ui.session_browser.internal").open(browser_state({
@@ -74,15 +61,14 @@ return function(t)
         }))
         browser.delete_current()
         t.truthy(vim.api.nvim_win_is_valid(browser.win))
-        vim.api.nvim_win_close(confirmation, true)
-        complete("Cancel")
+        local armed = table.concat(vim.api.nvim_buf_get_lines(browser.buf, 0, -1, false), "\n")
+        t.match('Delete "First"%?', armed)
+        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "x", false)
         vim.wait(30)
-        t.truthy(vim.api.nvim_win_is_valid(browser.win))
+        t.truthy(vim.api.nvim_win_is_valid(browser.win), "Esc cancels inline delete without closing the browser")
+        local cleared = table.concat(vim.api.nvim_buf_get_lines(browser.buf, 0, -1, false), "\n")
+        t.falsy(cleared:find('Delete "First"?', 1, true))
       end)
-      vim.ui.select = select
-      if confirmation and vim.api.nvim_win_is_valid(confirmation) then
-        vim.api.nvim_win_close(confirmation, true)
-      end
       if browser and vim.api.nvim_win_is_valid(browser.win) then
         vim.api.nvim_win_close(browser.win, true)
       end

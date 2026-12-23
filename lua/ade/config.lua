@@ -186,8 +186,9 @@ M.defaults = {
 
   completion = {
     native = true, -- keep <C-x><C-u>; external sources are explicitly configured
-    max_items = 200, -- native menu only; frameworks/pickers receive the full index
-    picker = "vim", -- vim.ui.select, fzf-lua, snacks or telescope
+    max_items = 200, -- native menu only; the built-in file picker receives the full index
+    -- Deprecated: file picking now always uses the built-in floating picker.
+    picker = "internal",
     files = {
       backend = "auto", -- rg -> fd -> git -> asynchronous builtin walker
       command = false, -- optional argv; must emit NUL-delimited project-relative paths
@@ -313,18 +314,14 @@ M.defaults = {
       min_bytes = 512,
     },
 
-    -- Selector implementation: "vim" uses vim.ui.select (so telescope,
-    -- fzf-lua, snacks.nvim and friends apply), "internal" always uses the
-    -- built-in floating picker.
-    ---@type "vim"|"internal"
-    picker = "vim",
+    -- Deprecated: all selectors now use the built-in floating picker styled
+    -- after `Models & Agents`. Kept so older configs continue to load cleanly.
+    ---@type "internal"
+    picker = "internal",
 
-    -- Backend for the :Ade sessions browser.
-    -- "snacks" uses snacks.nvim when it is installed, and falls back to the
-    -- built-in window automatically when it is not. "internal" always uses the
-    -- built-in window. Applies to both `:Ade sessions` and `:Ade sessions all`.
-    ---@type "snacks"|"internal"
-    session_picker = "snacks",
+    -- Deprecated: `:Ade sessions` now always uses the built-in floating window.
+    ---@type "internal"
+    session_picker = "internal",
 
     -- Override any highlight group, e.g.
     --   highlights = { AdeUser = { fg = "#ff0000" } }
@@ -1071,7 +1068,8 @@ function M.validate(cfg, raw)
     fail("completion and completion.files must be tables")
   end
   local files = completion.files
-  check_enum(completion.picker, { "vim", "fzf-lua", "snacks", "telescope" }, "completion.picker")
+  -- `completion.picker` is deprecated (always built-in); accept legacy values without failing setup.
+  check_enum(completion.picker, { "internal", "vim", "fzf-lua", "snacks", "telescope" }, "completion.picker")
   check_enum(files.backend, { "auto", "rg", "fd", "git", "builtin" }, "completion.files.backend")
   for _, key in ipairs({ "hidden", "ignored" }) do
     if type(files[key]) ~= "boolean" then
@@ -1125,8 +1123,10 @@ function M.validate(cfg, raw)
   check_enum(cfg.layout.position, { "right", "left" }, "layout.position")
   check_number(cfg.layout.width, 0.05, 1000, "layout.width")
   check_number(cfg.layout.input_height, 1, 200, "layout.input_height")
-  check_enum(cfg.ui.picker, { "vim", "internal" }, "ui.picker")
-  check_enum(cfg.ui.session_picker, { "snacks", "internal" }, "ui.session_picker")
+  -- `ui.picker` / `ui.session_picker` are deprecated (always built-in); keep
+  -- legacy values accepted so existing user configs do not fail validation.
+  check_enum(cfg.ui.picker, { "internal", "vim" }, "ui.picker")
+  check_enum(cfg.ui.session_picker, { "internal", "snacks" }, "ui.session_picker")
   check_enum(cfg.ui.title.placement, { "auto", "winbar", "off" }, "ui.title.placement")
   if type(cfg.ui.choice) ~= "table" then
     fail("ui.choice must be a table")

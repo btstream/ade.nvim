@@ -5,12 +5,14 @@
 -- status line below it, and the same rows, keys and highlight groups the two
 -- dialogs used before. The owner supplies a plain state table and replaces it
 -- as sources update, so the window never has to be reopened for a refresh.
+local float = require("ade.ui.float")
 local icons = require("ade.ui.icons")
 local highlights = require("ade.ui.highlights")
 local picker = require("ade.ui.picker")
 local model = require("ade.ui.session_browser.model")
 
 local HL = highlights.picker
+local FHL = highlights.float
 
 local M = {}
 
@@ -46,10 +48,22 @@ function M.open(view)
   local visible = {}
   local visible_threads = {}
   local line_entries = {}
+  local selected_idx = 1
+  local scroll_top = 1
+  local last_selectable = {}
+  local last_page_size = 10
   local settled = false
   local busy = false
+  local pending_delete = nil
   local status = ""
   local ns = vim.api.nvim_create_namespace("ade_session_browser")
+
+  local function entry_key(entry)
+    if type(entry) ~= "table" then
+      return nil
+    end
+    return tostring(entry.agent or "") .. "\0" .. tostring(entry.sessionId or "")
+  end
   local prev_win = vim.api.nvim_get_current_win()
 
   local width = math.max(62, math.min(120, vim.o.columns - 12))
@@ -60,20 +74,22 @@ function M.open(view)
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "ade_sessions"
 
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    style = "minimal",
-    border = "rounded",
-    title = " Sessions ",
-    title_pos = "center",
-    width = width,
-    height = 9,
-    row = math.max(0, math.floor((vim.o.lines - 9) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
-  })
+  local win = vim.api.nvim_open_win(
+    buf,
+    true,
+    float.win_config({
+      title = "Sessions",
+      width = width,
+      height = 9,
+    })
+  )
   -- `style = "minimal"` installs its own Normal/FloatBorder mapping, so the
   -- picker groups have to be applied after the window exists.
-  vim.wo[win].winhighlight = highlights.picker_winhl()
+  float.style_window(win, {
+    winhighlight = highlights.picker_winhl(),
+    wrap = false,
+    cursorline = false,
+  })
 
   local function close()
     if vim.api.nvim_win_is_valid(win) then
@@ -199,15 +215,6 @@ function M.open(view)
     if agent_filter then
       scope_text = scope_text .. "   agent: " .. agent_filter
     end
-    local lines = {
-      scope_text,
-      model.agent_header_text(state, icon_set, content),
-      string.rep("─", content),
-    }
-    local rows = {}
-    line_entries = {}
-    local first_row_line = 4
-
     -- Stable columns: derived from every row, not only the filtered ones, so
     -- typing does not make the table jump sideways.
     local agent_width = 6
@@ -223,14 +230,21 @@ function M.open(view)
       cwd_width = math.max(8, cwd_width - (12 - title_room))
     end
 
+    -- Build all logical middle items (session rows + optional Shared Threads
+    -- section) first, then slice a viewport so the top header and bottom footer
+    -- stay pinned even when there are dozens or hundreds of sessions.
+    local display_items = {}
+    local selectable_items = {}
+
     for _, entry in ipairs(visible) do
       local current = entry.agent == state.current_agent and entry.sessionId == state.current_id
-      local marker = current and (icon_set.arrow_right .. " ") or "  "
+      local deleting = pending_delete ~= nil and entry_key(entry) == pending_delete.key
+      local marker = deleting and "✗ " or (current and (icon_set.arrow_right .. " ") or "  ")
       local cwd_text = model.short_path(entry.cwd)
       if is_missing(entry) then
         cwd_text = cwd_text .. " (missing)"
       end
-      local when_text = model.short_time(entry.updatedAt)
+      local when_text = deleting and "delete?" or model.short_time(entry.updatedAt)
       local left = marker
         .. model.pad_right(model.truncate(tostring(entry.agent or ""), agent_width - 1), agent_width)
         .. model.pad_right(model.truncate_left(cwd_text, cwd_width), cwd_width + 1)
@@ -241,15 +255,17 @@ function M.open(view)
       local title_text = model.truncate(model.label_of(entry), title_width)
       local line = left .. model.pad_right(title_text, math.max(0, remaining - time_width)) .. time_part
       line = model.truncate(line, content)
-      lines[#lines + 1] = line
       local meta = row_meta(entry, line, #marker, #time_part)
-      meta.line_no = #lines
-      rows[#rows + 1] = meta
-      line_entries[#lines] = entry
+      meta.deleting = deleting
+      local item = { kind = "row", line = line, entry = entry, meta = meta }
+      display_items[#display_items + 1] = item
+      item.display_idx = #display_items
+      selectable_items[#selectable_items + 1] = item
+      item.select_idx = #selectable_items
     end
 
     if #visible_threads > 0 then
-      lines[#lines + 1] = "  Shared Threads"
+      display_items[#display_items + 1] = { kind = "section", line = "  Shared Threads" }
       for _, entry in ipairs(visible_threads) do
         local current = entry.thread_id ~= nil and entry.thread_id == state.current_thread_id
         local marker = current and (icon_set.arrow_right .. " ") or "  "
@@ -283,20 +299,119 @@ function M.open(view)
         local title_text = model.truncate(label, title_width)
         local line = left .. model.pad_right(title_text, math.max(0, remaining - time_width)) .. time_part
         line = model.truncate(line, content)
-        lines[#lines + 1] = line
         local meta = row_meta(entry, line, #marker, #time_part)
         meta.current = current
-        meta.line_no = #lines
-        rows[#rows + 1] = meta
-        line_entries[#lines] = entry
+        local item = { kind = "row", line = line, entry = entry, meta = meta }
+        display_items[#display_items + 1] = item
+        item.display_idx = #display_items
+        selectable_items[#selectable_items + 1] = item
+        item.select_idx = #selectable_items
       end
     end
 
-    if #rows == 0 then
-      lines[#lines + 1] = "  no matching sessions"
+    last_selectable = selectable_items
+    if #selectable_items == 0 then
+      selected_idx = 0
+      scroll_top = 1
+    else
+      selected_idx = math.max(1, math.min(selected_idx > 0 and selected_idx or 1, #selectable_items))
     end
+
+    -- Cap the list viewport so header (3) + list + footer (2) always fits in
+    -- the window and on screen, keeping the footer pinned at the bottom.
+    local max_window_height = math.max(6, (vim.o.lines or 24) - 4)
+    local max_list_rows = math.max(1, math.min(18, max_window_height - 5))
+    last_page_size = max_list_rows
+    local slice_count = math.max(1, math.min(#display_items, max_list_rows))
+    if #selectable_items > 0 then
+      local focus_display = selectable_items[selected_idx].display_idx
+      if focus_display < scroll_top then
+        scroll_top = focus_display
+      elseif focus_display > scroll_top + slice_count - 1 then
+        scroll_top = focus_display - slice_count + 1
+      end
+      -- When scrolling up to the first item of a section, include its section
+      -- heading if it sits immediately above.
+      if scroll_top > 1 and display_items[scroll_top - 1] and display_items[scroll_top - 1].kind == "section" then
+        if focus_display == scroll_top then
+          scroll_top = scroll_top - 1
+        end
+      end
+      scroll_top = math.max(1, math.min(scroll_top, math.max(1, #display_items - slice_count + 1)))
+    end
+
+    local counter_text = ""
+    if #selectable_items > slice_count then
+      counter_text = string.format("%d / %d", selected_idx, #selectable_items)
+    end
+    local top_line = scope_text
+    local counter_start = nil
+    if counter_text ~= "" then
+      local pad = math.max(2, content - vim.fn.strdisplaywidth(scope_text) - vim.fn.strdisplaywidth(counter_text))
+      if vim.fn.strdisplaywidth(scope_text) + pad + vim.fn.strdisplaywidth(counter_text) <= content then
+        top_line = scope_text .. string.rep(" ", pad) .. counter_text
+        counter_start = #top_line - #counter_text
+      end
+    end
+
+    local lines = {
+      top_line,
+      model.agent_header_text(state, icon_set, content),
+      string.rep("─", content),
+    }
+    local rows = {}
+    line_entries = {}
+    local first_row_line = 4
+    local cursor_line = first_row_line
+
+    if #display_items == 0 then
+      lines[#lines + 1] = "  no matching sessions"
+    else
+      local stop = math.min(#display_items, scroll_top + slice_count - 1)
+      for idx = scroll_top, stop do
+        local item = display_items[idx]
+        lines[#lines + 1] = item.line
+        if item.kind == "row" then
+          item.meta.line_no = #lines
+          rows[#rows + 1] = item.meta
+          line_entries[#lines] = item.entry
+          if item.select_idx == selected_idx then
+            cursor_line = #lines
+          end
+        end
+      end
+    end
+
     lines[#lines + 1] = string.rep("─", content)
-    local footer = footer_text(content)
+    local confirm_line_buf = nil
+    local footer
+    if pending_delete then
+      local b = float.new_line()
+      local right_text = "y/<CR> confirm  n/Esc cancel"
+      local prefix = " ⚠ Delete "
+      local suffix = "?"
+      local label_room = math.max(6, content - float.dw(prefix) - float.dw(suffix) - float.dw(right_text) - 5)
+      local quoted = '"' .. float.truncate(pending_delete.label or "", label_room) .. '"'
+      float.add_chunk(b, prefix, FHL.warn, 15)
+      float.add_chunk(b, quoted, FHL.query, 15)
+      float.add_chunk(b, suffix, FHL.warn, 15)
+      local gap = math.max(2, content - float.dw(float.line_text(b)) - float.dw(right_text))
+      float.add_chunk(b, string.rep(" ", gap))
+      if float.dw(float.line_text(b)) + float.dw(right_text) <= content then
+        float.add_chunk(b, "y", FHL.key, 15)
+        float.add_chunk(b, "/", HL.footer, 12)
+        float.add_chunk(b, "<CR>", FHL.key, 15)
+        float.add_chunk(b, " confirm  ", "DiagnosticError", 15)
+        float.add_chunk(b, "n", FHL.key, 15)
+        float.add_chunk(b, "/", HL.footer, 12)
+        float.add_chunk(b, "Esc", FHL.key, 15)
+        float.add_chunk(b, " cancel", HL.footer, 12)
+      end
+      confirm_line_buf = b
+      footer = float.line_text(b)
+    else
+      footer = footer_text(content)
+    end
     lines[#lines + 1] = footer
 
     vim.bo[buf].modifiable = true
@@ -304,79 +419,103 @@ function M.open(view)
     vim.bo[buf].modifiable = false
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
 
-    local shown = math.max(1, math.min(#rows, 18))
-    pcall(vim.api.nvim_win_set_height, win, shown + 5)
-
-    local cursor_line
-    if #rows > 0 then
-      local current_line = vim.api.nvim_win_get_cursor(win)[1]
-      local first_line, last_line = rows[1].line_no, rows[#rows].line_no
-      cursor_line = math.max(first_line, math.min(current_line, last_line))
-      local exact = false
-      for _, meta in ipairs(rows) do
-        if meta.line_no == cursor_line then
-          exact = true
-          break
-        end
-      end
-      if not exact then
-        for _, meta in ipairs(rows) do
-          if meta.line_no >= cursor_line then
-            cursor_line = meta.line_no
-            break
-          end
-        end
-      end
-      pcall(vim.api.nvim_win_set_cursor, win, { cursor_line, 0 })
-    else
-      cursor_line = first_row_line
-      pcall(vim.api.nvim_win_set_cursor, win, { cursor_line, 0 })
-    end
-
-    -- Scope tabs: the active one is emphasised.
-    vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, {
-      end_col = #(lines[1] or ""),
-      hl_group = HL.item,
+    local target_height = math.max(6, math.min(#lines, (vim.o.lines or 24) - 4))
+    local row_pos, col_pos = float.center(width, target_height)
+    pcall(vim.api.nvim_win_set_config, win, {
+      relative = "editor",
+      width = width,
+      height = target_height,
+      row = row_pos,
+      col = col_pos,
     })
+    pcall(vim.api.nvim_win_set_cursor, win, { cursor_line, 0 })
+
+    -- Scope tabs: active scope pill (`PmenuSel`), inactive upright muted.
+    local scope_line = lines[1] or ""
+    local scope_end = counter_start or #scope_line
     local from, to = model.scope_active_range(state)
     if from then
+      if from > 0 then
+        vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, {
+          end_col = from,
+          hl_group = FHL.pill,
+          priority = 12,
+        })
+      end
       vim.api.nvim_buf_set_extmark(buf, ns, 0, from, {
         end_col = to,
-        hl_group = HL.current,
+        hl_group = FHL.pill_active,
         priority = 20,
+      })
+      if to < scope_end then
+        vim.api.nvim_buf_set_extmark(buf, ns, 0, to, {
+          end_col = scope_end,
+          hl_group = FHL.pill,
+          priority = 12,
+        })
+      end
+    end
+    if counter_start then
+      vim.api.nvim_buf_set_extmark(buf, ns, 0, counter_start, {
+        end_col = #scope_line,
+        hl_group = HL.meta,
+        priority = 12,
       })
     end
     -- Agent status line and the rule below it.
     vim.api.nvim_buf_set_extmark(buf, ns, 1, 0, {
       end_col = #(lines[2] or ""),
-      hl_group = HL.item,
+      hl_group = HL.description,
+      priority = 12,
     })
     vim.api.nvim_buf_set_extmark(buf, ns, 2, 0, {
       end_col = #(lines[3] or ""),
       hl_group = HL.separator,
+      priority = 5,
     })
+
+    -- Section heading ("  Shared Threads") if present.
+    for lnum, text in ipairs(lines) do
+      if text == "  Shared Threads" then
+        vim.api.nvim_buf_set_extmark(buf, ns, lnum - 1, 0, {
+          end_col = #text,
+          hl_group = FHL.section,
+          priority = 12,
+        })
+      end
+    end
 
     if #rows == 0 then
       vim.api.nvim_buf_set_extmark(buf, ns, first_row_line - 1, 0, {
         end_col = #(lines[first_row_line] or ""),
         hl_group = HL.empty,
+        priority = 12,
       })
     end
 
+    local custom_item = highlights.is_customized(HL.item) or highlights.is_customized(FHL.item)
     local function paint_row(meta)
       local row = meta.line_no
-      vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-        end_row = row - 1,
-        end_col = #meta.line,
-        hl_group = HL.item,
-        priority = 5,
-      })
+      if custom_item then
+        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
+          end_row = row - 1,
+          end_col = #meta.line,
+          hl_group = HL.item,
+          priority = 5,
+        })
+      end
       if row == cursor_line then
         vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
           end_row = row - 1,
           end_col = #meta.line,
           hl_group = HL.selection,
           priority = 10,
+        })
+        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, meta.marker_len, {
+          end_row = row - 1,
+          end_col = #meta.line,
+          hl_group = FHL.selection_item,
+          priority = 14,
         })
       end
       if meta.missing then
@@ -386,17 +525,17 @@ function M.open(view)
           end_row = row - 1,
           end_col = #meta.line,
           hl_group = HL.description,
-          priority = 12,
+          priority = 16,
         })
       end
       if meta.time_width > 0 and meta.time_start + meta.time_width <= #meta.line + 1 then
         vim.api.nvim_buf_set_extmark(buf, ns, row - 1, meta.time_start, {
           end_col = #meta.line,
           hl_group = HL.meta,
-          priority = 6,
+          priority = 15,
         })
       end
-      if meta.current then
+      if meta.current and not meta.deleting then
         vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
           end_col = meta.marker_len,
           hl_group = HL.current,
@@ -407,6 +546,20 @@ function M.open(view)
           hl_group = HL.current_item,
           priority = 15,
         })
+      end
+      if meta.deleting then
+        vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
+          end_col = meta.marker_len,
+          hl_group = "DiagnosticError",
+          priority = 22,
+        })
+        if meta.time_width > 0 and meta.time_start + meta.time_width <= #meta.line + 1 then
+          vim.api.nvim_buf_set_extmark(buf, ns, row - 1, meta.time_start, {
+            end_col = #meta.line,
+            hl_group = "DiagnosticError",
+            priority = 22,
+          })
+        end
       end
       for _, range in ipairs(picker.fuzzy_ranges(query, meta.line) or {}) do
         vim.api.nvim_buf_set_extmark(buf, ns, row - 1, range.s, {
@@ -425,60 +578,105 @@ function M.open(view)
       end_col = #(lines[#lines - 1] or ""),
       hl_group = HL.separator,
     })
-    vim.api.nvim_buf_set_extmark(buf, ns, #lines - 1, 0, {
-      end_col = #footer,
-      hl_group = HL.footer,
-    })
-    if query ~= "" then
-      -- The typed query is live input, so it gets the prompt colour.
-      local prompt = model.truncate("Search: " .. query, content)
+    if confirm_line_buf then
+      for _, span in ipairs(confirm_line_buf.spans or {}) do
+        pcall(vim.api.nvim_buf_set_extmark, buf, ns, #lines - 1, span.s, {
+          end_col = span.e,
+          hl_group = span.hl,
+          priority = span.priority or 15,
+        })
+      end
+    else
       vim.api.nvim_buf_set_extmark(buf, ns, #lines - 1, 0, {
-        end_col = #prompt,
-        hl_group = HL.prompt,
-        priority = 20,
+        end_col = #footer,
+        hl_group = HL.footer,
       })
+      if query ~= "" then
+        -- The typed query is live input, so it gets the prompt colour.
+        local prompt = model.truncate("Search: " .. query, content)
+        vim.api.nvim_buf_set_extmark(buf, ns, #lines - 1, 0, {
+          end_col = #prompt,
+          hl_group = HL.prompt,
+          priority = 20,
+        })
+      end
     end
   end
 
   ---@return table|nil
   local function current_entry()
     local line = vim.api.nvim_win_get_cursor(win)[1]
-    return line_entries[line]
+    local entry = line_entries[line]
+    if entry then
+      for i, item in ipairs(last_selectable) do
+        if item.entry == entry then
+          selected_idx = i
+          break
+        end
+      end
+      return entry
+    end
+    local item = last_selectable[selected_idx]
+    return item and item.entry or nil
+  end
+
+  local function cancel_delete()
+    if not pending_delete then
+      return false
+    end
+    pending_delete = nil
+    status = ""
+    render()
+    return true
+  end
+
+  local function confirm_delete()
+    if busy or not pending_delete then
+      return
+    end
+    local target = pending_delete.entry
+    pending_delete = nil
+    busy = true
+    status = "deleting..."
+    render()
+    if type(state.on_delete) ~= "function" then
+      busy = false
+      status = "delete failed"
+      render()
+      return
+    end
+    state.on_delete(target, function(ok)
+      if not vim.api.nvim_win_is_valid(win) then
+        return
+      end
+      busy = false
+      status = ok and "deleted" or "delete failed"
+      render()
+    end)
   end
 
   local function move(delta)
-    if busy or #line_entries == 0 then
+    if busy or #last_selectable == 0 then
       return
     end
-    local line = vim.api.nvim_win_get_cursor(win)[1]
-    local lines = {}
-    for lnum in pairs(line_entries) do
-      lines[#lines + 1] = lnum
+    if pending_delete then
+      pending_delete = nil
     end
-    table.sort(lines)
-    if #lines == 0 then
-      return
-    end
-    local index = 1
-    for i, candidate in ipairs(lines) do
-      if candidate >= line then
-        index = i
-        if candidate == line then
-          index = math.max(1, math.min(#lines, i + delta))
+    -- Respect a direct `nvim_win_set_cursor` placed on a visible row.
+    local cur_entry = line_entries[vim.api.nvim_win_get_cursor(win)[1]]
+    if cur_entry then
+      for i, item in ipairs(last_selectable) do
+        if item.entry == cur_entry then
+          selected_idx = i
+          break
         end
-        break
       end
     end
-    if line < lines[1] then
-      index = 1
-    elseif line > lines[#lines] then
-      index = #lines
-    end
-    vim.api.nvim_win_set_cursor(win, { lines[index], 0 })
+    selected_idx = math.max(1, math.min(#last_selectable, (selected_idx > 0 and selected_idx or 1) + delta))
     render()
   end
 
-  ---Delete the session under the cursor, asking for confirmation first.
+  ---Arm inline confirmation to delete the session under the cursor.
   local function delete_current()
     if busy then
       return
@@ -502,46 +700,13 @@ function M.open(view)
       return
     end
 
-    local target = entry
-    local target_label = model.label_of(entry)
-
-    -- Keep the browser alive while an asynchronous confirmation owns focus.
-    busy = true
-    vim.ui.select({ "Delete", "Cancel" }, {
-      prompt = string.format('Delete "%s"?', target_label),
-      kind = "ade_confirm_delete",
-    }, function(choice)
-      vim.schedule(function()
-        if not vim.api.nvim_win_is_valid(win) then
-          return
-        end
-        busy = false
-        pcall(vim.api.nvim_set_current_win, win)
-        if choice ~= "Delete" then
-          status = ""
-          render()
-          return
-        end
-
-        busy = true
-        status = "deleting..."
-        render()
-        if type(state.on_delete) ~= "function" then
-          busy = false
-          status = "delete failed"
-          render()
-          return
-        end
-        state.on_delete(target, function(ok)
-          if not vim.api.nvim_win_is_valid(win) then
-            return
-          end
-          busy = false
-          status = ok and "deleted" or "delete failed"
-          render()
-        end)
-      end)
-    end)
+    pending_delete = {
+      entry = entry,
+      label = model.label_of(entry),
+      key = entry_key(entry),
+    }
+    status = ""
+    render()
   end
 
   ---Cycle the agent filter: all -> each configured agent -> all.
@@ -549,6 +714,7 @@ function M.open(view)
     if busy or state.scope ~= "all" then
       return
     end
+    pending_delete = nil
     local agents = state.agents or {}
     if #agents == 0 then
       return
@@ -563,6 +729,8 @@ function M.open(view)
       end
     end
     agent_filter = agents[index + 1]
+    selected_idx = 1
+    scroll_top = 1
     recompute()
     render()
   end
@@ -573,7 +741,18 @@ function M.open(view)
       if busy then
         return
       end
+      if pending_delete then
+        local lowered = char:lower()
+        if lowered == "y" then
+          confirm_delete()
+        else
+          cancel_delete()
+        end
+        return
+      end
       query = query .. char:lower()
+      selected_idx = 1
+      scroll_top = 1
       recompute()
       render()
     end, { buffer = buf, nowait = char ~= "g", silent = true })
@@ -585,6 +764,10 @@ function M.open(view)
 
   map("<CR>", function()
     if busy then
+      return
+    end
+    if pending_delete then
+      confirm_delete()
       return
     end
     local entry = current_entry()
@@ -599,6 +782,7 @@ function M.open(view)
     if busy then
       return
     end
+    pending_delete = nil
     if type(state.on_refresh) == "function" then
       state.on_refresh()
     end
@@ -607,6 +791,7 @@ function M.open(view)
     if busy then
       return
     end
+    pending_delete = nil
     if type(state.on_cycle_scope) == "function" then
       state.on_cycle_scope()
     end
@@ -616,21 +801,36 @@ function M.open(view)
     if busy then
       return
     end
+    if pending_delete then
+      cancel_delete()
+      return
+    end
     if query == "" and type(state.on_new) == "function" then
       state.on_new()
       return
     end
     query = query .. "n"
+    selected_idx = 1
+    scroll_top = 1
     recompute()
     render()
   end, "new conversation")
   map("<Esc>", function()
+    if cancel_delete() then
+      return
+    end
     finish(nil)
   end, "close")
   map("q", function()
+    if cancel_delete() then
+      return
+    end
     finish(nil)
   end, "close")
   map("<C-c>", function()
+    if cancel_delete() then
+      return
+    end
     finish(nil)
   end, "close")
   map("j", function()
@@ -639,45 +839,57 @@ function M.open(view)
   map("k", function()
     move(-1)
   end, "previous")
+  map("<Down>", function()
+    move(1)
+  end, "next")
+  map("<Up>", function()
+    move(-1)
+  end, "previous")
   map("<C-n>", function()
     move(1)
   end, "next")
   map("<C-p>", function()
     move(-1)
   end, "previous")
+  map("<PageDown>", function()
+    move(last_page_size)
+  end, "page down")
+  map("<PageUp>", function()
+    move(-last_page_size)
+  end, "page up")
   map("G", function()
-    local last
-    for lnum in pairs(line_entries) do
-      if not last or lnum > last then
-        last = lnum
-      end
-    end
-    if last then
-      vim.api.nvim_win_set_cursor(win, { last, 0 })
+    pending_delete = nil
+    if #last_selectable > 0 then
+      selected_idx = #last_selectable
       render()
     end
   end, "last")
   map("gg", function()
-    local first
-    for lnum in pairs(line_entries) do
-      if not first or lnum < first then
-        first = lnum
-      end
-    end
-    if first then
-      vim.api.nvim_win_set_cursor(win, { first, 0 })
+    pending_delete = nil
+    if #last_selectable > 0 then
+      selected_idx = 1
       render()
     end
   end, "first")
   map("<BS>", function()
+    if cancel_delete() then
+      return
+    end
     if query ~= "" then
       query = query:sub(1, -2)
+      selected_idx = 1
+      scroll_top = 1
       recompute()
       render()
     end
   end, "erase filter")
   map("<C-u>", function()
+    if cancel_delete() then
+      return
+    end
     query = ""
+    selected_idx = 1
+    scroll_top = 1
     recompute()
     render()
   end, "clear filter")
@@ -702,8 +914,13 @@ function M.open(view)
     if settled then
       return
     end
+    local prev_scope = state.scope
     if next_state then
       state = next_state
+    end
+    if state.scope ~= prev_scope then
+      selected_idx = 1
+      scroll_top = 1
     end
     recompute()
     render()

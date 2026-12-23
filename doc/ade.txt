@@ -129,7 +129,7 @@ Winbar 不显示供应商前缀；模型选择器优先使用 agent 上报的分
 <S-Tab> 跳过 bypassPermissions 和 agent 标记为 full_access 的模式；仍可手动选择。
 模式、模型和 Thinking Level
 可以点击。自定义布局见 |ade-toolbar|。
-普通选择器默认调用 vim.ui.select；过滤能力取决于用户接管它的 UI。
+普通选择器统一使用内置浮动窗口（参考 Models & Agents 风格），无外部 picker 依赖；确认与文本输入使用 vim.ui.input。
 
 每个会话有独立的草稿和附件。面板隐藏后草稿仍保留。
 
@@ -263,7 +263,7 @@ picker、会话浏览器等自绘浮窗内部的按键不在 keymaps 管辖范�
           show_chevron = false,
         },
         picker = "vim",       -- "vim" | "internal"
-        session_picker = "snacks", -- "snacks" | "internal"
+        -- ui.picker / ui.session_picker 已废弃，现在统一使用内置浮窗
         recent_models = 5,    -- 模型选择器顶部 Recent 展示数量，0 关闭
         highlights = {},      -- 覆盖任意高亮组
         title = { placement = "auto" },
@@ -427,13 +427,11 @@ ade.nvim 的两个窗口默认锁定到自己的 buffer（'winfixbuf'），:edit
 
     require("ade").setup({ layout = { lock_buffer = false } })
 
-普通选择器（模型、模式、权限确认）默认通过 vim.ui.select 实现，
-因此 telescope、fzf-lua、snacks.nvim 等插件会自动接管。需要改用内置浮动
-选择器时：
+所有选择器（模型、模式、权限确认、@file 等）均统一使用内置浮动窗口，
+不再依赖 telescope、fzf-lua 或 snacks.nvim。确认与自由文本输入使用
+Neovim 的 vim.ui.input。
 
-    require("ade").setup({ ui = { picker = "internal" } })
-
-会话浏览器独立使用 ui.session_picker，默认 snacks，不可用时回退到内置窗口。
+:Ade sessions 使用内置浮动窗口，与 Models & Agents 保持统一视觉风格。
 
 ==============================================================================
 10. 工作目录                                                  *ade-cwd*
@@ -566,8 +564,8 @@ ade.nvim 在会话创建后、切换会话后及每回合结束后查询 session
 历史先重放到暂存对象，成功后提交；失败不覆盖旧历史与队列。同一时间只执行一次重放。
 选择运行中的缓存会话时直接查看，不重新加载；旧加载结果不会覆盖较新的选择意图。
 
-:Ade sessions 默认使用 snacks.nvim 的 picker：自带 fuzzy 搜索、实时预览，并沿用
-用户已有的 snacks 主题。未安装 snacks 时自动回退到内置窗口。
+:Ade sessions 使用内置浮动窗口（统一 `AdeFloat*` 风格），支持 fuzzy 搜索、
+作用域切换与内联底栏删除确认（按 `<C-d>` 触发，`y`/`<CR>` 确认，`n`/`Esc` 取消）。
 
     <CR>        切换会话
     <C-d>       删除会话（二次确认）
@@ -847,14 +845,12 @@ AdeDiffAdd / AdeDiffDelete 是整行背景（链接 DiffAdd / DiffDelete），+/
 柔和底色，右侧当前模型为满宽 Visual 底色，底部 Thinking 档位为 PmenuSel 胶囊），
 避免普通项背景遮挡选区或 StatusLine 反色块干扰行内图标。
 
-AdePickerNormal / AdePickerBorder / AdePickerTitle 通过 winhighlight 映射到浮窗
-的背景、边框和标题，所以能在 style = "minimal" 的浮窗里单独改色，不必修改全局的
-NormalFloat。AdePickerItem 默认链接到 Normal：内置浮窗里 Normal 已被 winhighlight
-映射到 AdePickerNormal；snacks 列表里默认沿用列表自身的前景/背景与光标行，只有显式
-覆盖 AdePickerItem 时才会套用该组。snacks 后端的会话浏览器默认沿用 snacks 的 select
-source（及 sources.select.kinds.ade_select），与通过 vim.ui.select 打开的模型/模式选择
-窗口使用相同的默认高亮样式；若显式覆盖 AdePickerNormal / AdePickerBorder /
-AdePickerTitle，也会同步应用到两类 snacks 选择窗口。
+所有弹窗共用统一的基础高亮组 `AdeFloat*`（参考 Models & Agents 的三层焦点
+与键帽底栏设计），`AdePicker*`、`AdeModelSwitcher*`、`AdeRunning*` 与
+`AdeAgents*` 默认链接到 `AdeFloat*`，既可全局统一调整，也可按窗口单独覆盖。
+`AdePickerNormal` / `AdePickerBorder` / `AdePickerTitle` / `AdePickerFooter`
+通过 winhighlight 映射到浮窗外框；普通行默认继承浮窗背景，避免 Normal 背景
+穿透。
 
 ade_chat 的标题栏（winbar）与正文共用同一个背景（AdeNormal），读起来是对话记录
 的页眉，而不是一条独立的色带。ade_input 的工具栏仍然用 StatusLine 的颜色，因为
@@ -982,8 +978,7 @@ max_bytes 估算索引路径和条目开销，不是总 RSS 限制；超限明�
 max_items 只限制原生菜单，先匹配完整索引再截取；框架与文件选择器获得完整索引。
 
 :Ade files / require("ade").pick_file() 使用 completion.picker 选择完整项目索引中的文件，需先打开输入区。
-picker 可选 vim（vim.ui.select）、fzf-lua、snacks、telescope，不设强依赖；缺少所选工具时报错。
-也可 require("ade").pick_file({ backend = "fzf-lua" }) 单次选择。可选映射：
+file picker 统一使用内置浮动选择器（`completion.picker` 已废弃，保留兼容）；不依赖外部插件。可选映射：
     keymaps = { input = { pick_file = "<M-f>" } }
 默认不占用按键；选择后插入引用并回到输入区，与 :Ade file 附加当前文件不同。
 取消、会话切换、buffer 销毁或查询过期后，旧结果不会修改输入。

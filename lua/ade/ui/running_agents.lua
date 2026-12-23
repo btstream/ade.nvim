@@ -4,8 +4,9 @@
 -- instance with status, agent icon/name, cwd, pid, active turns and pending
 -- requests, bound threads/sessions/team badge, and uptime. Keys and clicks call
 -- the app callbacks; the window itself owns no connection or lifecycle logic.
-local icons = require("ade.ui.icons")
+local float = require("ade.ui.float")
 local highlights = require("ade.ui.highlights")
+local icons = require("ade.ui.icons")
 local model = require("ade.ui.session_browser.model")
 
 local M = {}
@@ -24,23 +25,14 @@ local HL = {
   error = "AdeRunningError",
 }
 
-local GROUPS = {
-  AdeRunningHeader = { link = "Title" },
-  AdeRunningHeading = { link = "Label" },
-  AdeRunningKey = { link = "Special" },
-  AdeRunningMuted = { link = "Comment" },
-  AdeRunningName = { link = "Function" },
-  AdeRunningRunning = { link = "DiagnosticInfo" },
-  AdeRunningWaiting = { link = "DiagnosticWarn" },
-  AdeRunningIdle = { link = "Comment" },
-  AdeRunningStopping = { link = "DiagnosticError" },
-  AdeRunningTeam = { link = "DiagnosticInfo" },
-  AdeRunningError = { link = "DiagnosticError" },
-}
-
 local function define_highlights()
-  for name, spec in pairs(GROUPS) do
-    pcall(vim.api.nvim_set_hl, 0, name, vim.tbl_extend("force", { default = true }, spec))
+  -- Groups are centralized in `ade.ui.highlights` so they survive colorscheme
+  -- changes; ensure defaults are applied if `open()` runs standalone.
+  for _, name in pairs(HL) do
+    local spec = highlights.groups[name]
+    if spec then
+      pcall(vim.api.nvim_set_hl, 0, name, vim.tbl_extend("force", { default = true }, spec))
+    end
   end
 end
 
@@ -145,29 +137,25 @@ function M.render(view, width)
     line_rows[#lines] = row
   end
 
+  local footer_line = float.footer({
+    { "<CR>", "focus" },
+    { "n", "new" },
+    { "x", "stop" },
+    { "X", "force stop" },
+    { "r", "refresh" },
+    { "I", "install" },
+    { "q", "close" },
+  }, width, { key_hl = HL.key, text_hl = HL.muted })
+  local count_text = tostring(#(view.rows or {})) .. " instance" .. (#(view.rows or {}) == 1 and "" or "s")
+  local refresh_glyph = icons.glyph("refresh", "↻")
+  local left_top = " " .. count_text .. " · live"
+  local top_pad = math.max(1, width - float.dw(left_top) - float.dw(refresh_glyph) - 1)
   add_line({
-    { " ade.nvim", HL.header },
-    { " · running agents", HL.muted },
-    { "  ", HL.muted },
-    { tostring(#(view.rows or {})) .. " instance" .. (#(view.rows or {}) == 1 and "" or "s"), HL.muted },
+    { left_top, HL.muted },
+    { string.rep(" ", top_pad) },
+    { refresh_glyph, HL.running },
   })
-  add_line({
-    { " " },
-    { "<CR>", HL.key },
-    { " focus  " },
-    { "n", HL.key },
-    { " new  " },
-    { "x", HL.key },
-    { " stop  " },
-    { "X", HL.key },
-    { " force stop  " },
-    { "r", HL.key },
-    { " refresh  " },
-    { "I", HL.key },
-    { " install  " },
-    { "q", HL.key },
-    { " close" },
-  })
+  add_line({ { string.rep("─", width), highlights.float.separator } })
   if view.loading then
     local glyph = ic.loading
     if glyph == nil then
@@ -178,7 +166,6 @@ function M.render(view, width)
   if type(view.error) == "string" and view.error ~= "" then
     add_line({ { " ⚠ " .. one_line(view.error), HL.error } })
   end
-  add_line({ { "" } })
 
   local rows = view.rows or {}
   if #rows == 0 then
@@ -187,6 +174,21 @@ function M.render(view, width)
     else
       add_line({ { "  No running agents", HL.muted } })
     end
+    add_line({ { string.rep("─", width), highlights.float.separator } })
+    local fchunks = {}
+    local fpos = 0
+    local ftext = float.line_text(footer_line)
+    for _, sp in ipairs(footer_line.spans or {}) do
+      if sp.s > fpos then
+        fchunks[#fchunks + 1] = { ftext:sub(fpos + 1, sp.s) }
+      end
+      fchunks[#fchunks + 1] = { ftext:sub(sp.s + 1, sp.e), sp.hl }
+      fpos = sp.e
+    end
+    if fpos < #ftext then
+      fchunks[#fchunks + 1] = { ftext:sub(fpos + 1) }
+    end
+    add_line(fchunks)
     return { lines = lines, spans = spans, line_rows = line_rows }
   end
 
@@ -245,6 +247,21 @@ function M.render(view, width)
     }
     add_line(chunks, row)
   end
+  add_line({ { string.rep("─", width), highlights.float.separator } })
+  local fchunks = {}
+  local fpos = 0
+  local ftext = float.line_text(footer_line)
+  for _, sp in ipairs(footer_line.spans or {}) do
+    if sp.s > fpos then
+      fchunks[#fchunks + 1] = { ftext:sub(fpos + 1, sp.s) }
+    end
+    fchunks[#fchunks + 1] = { ftext:sub(sp.s + 1, sp.e), sp.hl }
+    fpos = sp.e
+  end
+  if fpos < #ftext then
+    fchunks[#fchunks + 1] = { ftext:sub(fpos + 1) }
+  end
+  add_line(fchunks)
   return { lines = lines, spans = spans, line_rows = line_rows }
 end
 
@@ -269,20 +286,20 @@ function M.open(view)
   vim.bo[buf].modifiable = false
 
   local height = math.max(8, math.min(16, (vim.o.lines or 24) - 6))
-  local win = vim.api.nvim_open_win(buf, true, {
-    relative = "editor",
-    style = "minimal",
-    border = "rounded",
-    title = " Running Agents ",
-    title_pos = "center",
-    width = width,
-    height = height,
-    row = math.max(0, math.floor(((vim.o.lines or 24) - height) / 2) - 1),
-    col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+  local win = vim.api.nvim_open_win(
+    buf,
+    true,
+    float.win_config({
+      title = "Running Agents",
+      width = width,
+      height = height,
+    })
+  )
+  float.style_window(win, {
+    winhighlight = highlights.picker_winhl(),
+    cursorline = true,
+    wrap = false,
   })
-  vim.wo[win].winhighlight = highlights.picker_winhl()
-  vim.wo[win].cursorline = true
-  vim.wo[win].wrap = false
 
   local function close_window()
     if vim.api.nvim_win_is_valid(win) then

@@ -120,14 +120,10 @@ return function(t)
       buf = vim.api.nvim_win_get_buf(wins[#wins])
 
       local groups = marks(buf, "ade_picker")
-      t.truthy(groups.AdePickerItem, "rows have no item group")
-      t.eq({ 1, 2 }, groups.AdePickerItem, "every row should carry the item group")
       t.eq({ 1 }, groups.AdePickerSelection, "only the cursor row should be selected")
       t.eq({ 1 }, groups.AdePickerDescription, "the description is drawn with its own group")
-
-      -- The selected row keeps its item mark *and* gains the selection, so a
-      -- foreground-only override still shows the floating background.
-      t.truthy(vim.tbl_contains(groups.AdePickerItem, 1))
+      t.truthy(groups.AdePickerSeparator, "the footer rule is drawn with its own group")
+      t.truthy(groups.AdePickerFooter, "the footer hints are drawn with their own group")
       close_all()
     end)
 
@@ -146,7 +142,10 @@ return function(t)
       vim.api.nvim_open_win = original
       local buf = vim.api.nvim_win_get_buf(win)
       local groups = marks(buf, "ade_picker")
-      t.truthy(groups.AdePickerPrompt, "the filter row has no prompt group")
+      t.truthy(groups.AdeFloatPlaceholder, "the empty filter row has no placeholder group")
+      vim.api.nvim_feedkeys("i", "x", false)
+      groups = marks(buf, "ade_picker")
+      t.truthy(groups.AdePickerPrompt, "the live query has no prompt group")
       close_all()
 
       -- Empty state: the "no match" line uses its own group.
@@ -229,7 +228,6 @@ return function(t)
       local browser = internal.open(browser_state())
       local groups = marks(browser.buf, "ade_session_browser")
 
-      t.truthy(groups.AdePickerItem, "rows have no item group")
       -- Rows start below the scope line, the agent status and the rule.
       t.eq({ 4 }, groups.AdePickerSelection, "only the cursor row should be selected")
       t.truthy(vim.tbl_contains(groups.AdePickerCurrent, 4), "the current session arrow lost its group")
@@ -238,9 +236,7 @@ return function(t)
       t.truthy(groups.AdePickerMeta, "the timestamp has no group")
       t.truthy(groups.AdePickerSeparator, "the rules have no group")
       t.truthy(groups.AdePickerFooter, "the footer hint has no group")
-
-      -- Rows are items, the rules and footer are not.
-      t.falsy(vim.tbl_contains(groups.AdePickerItem, 3), "the header rule must not be painted as a row")
+      t.falsy(groups.AdePickerItem, "default rows inherit float background instead of painting Normal bg")
       pcall(vim.api.nvim_win_close, browser.win, true)
     end)
 
@@ -262,23 +258,86 @@ return function(t)
       t.truthy(groups.AdePickerEmpty, "the empty state has no group")
       pcall(vim.api.nvim_win_close, browser.win, true)
     end)
+
+    t.it("pins header and footer in a sliding viewport when there are many sessions", function()
+      local model = require("ade.ui.session_browser.model")
+      local entries = {}
+      for i = 1, 30 do
+        entries[#entries + 1] = {
+          agent = "opencode",
+          sessionId = string.format("s%02d", i),
+          title = string.format("Session %02d", i),
+          cwd = "/tmp/a",
+          updatedAt = string.format("2026-04-10T10:%02d:00Z", 60 - i),
+        }
+      end
+      local st = browser_state()
+      st.scope = "agent"
+      st.entries = entries
+      st.agents = { "opencode" }
+      st.agent_state = { opencode = { listed_at = 1, can_delete = true } }
+      st.current_agent = "opencode"
+      st.current_id = "s01"
+      st.can_delete = function()
+        return true
+      end
+
+      -- Active scope pill range must include the closing bracket `]`.
+      local line1 = model.scope_line(st)
+      local s, e = model.scope_active_range(st)
+      t.eq("[agent]", line1:sub(s + 1, e))
+
+      local browser = internal.open(st)
+      t.cleanup(function()
+        pcall(vim.api.nvim_win_close, browser.win, true)
+      end)
+
+      local lines = browser:lines()
+      local height = vim.api.nvim_win_get_height(browser.win)
+      t.eq(height, #lines, "rendered lines must fit inside the floating window so the footer stays visible")
+      t.match("1 / 30", lines[1])
+      t.match("Session 01", lines[4])
+      t.match("Type to filter", lines[#lines])
+
+      local maps = maps_of(browser.buf)
+      maps.G.callback()
+      local bottom_lines = browser:lines()
+      t.eq(vim.api.nvim_win_get_height(browser.win), #bottom_lines)
+      t.match("30 / 30", bottom_lines[1])
+      t.match("Session 30", bottom_lines[#bottom_lines - 2])
+      t.match("Type to filter", bottom_lines[#bottom_lines])
+
+      -- Inline delete confirmation must also appear on the pinned bottom footer.
+      maps["<C-D>"].callback()
+      local confirm_lines = browser:lines()
+      t.eq(vim.api.nvim_win_get_height(browser.win), #confirm_lines)
+      t.match("Delete", confirm_lines[#confirm_lines])
+      t.match("Session 30", confirm_lines[#confirm_lines])
+
+      maps["<Esc>"].callback()
+      maps.gg.callback()
+      local top_lines = browser:lines()
+      t.match("1 / 30", top_lines[1])
+      t.match("Session 01", top_lines[4])
+    end)
   end)
 
   t.describe("shared picker highlight overrides", function()
-    t.it("leaves snacks select highlights untouched at defaults", function()
+    t.it("defines unified AdeFloat groups and links AdePicker/AdeModelSwitcher to them", function()
       highlights.setup({})
       t.eq(false, highlights.is_customized("AdePickerNormal"))
       t.eq(false, highlights.is_customized("AdePickerBorder"))
       t.eq(false, highlights.is_customized("AdePickerTitle"))
       t.eq(false, highlights.is_customized("AdePickerItem"))
-      t.eq(nil, highlights.snacks_picker_winhl())
-      t.eq(nil, highlights.snacks_picker_config())
+      t.eq("AdeFloatNormal", highlights.groups.AdePickerNormal.link)
+      t.eq("AdeFloatBorder", highlights.groups.AdePickerBorder.link)
+      t.eq("AdeFloatTitle", highlights.groups.AdePickerTitle.link)
 
-      local seen_opts
-      local original = vim.ui.select
-      vim.ui.select = function(_, opts, cb)
-        seen_opts = opts
-        cb(nil)
+      local seen_win
+      local original = vim.api.nvim_open_win
+      vim.api.nvim_open_win = function(...)
+        seen_win = original(...)
+        return seen_win
       end
       local ok, err = pcall(function()
         picker.select({
@@ -287,49 +346,39 @@ return function(t)
           on_choice = function() end,
         })
       end)
-      vim.ui.select = original
+      vim.api.nvim_open_win = original
       if not ok then
+        close_all()
         error(err)
       end
-      t.eq("ade_select", seen_opts.kind)
-      t.eq(nil, seen_opts.snacks, "default highlights must not inject snacks overrides")
+      t.truthy(seen_win and vim.api.nvim_win_is_valid(seen_win), "picker.select must open the built-in float")
+      local winhl = vim.wo[seen_win].winhighlight
+      t.truthy(winhl:find("Normal:AdePickerNormal", 1, true), winhl)
+      t.truthy(winhl:find("FloatBorder:AdePickerBorder", 1, true), winhl)
+      t.truthy(winhl:find("FloatTitle:AdePickerTitle", 1, true), winhl)
+      t.truthy(winhl:find("FloatFooter:AdePickerFooter", 1, true), winhl)
+      close_all()
     end)
 
-    t.it("passes customized AdePicker chrome groups through vim.ui.select", function()
-      highlights.setup({
-        AdePickerBorder = { fg = "#ff0000" },
-        AdePickerTitle = { fg = "#00ff00" },
-      })
-      t.cleanup(function()
-        highlights.setup({})
-      end)
-
-      t.eq(true, highlights.is_customized("AdePickerBorder"))
-      t.eq(true, highlights.is_customized("AdePickerTitle"))
-      t.eq(false, highlights.is_customized("AdePickerNormal"))
-      local winhl = highlights.snacks_picker_winhl()
-      t.eq("AdePickerBorder", winhl.FloatBorder)
-      t.eq("AdePickerTitle", winhl.FloatTitle)
-      t.eq(nil, winhl.NormalFloat)
-
-      local seen_opts
-      local original = vim.ui.select
-      vim.ui.select = function(_, opts, cb)
-        seen_opts = opts
-        cb(nil)
+    t.it("routes picker.confirm through vim.ui.input", function()
+      local asked = nil
+      local answer = nil
+      local original = vim.ui.input
+      vim.ui.input = function(opts, cb)
+        asked = opts.prompt
+        cb("y")
       end
       local ok, err = pcall(function()
-        picker.select({
-          title = "Model",
-          items = { { label = "a", value = "a" } },
-          on_choice = function() end,
-        })
+        picker.confirm("Delete item?", function(choice)
+          answer = choice
+        end)
       end)
-      vim.ui.select = original
+      vim.ui.input = original
       if not ok then
         error(err)
       end
-      t.truthy(seen_opts.snacks and type(seen_opts.snacks.config) == "function")
+      t.match("Delete item%?", asked)
+      t.eq("yes", answer)
     end)
   end)
 end

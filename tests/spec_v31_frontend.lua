@@ -1134,12 +1134,13 @@ return function(t)
       setup(t, dir)
       controller.connect()
       wait_ready()
-      local original_select, original_input = vim.ui.select, vim.ui.input
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
-      vim.ui.select = function(items, _, cb)
-        cb(items[1])
+      picker.select = function(sopts)
+        sopts.on_choice(sopts.items[1].value)
       end
       local prompted = 0
       vim.ui.input = function(_, cb)
@@ -1544,16 +1545,19 @@ return function(t)
       t.eq(false, h.auth:is_running(), "a cancelled login is not left running")
     end)
 
-    t.it("a dismissed prompt through vim.ui.select also ends the login", function()
+    t.it("a dismissed prompt through the built-in picker also ends the login", function()
       local h = harness()
       h.client.auth_methods = {
         { id = "a", name = "claude.ai" },
         { id = "b", name = "Console", type = "terminal", args = { "login" } },
       }
       local failed
-      local original = vim.ui.select
-      vim.ui.select = function(_, _, cb)
-        cb(nil)
+      local picker = require("ade.ui.picker")
+      local original = picker.select
+      picker.select = function(sopts)
+        if sopts.on_cancel then
+          sopts.on_cancel()
+        end
       end
       local ok, err = pcall(function()
         h.auth:login(nil, function()
@@ -1562,7 +1566,7 @@ return function(t)
           failed = message
         end)
       end)
-      vim.ui.select = original
+      picker.select = original
       if not ok then
         error(err, 0)
       end
@@ -1598,19 +1602,22 @@ return function(t)
         return S.conn.phase == "ready" and S.sess.current ~= nil
       end, 25000, "the panel to be ready")
       local TeamStart = require("ade.app.team_start")
-      local original_select, original_input = vim.ui.select, vim.ui.input
+      local picker = require("ade.ui.picker")
+      local original_select, original_input = picker.select, vim.ui.input
       t.cleanup(function()
-        vim.ui.select, vim.ui.input = original_select, original_input
+        picker.select, vim.ui.input = original_select, original_input
       end)
       local picker_seen = false
-      vim.ui.select = function(items, opts, cb)
-        local prompt = tostring(opts and opts.prompt or "")
-        if prompt == "Log in" then
+      picker.select = function(sopts)
+        local title = tostring(sopts and sopts.title or "")
+        if title == "Log in" then
           picker_seen = true
-          cb(nil)
+          if sopts.on_cancel then
+            sopts.on_cancel()
+          end
           return
         end
-        cb(items[1])
+        sopts.on_choice(sopts.items[1].value)
       end
       local prompted = false
       vim.ui.input = function(_, cb)

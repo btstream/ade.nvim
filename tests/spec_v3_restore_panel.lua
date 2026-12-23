@@ -201,20 +201,39 @@ return function(t)
   end
 
   local function stub_ui(t, choices)
-    local original_select, original_input = vim.ui.select, vim.ui.input
+    local picker = require("ade.ui.picker")
+    local original_select, original_input = picker.select, vim.ui.input
     local asked = {}
-    vim.ui.select = function(items, _, cb)
+    picker.select = function(sopts)
       local want = choices.select
-      asked[#asked + 1] = vim.deepcopy(items)
+      local items = sopts.items or {}
+      local labels = {}
+      for i, item in ipairs(items) do
+        labels[i] = item.label
+      end
+      asked[#asked + 1] = labels
       if want == vim.NIL then
-        cb(nil)
+        if sopts.on_cancel then
+          sopts.on_cancel()
+        end
         return
       end
+      local chosen
       if type(want) == "function" then
-        cb(want(items))
-        return
+        chosen = want(items)
+        if chosen == nil then
+          if sopts.on_cancel then
+            sopts.on_cancel()
+          end
+          return
+        end
+        if type(chosen) == "table" and chosen.value ~= nil then
+          chosen = chosen.value
+        end
+      else
+        chosen = want
       end
-      cb(want)
+      sopts.on_choice(chosen)
     end
     vim.ui.input = function(_, cb)
       local want = choices.input
@@ -222,7 +241,7 @@ return function(t)
       cb(type(want) == "function" and want() or want)
     end
     t.cleanup(function()
-      vim.ui.select, vim.ui.input = original_select, original_input
+      picker.select, vim.ui.input = original_select, original_input
     end)
     return asked
   end
@@ -618,9 +637,7 @@ return function(t)
       yes_confirm(t)
       t.eq(true, controller.open_team("members"))
       stub_ui(t, {
-        select = function()
-          return { label = "Close the team", value = true }
-        end,
+        input = "y",
       })
       focus_row("team:t1")
       ui():handle_key("x")
