@@ -100,7 +100,7 @@ function M.nerd()
     chat_agent_opencode = "󰬖", -- console
     chat_agent_pi = "",
     chat_agent_antigravity = "󰫢",
-    chat_agent_codex = "󰘦",
+    chat_agent_codex = "",
     thought = "󰟷", -- brain
     plan = "󰉹", -- format-list
     notice = "󰋼", -- information
@@ -142,7 +142,7 @@ function M.nerd()
     agent_error = "",
     agent_refreshing = "", -- refresh
     agent_unavailable = "–", -- en dash
-    refresh = "↻",
+    refresh = "󰑐",
     loading = "⟳",
   }
 end
