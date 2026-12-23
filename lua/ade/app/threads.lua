@@ -8,6 +8,7 @@ local ServiceModels = require("ade.service.models")
 local ServiceThreads = require("ade.service.threads")
 local reducer = require("ade.session.reducer")
 local last_sessions = require("ade.storage.last_sessions")
+local recent_models = require("ade.storage.recent_models")
 
 local M = {}
 
@@ -379,7 +380,31 @@ local function build_seed_turns(session, cfg)
   return turns
 end
 
+local function opt_string(value)
+  if type(value) == "string" and value ~= "" then
+    return value
+  end
+  return nil
+end
+
+local function record_recent_model(cfg, agent, model)
+  agent = opt_string(agent)
+  model = opt_string(model)
+  if not agent or not model then
+    return
+  end
+  local ui = type(cfg) == "table" and cfg.ui or nil
+  local limit = type(ui) == "table" and type(ui.recent_models) == "number" and ui.recent_models
+    or recent_models.DEFAULT_LIMIT
+  if limit > 0 then
+    recent_models.record(agent, model, limit)
+  end
+end
+
 local function preview_options(model, thinking, mode)
+  model = opt_string(model)
+  thinking = opt_string(thinking)
+  mode = opt_string(mode)
   local options = {}
   if model ~= nil then
     options[#options + 1] = {
@@ -415,6 +440,9 @@ local function preview_options(model, thinking, mode)
 end
 
 local function adjust_preview(options, model, thinking, mode)
+  model = opt_string(model)
+  thinking = opt_string(thinking)
+  mode = opt_string(mode)
   local out = vim.deepcopy(type(options) == "table" and options or {})
   local found_model, found_thinking, found_mode = false, false, false
   for _, option in ipairs(out) do
@@ -469,51 +497,101 @@ local function adjust_preview(options, model, thinking, mode)
   return out
 end
 
-function Threads:refresh_preview(session, agent, model, thinking, mode, fetch)
+local function apply_catalog_entry(session, entry, model, thinking, mode)
+  if not session or type(entry) ~= "table" then
+    return false
+  end
+  local base = type(entry.config_options) == "table" and entry.config_options or nil
+  local modes = type(entry.modes) == "table" and entry.modes or nil
+  if type(entry.model_variants) == "table" and model ~= nil and type(entry.model_variants[model]) == "table" then
+    local variant = entry.model_variants[model]
+    if variant.config_options ~= nil then
+      base = type(variant.config_options) == "table" and variant.config_options or {}
+      modes = nil
+    elseif variant.modes ~= nil then
+      modes = type(variant.modes) == "table" and variant.modes or modes
+    end
+  end
+  local payload = {}
+  local options_next = adjust_preview(base or {}, model, thinking, mode)
+  if #options_next > 0 then
+    payload.configOptions = options_next
+  end
+  if modes then
+    payload.modes = vim.deepcopy(modes)
+    if opt_string(mode) then
+      payload.currentModeId = opt_string(mode)
+    end
+  end
+  if next(payload) ~= nil then
+    pcall(session.configure, session, payload)
+    session._toolbar_labels = nil
+    return true
+  end
+  return false
+end
+
+function Threads:refresh_preview(session, agent, model, thinking, mode, fetch, entry, on_done)
   if not session then
+    if type(on_done) == "function" then
+      pcall(on_done)
+    end
     return
   end
-  local options = preview_options(model, thinking, mode)
-  if #options > 0 then
-    pcall(session.configure, session, { configOptions = options })
+  model = opt_string(model)
+  thinking = opt_string(thinking)
+  mode = opt_string(mode)
+  local applied_entry = type(entry) == "table" and apply_catalog_entry(session, entry, model, thinking, mode) or false
+  if not applied_entry then
+    local existing = type(session.config_options) == "table" and #session.config_options > 0 and session.config_options
+      or nil
+    local options = existing and adjust_preview(existing, model, thinking, mode)
+      or preview_options(model, thinking, mode)
+    local payload = {}
+    if #options > 0 then
+      payload.configOptions = options
+    end
+    if mode and session.modes then
+      payload.currentModeId = mode
+    end
+    if next(payload) ~= nil then
+      pcall(session.configure, session, payload)
+    end
   end
   session._toolbar_labels = nil
   local connection = self:connection()
   if not fetch or not connection or not self:enabled() then
+    if type(on_done) == "function" then
+      pcall(on_done)
+    end
     return
   end
   local S = self:state()
   ServiceModels.cached(connection, function(ok, value)
     if not ok or self.disposed or not S.sess.runtime:owns(session) then
+      if type(on_done) == "function" then
+        pcall(on_done)
+      end
       return
     end
     local agents = type(value) == "table" and value.agents or nil
-    local entry = type(agents) == "table" and agents[agent] or nil
-    if type(entry) ~= "table" then
-      return
-    end
-    local base = type(entry.config_options) == "table" and entry.config_options or nil
-    if type(entry.model_variants) == "table" and model ~= nil and type(entry.model_variants[model]) == "table" then
-      local variant = entry.model_variants[model]
-      if type(variant.config_options) == "table" then
-        base = variant.config_options
+    local cached_entry = type(agents) == "table" and agents[agent] or nil
+    if type(cached_entry) == "table" then
+      apply_catalog_entry(session, cached_entry, model, thinking, mode)
+      if self.deps.refresh_chrome then
+        pcall(self.deps.refresh_chrome)
+      end
+      if self.deps.render then
+        pcall(self.deps.render, session)
       end
     end
-    local options_next = adjust_preview(base or {}, model, thinking, mode)
-    if #options_next > 0 then
-      session:configure({ configOptions = options_next })
-    end
-    session._toolbar_labels = nil
-    if self.deps.refresh_chrome then
-      pcall(self.deps.refresh_chrome)
-    end
-    if self.deps.render then
-      pcall(self.deps.render, session)
+    if type(on_done) == "function" then
+      pcall(on_done)
     end
   end)
 end
 
-function Threads:apply_draft_target(session, agent, model, thinking, mode, fetch)
+function Threads:apply_draft_target(session, agent, model, thinking, mode, fetch, entry)
   local cfg = self:config()
   local same_agent = session.agent_name == agent
   if not same_agent then
@@ -529,6 +607,9 @@ function Threads:apply_draft_target(session, agent, model, thinking, mode, fetch
   end
   session.agent_name = agent
   session.profile = Agents.get(cfg.agents and cfg.agents[agent], agent)
+  model = opt_string(model)
+  thinking = opt_string(thinking)
+  mode = opt_string(mode)
   if model ~= nil then
     session.desired_model = model
   elseif not same_agent then
@@ -547,7 +628,15 @@ function Threads:apply_draft_target(session, agent, model, thinking, mode, fetch
   session.thread_turn_seq = 0
   session.draft_thread = true
   session.thread_id = nil
-  self:refresh_preview(session, agent, session.desired_model, session.desired_thinking, session.desired_mode, fetch)
+  self:refresh_preview(
+    session,
+    agent,
+    session.desired_model,
+    session.desired_thinking,
+    session.desired_mode,
+    fetch,
+    entry
+  )
 end
 
 function Threads:new_draft(opts)
@@ -621,16 +710,24 @@ function Threads:new_draft(opts)
     pcall(inline.stop)
     self:notify("Stopped the active inline edit before starting a new conversation", vim.log.levels.WARN)
   end
-  local same_agent = current and current.agent_name == agent
-  local model = opts.model or (same_agent and current and current.desired_model)
-  if not model and same_agent and current and current.controls and current.controls.model then
-    model = current.controls.model.current
+  local current_agent = current and (current.agent_name or cfg.agent) or nil
+  local same_agent = current ~= nil and current_agent == agent
+  local model = opt_string(opts.model)
+  if not model and same_agent then
+    model = opt_string(current.desired_model)
+      or opt_string(current.controls and current.controls.model and current.controls.model.current)
   end
-  local thinking = opts.thinking or (same_agent and current and current.desired_thinking)
-  if not thinking and same_agent and current and current.controls and current.controls.thinking then
-    thinking = current.controls.thinking.current
+  local thinking = opt_string(opts.thinking)
+  if not thinking and same_agent then
+    thinking = opt_string(current.desired_thinking)
+      or opt_string(current.controls and current.controls.thinking and current.controls.thinking.current)
   end
-  local mode = opts.mode or (same_agent and current and current.desired_mode)
+  local mode = opt_string(opts.mode)
+  if not mode and same_agent then
+    mode = opt_string(current.desired_mode)
+      or opt_string(current.controls and current.controls.mode and current.controls.mode.current)
+      or opt_string(current.current_mode)
+  end
   self.draft_seq = (self.draft_seq or 0) + 1
   local id = string.format("draft-%s-%d", agent, self.draft_seq)
   while S.sess.all[id] do
@@ -646,6 +743,21 @@ function Threads:new_draft(opts)
   session.desired_model = model
   session.desired_thinking = thinking
   session.desired_mode = mode
+  if same_agent and current then
+    local inherited = {}
+    if type(current.config_options) == "table" and #current.config_options > 0 then
+      inherited.configOptions = vim.deepcopy(current.config_options)
+    end
+    if type(current.modes) == "table" then
+      inherited.modes = vim.deepcopy(current.modes)
+    end
+    if opt_string(mode) then
+      inherited.currentModeId = opt_string(mode)
+    end
+    if next(inherited) ~= nil then
+      pcall(session.configure, session, inherited)
+    end
+  end
   self:refresh_preview(session, agent, model, thinking, mode, false)
   if self.deps.activate then
     self.deps.activate(session)
@@ -657,6 +769,9 @@ function Threads:new_draft(opts)
   end
   if self.deps.render then
     pcall(self.deps.render, session)
+  end
+  if self.deps.focus_input then
+    pcall(self.deps.focus_input)
   end
   if type(opts.on_created) == "function" then
     pcall(opts.on_created, session)
@@ -832,7 +947,7 @@ function Threads:handle_switch_error(value)
   end
 end
 
-function Threads:select_persisted_target(session, target, selection)
+function Threads:select_persisted_target(session, target, selection, entry)
   local connection = self:connection()
   if not connection then
     self:notify("the service connection is unavailable", vim.log.levels.WARN)
@@ -842,9 +957,9 @@ function Threads:select_persisted_target(session, target, selection)
   local params = {
     thread_id = session.thread_id,
     agent = target,
-    model = selection.model,
-    thinking = selection.thinking,
-    mode = selection.mode or (same_agent and session.desired_mode or nil),
+    model = opt_string(selection.model) or (same_agent and opt_string(session.desired_model) or nil),
+    thinking = opt_string(selection.thinking) or (same_agent and opt_string(session.desired_thinking) or nil),
+    mode = opt_string(selection.mode) or (same_agent and opt_string(session.desired_mode) or nil),
   }
   ServiceThreads.select_target(connection, params, function(ok, value)
     if not ok then
@@ -855,23 +970,23 @@ function Threads:select_persisted_target(session, target, selection)
     session.agent_name = target
     session.profile = Agents.get(cfg.agents and cfg.agents[target], target)
     if selection.model ~= nil then
-      session.desired_model = selection.model
+      session.desired_model = opt_string(selection.model)
     elseif same_agent and type(value) == "table" and type(value.thread) == "table" and value.thread.active_model then
-      session.desired_model = value.thread.active_model
+      session.desired_model = opt_string(value.thread.active_model)
     elseif not same_agent then
       session.desired_model = nil
     end
     if selection.thinking ~= nil then
-      session.desired_thinking = selection.thinking
+      session.desired_thinking = opt_string(selection.thinking)
     elseif same_agent and type(value) == "table" and type(value.thread) == "table" and value.thread.active_thinking then
-      session.desired_thinking = value.thread.active_thinking
+      session.desired_thinking = opt_string(value.thread.active_thinking)
     elseif not same_agent then
       session.desired_thinking = nil
     end
     if selection.mode ~= nil then
-      session.desired_mode = selection.mode
+      session.desired_mode = opt_string(selection.mode)
     elseif same_agent and type(value) == "table" and type(value.thread) == "table" and value.thread.active_mode then
-      session.desired_mode = value.thread.active_mode
+      session.desired_mode = opt_string(value.thread.active_mode)
     elseif not same_agent then
       session.desired_mode = nil
     end
@@ -902,7 +1017,15 @@ function Threads:select_persisted_target(session, target, selection)
         session.title = value.thread.title
       end
     end
-    self:refresh_preview(session, target, session.desired_model, session.desired_thinking, session.desired_mode, true)
+    self:refresh_preview(
+      session,
+      target,
+      session.desired_model,
+      session.desired_thinking,
+      session.desired_mode,
+      entry == nil,
+      entry
+    )
     self:warm_agent(target, session.cwd)
     if self.deps.refresh_chrome then
       pcall(self.deps.refresh_chrome)
@@ -914,7 +1037,7 @@ function Threads:select_persisted_target(session, target, selection)
   return true
 end
 
-function Threads:switch_agent(target, selection)
+function Threads:switch_agent(target, selection, entry)
   if self.disposed or not self:enabled() then
     return false
   end
@@ -922,6 +1045,9 @@ function Threads:switch_agent(target, selection)
   local S = self:state()
   local cfg = self:config()
   local session = S.sess and S.sess.current or nil
+  if selection.model ~= nil then
+    record_recent_model(cfg, target, selection.model)
+  end
   if not session then
     return self:new_draft({
       agent = target,
@@ -939,7 +1065,7 @@ function Threads:switch_agent(target, selection)
   end
   self:ensure_subscriptions()
   if session.draft_thread then
-    self:apply_draft_target(session, target, selection.model, selection.thinking, selection.mode, true)
+    self:apply_draft_target(session, target, selection.model, selection.thinking, selection.mode, entry == nil, entry)
     self:warm_agent(target, session.cwd)
     if self.deps.refresh_chrome then
       pcall(self.deps.refresh_chrome)
@@ -952,17 +1078,17 @@ function Threads:switch_agent(target, selection)
   if session.thread_id == nil and #(session.blocks or {}) > 0 then
     self:promote(session, function(ok)
       if ok then
-        self:select_persisted_target(session, target, selection)
+        self:select_persisted_target(session, target, selection, entry)
       end
     end)
     return true
   end
   if session.thread_id ~= nil then
-    return self:select_persisted_target(session, target, selection)
+    return self:select_persisted_target(session, target, selection, entry)
   end
   session.draft_thread = true
   session.thread_turn_seq = 0
-  self:apply_draft_target(session, target, selection.model, selection.thinking, selection.mode, true)
+  self:apply_draft_target(session, target, selection.model, selection.thinking, selection.mode, entry == nil, entry)
   self:warm_agent(target, session.cwd)
   if self.deps.refresh_chrome then
     pcall(self.deps.refresh_chrome)
@@ -970,6 +1096,224 @@ function Threads:switch_agent(target, selection)
   if self.deps.render then
     pcall(self.deps.render, session)
   end
+  return true
+end
+
+local function control_kind(session, control)
+  if type(control) ~= "table" then
+    return nil
+  end
+  local controls = session and session.controls or nil
+  if controls then
+    if control == controls.model then
+      return "model"
+    elseif control == controls.thinking then
+      return "thinking"
+    elseif control == controls.mode then
+      return "mode"
+    end
+  end
+  local category = type(control.option) == "table" and control.option.category or nil
+  if category == "model" then
+    return "model"
+  elseif category == "thought_level" then
+    return "thinking"
+  elseif category == "mode" or control.source == "modes" then
+    return "mode"
+  end
+  if control.id == "model" then
+    return "model"
+  elseif control.id == "thinking" or control.id == "reasoning_effort" then
+    return "thinking"
+  elseif control.id == "mode" then
+    return "mode"
+  end
+  return nil
+end
+
+---Handle a same-agent Model Switcher confirmation on a Draft or Persisted Thread.
+---Returns true when handled by Threads (no live `session/set_config_option` needed).
+---@param selection table
+---@param entry table|nil
+---@return boolean
+function Threads:apply_selection(selection, entry)
+  if self.disposed or type(selection) ~= "table" then
+    return false
+  end
+  local S = self:state()
+  local cfg = self:config()
+  local session = S.sess and S.sess.current or nil
+  if not self:is_thread_session(session) then
+    return false
+  end
+  local target = opt_string(selection.agent) or session.agent_name or cfg.agent
+  if selection.model ~= nil then
+    record_recent_model(cfg, target, selection.model)
+  end
+  if session.draft_thread then
+    self:apply_draft_target(
+      session,
+      target,
+      selection.model,
+      selection.thinking,
+      session.desired_mode,
+      entry == nil,
+      entry
+    )
+    if self.deps.refresh_chrome then
+      pcall(self.deps.refresh_chrome)
+    end
+    if self.deps.render then
+      pcall(self.deps.render, session)
+    end
+    return true
+  end
+  local has_live_acp = type(session.acp_session_id) == "string"
+    and session.acp_session_id ~= ""
+    and session.pending_handoff == nil
+    and (session.acp_agent == nil or session.acp_agent == target)
+    and self:client_for(session, true) ~= nil
+    and session.controls ~= nil
+    and session.controls.model ~= nil
+  if not has_live_acp then
+    return self:select_persisted_target(session, target, selection, entry)
+  end
+  if selection.model ~= nil then
+    session.desired_model = opt_string(selection.model)
+  end
+  if selection.thinking ~= nil then
+    session.desired_thinking = opt_string(selection.thinking)
+  end
+  return false
+end
+
+---Handle an `Options:apply()` change on a Draft Thread or unbound Persisted Thread.
+---Returns true when handled locally/via `thread.select_target`.
+---@param session table|nil
+---@param control table|nil
+---@param value any
+---@return boolean
+function Threads:handle_option(session, control, value)
+  if not self:is_thread_session(session) or type(control) ~= "table" then
+    return false
+  end
+  local cfg = self:config()
+  local target = session.agent_name or cfg.agent
+  local kind = control_kind(session, control)
+  if session.draft_thread then
+    if kind == "model" then
+      session.desired_model = opt_string(value)
+      record_recent_model(cfg, target, value)
+      self:refresh_preview(session, target, session.desired_model, session.desired_thinking, session.desired_mode, true)
+    elseif kind == "thinking" then
+      session.desired_thinking = opt_string(value)
+      self:refresh_preview(
+        session,
+        target,
+        session.desired_model,
+        session.desired_thinking,
+        session.desired_mode,
+        false
+      )
+    elseif kind == "mode" then
+      session.desired_mode = opt_string(value)
+      if control.source == "modes" then
+        session.current_mode = opt_string(value)
+        session:refresh_controls()
+      else
+        self:refresh_preview(
+          session,
+          target,
+          session.desired_model,
+          session.desired_thinking,
+          session.desired_mode,
+          false
+        )
+      end
+    else
+      control.current = value
+      if type(control.option) == "table" then
+        control.option.currentValue = value
+      end
+      session:refresh_controls()
+    end
+    session._toolbar_labels = nil
+    if self.deps.refresh_chrome then
+      pcall(self.deps.refresh_chrome)
+    end
+    if self.deps.render then
+      pcall(self.deps.render, session)
+    end
+    return true
+  end
+  local has_live_acp = type(session.acp_session_id) == "string"
+    and session.acp_session_id ~= ""
+    and session.pending_handoff == nil
+    and (session.acp_agent == nil or session.acp_agent == target)
+    and self:client_for(session, true) ~= nil
+  if not has_live_acp and kind ~= nil then
+    if kind == "model" then
+      record_recent_model(cfg, target, value)
+    end
+    local selection = {}
+    selection[kind] = value
+    return self:select_persisted_target(session, target, selection)
+  end
+  return false
+end
+
+---Keep thread desired_* fields and persisted thread target in sync after a live
+---ACP control write succeeds.
+---@param session table|nil
+---@param control table|nil
+---@param value any
+function Threads:sync_applied_option(session, control, value)
+  if not self:is_thread_session(session) or type(control) ~= "table" then
+    return
+  end
+  local kind = control_kind(session, control)
+  if kind == "model" then
+    session.desired_model = opt_string(value)
+  elseif kind == "thinking" then
+    session.desired_thinking = opt_string(value)
+  elseif kind == "mode" then
+    session.desired_mode = opt_string(value)
+  else
+    return
+  end
+  local connection = self:connection()
+  if session.thread_id and session.status == "idle" and connection and self:enabled() then
+    local cfg = self:config()
+    ServiceThreads.select_target(connection, {
+      thread_id = session.thread_id,
+      agent = session.agent_name or cfg.agent,
+      model = opt_string(session.desired_model),
+      thinking = opt_string(session.desired_thinking),
+      mode = opt_string(session.desired_mode),
+    }, function() end)
+  end
+end
+
+---Ensure a Draft Thread has cached controls populated before opening a control picker.
+---@param session table|nil
+---@param cb fun()
+---@return boolean deferred
+function Threads:ensure_draft_controls(session, cb)
+  if not session or not session.draft_thread or not self:enabled() or not self:connection() then
+    return false
+  end
+  local cfg = self:config()
+  local agent = session.agent_name or cfg.agent
+  self:refresh_preview(
+    session,
+    agent,
+    session.desired_model,
+    session.desired_thinking,
+    session.desired_mode,
+    true,
+    nil,
+    cb
+  )
   return true
 end
 
@@ -1057,9 +1401,11 @@ function Threads:prepare_turn_coro(session, blocks)
   local target = session.agent_name or cfg.agent
   local cwd = session.cwd or (self.deps.resolve_cwd and self.deps.resolve_cwd()) or cfg.cwd or vim.fn.getcwd()
   local pointer = session.controls
-  local desired_model = session.desired_model or (pointer and pointer.model and pointer.model.current)
-  local desired_thinking = session.desired_thinking or (pointer and pointer.thinking and pointer.thinking.current)
-  local desired_mode = session.desired_mode or (pointer and pointer.mode and pointer.mode.current)
+  local desired_model = opt_string(session.desired_model)
+    or opt_string(pointer and pointer.model and pointer.model.current)
+  local desired_thinking = opt_string(session.desired_thinking)
+    or opt_string(pointer and pointer.thinking and pointer.thinking.current)
+  local desired_mode = opt_string(session.desired_mode) or opt_string(pointer and pointer.mode and pointer.mode.current)
   session.profile = Agents.get(cfg.agents and cfg.agents[target], target)
   if session.draft_thread or session.thread_id == nil then
     if session.draft_thread then

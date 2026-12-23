@@ -78,6 +78,19 @@ function M:submit(text, attachments)
   self.deps.refresh_chrome()
 end
 
+local function cancel_remote(S, session)
+  if not session or session.draft_thread == true then
+    return
+  end
+  local threads = S.view and S.view.threads
+  local client = (threads and type(threads.client_for) == "function" and threads:client_for(session, true))
+    or S.conn.client
+  local session_id = session.acp_session_id or session.id
+  if client and type(session_id) == "string" and session_id ~= "" and not session_id:match("^draft%-") then
+    client:cancel(session_id)
+  end
+end
+
 ---Cancel the active turn.
 function M:cancel()
   local S = self:state()
@@ -98,9 +111,7 @@ function M:cancel()
     -- the opposite order would let this cancel hit that brand-new prompt.
     local task = session.prompt_task
     session:finish_turn("cancelled")
-    if S.conn.client then
-      S.conn.client:cancel(session.id)
-    end
+    cancel_remote(S, session)
     self.deps.cancel_session(session)
     -- The finalizer usually cleared it already; only drop it when the queued
     -- dispatch did not install a new task in the meantime.
@@ -116,9 +127,7 @@ function M:cancel()
   if not session:cancel_turn() then
     return
   end
-  if S.conn.client then
-    S.conn.client:cancel(session.id)
-  end
+  cancel_remote(S, session)
   self.deps.refresh_chrome()
   if S.view.chat then
     S.view.chat:schedule_render()

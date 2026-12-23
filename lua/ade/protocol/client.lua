@@ -623,7 +623,7 @@ function Client:install_handlers()
     self.elicitation_seq = self.elicitation_seq + 1
     local key = "elicit:" .. self.elicitation_seq
     self.elicitations[key] = { respond = respond, session_id = params and params.sessionId }
-    self:emit("elicitation_request", { key = key, request = params or {} })
+    self:emit("elicitation_request", { key = key, request = params or {}, client = self })
   end)
   self:on_agent_request("session/request_permission", function(params, respond, respond_error, rpc_id)
     self:handle_permission(params, respond, respond_error, rpc_id)
@@ -671,6 +671,7 @@ function Client:handle_permission(params, respond, respond_error, rpc_id)
     session_id = session_id,
     tool_call = tool_call,
     options = options,
+    client = self,
   })
 end
 

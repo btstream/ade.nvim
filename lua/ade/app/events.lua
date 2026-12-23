@@ -100,11 +100,27 @@ function M:install_defaults()
     end
   end
 
+  local function resolve_client_for(S, payload, session_id)
+    if type(payload) == "table" and type(payload.client) == "table" then
+      return payload.client
+    end
+    local session = S.sess and S.sess.all and S.sess.all[session_id] or nil
+    local threads = S.view and S.view.threads
+    if session and threads and type(threads.client_for) == "function" then
+      local pooled = threads:client_for(session, true)
+      if pooled then
+        return pooled
+      end
+    end
+    return S.conn.client
+  end
+
   self.handlers.permission_request = function(payload)
     local S = deps.state()
-    local client = S.conn.client
+    local target_sid = session_id_for(S, payload.session_id)
+    local client = resolve_client_for(S, payload, target_sid)
     S.view.interactions:open("permission", {
-      session_id = session_id_for(S, payload.session_id),
+      session_id = target_sid,
       toolCall = payload.tool_call,
       options = payload.options,
     }, function(response)
@@ -117,9 +133,10 @@ function M:install_defaults()
 
   self.handlers.elicitation_request = function(payload)
     local S = deps.state()
-    local client = S.conn.client
     local request = type(payload.request) == "table" and vim.tbl_extend("force", {}, payload.request) or {}
-    request.sessionId = session_id_for(S, request.sessionId or payload.session_id)
+    local target_sid = session_id_for(S, request.sessionId or payload.session_id)
+    request.sessionId = target_sid
+    local client = resolve_client_for(S, payload, target_sid)
     S.view.interactions:open("elicitation", request, function(response)
       if client then
         client:resolve_elicitation(payload.key, response)

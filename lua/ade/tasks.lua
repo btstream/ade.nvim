@@ -28,7 +28,7 @@ end
 
 function Task:context_current()
   local client, _, _, pooled = facts(self.scope.state())
-  local known_client = client == self.client
+  local known_client = self.client == nil or client == self.client
   if not known_client and type(pooled) == "table" then
     for _, candidate in pairs(pooled) do
       if candidate == self.client then

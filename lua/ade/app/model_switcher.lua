@@ -246,8 +246,22 @@ function Switcher:direct_view()
       },
     },
     current_agent = agent_id,
-    current_model = model_control and model_control.current or nil,
-    current_thinking = controls.thinking and controls.thinking.current or nil,
+    current_model = (
+      session
+      and type(session.desired_model) == "string"
+      and session.desired_model ~= ""
+      and session.desired_model
+    )
+      or (model_control and model_control.current)
+      or nil,
+    current_thinking = (
+      session
+      and type(session.desired_thinking) == "string"
+      and session.desired_thinking ~= ""
+      and session.desired_thinking
+    )
+      or (controls.thinking and controls.thinking.current)
+      or nil,
     use_icons = ui.icons,
     icon_overrides = ui.icon_overrides,
     hint = "Cross-agent switching requires the service backend",
@@ -268,8 +282,22 @@ function Switcher:service_view()
   local session = self:current_session()
   local controls = session and session.controls or nil
   local active_agent = (session and session.agent_name) or cfg.agent
-  local active_model = controls and controls.model and controls.model.current or nil
-  local active_thinking = controls and controls.thinking and controls.thinking.current or nil
+  local active_model = (
+    session
+    and type(session.desired_model) == "string"
+    and session.desired_model ~= ""
+    and session.desired_model
+  )
+    or (controls and controls.model and controls.model.current)
+    or nil
+  local active_thinking = (
+    session
+    and type(session.desired_thinking) == "string"
+    and session.desired_thinking ~= ""
+    and session.desired_thinking
+  )
+    or (controls and controls.thinking and controls.thinking.current)
+    or nil
   local limit = self:recent_limit(cfg)
   local agents = {}
   for _, id in ipairs(self.agent_ids) do
@@ -647,7 +675,10 @@ function Switcher:apply_same_agent(selection)
   if not controls then
     return
   end
-  local client = self.deps.client and self.deps.client() or (S and S.conn and S.conn.client) or (S and S.client)
+  local client = (self.deps.client_for and self.deps.client_for(session))
+    or (self.deps.client and self.deps.client())
+    or (S and S.conn and S.conn.client)
+    or (S and S.client)
   local generation = self.deps.generation and self.deps.generation() or 0
   if not client then
     return
@@ -686,6 +717,7 @@ function Switcher:confirm(selection)
     thinking = selection.thinking,
     thinking_id = selection.thinking_id,
   }
+  local entry = self.entries[target.agent]
   if self.pick_callback then
     local cb = self.pick_callback
     self.pick_callback = nil
@@ -699,12 +731,19 @@ function Switcher:confirm(selection)
   local active_agent = (session and session.agent_name) or cfg.agent
   if target.agent ~= active_agent then
     if type(self.deps.on_switch_agent) == "function" then
-      pcall(self.deps.on_switch_agent, target.agent, target)
+      pcall(self.deps.on_switch_agent, target.agent, target, entry)
     else
       self:notify("switching agents needs the service backend or an agent switch hook", vim.log.levels.WARN)
     end
   else
-    self:apply_same_agent(target)
+    local handled = false
+    if type(self.deps.on_select_thread) == "function" then
+      local ok, res = pcall(self.deps.on_select_thread, target, entry)
+      handled = ok and res == true
+    end
+    if not handled then
+      self:apply_same_agent(target)
+    end
   end
   if type(self.deps.on_select) == "function" then
     pcall(self.deps.on_select, target)

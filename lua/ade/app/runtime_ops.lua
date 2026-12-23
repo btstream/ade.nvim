@@ -88,7 +88,16 @@ end
 ---@return boolean
 function M:ui_current(client, generation, session)
   local S = self:state()
-  return S.conn.client == client
+  local known_client = S.conn.client == client
+  if not known_client and client ~= nil and type(S.conn.clients) == "table" then
+    for _, candidate in pairs(S.conn.clients) do
+      if candidate == client then
+        known_client = true
+        break
+      end
+    end
+  end
+  return known_client
     and self.deps.generation() == generation
     and (not session or (S.sess.current == session and S.sess.runtime:owns(session)))
 end
@@ -147,6 +156,9 @@ function M:session_label(session)
   local cached = catalog and catalog:title(session.id)
   if has_text(cached) then
     return cached
+  end
+  if session.draft_thread == true then
+    return "New chat"
   end
   -- Fall back to a short, stable identifier instead of pretending there is no session.
   return "#" .. tostring(session.id):sub(-6)

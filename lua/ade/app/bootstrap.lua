@@ -513,6 +513,29 @@ function M.build(ctx, opts, action)
     client = function()
       return S.conn.client
     end,
+    client_for = function(session)
+      if S.view.threads and type(S.view.threads.client_for) == "function" then
+        return S.view.threads:client_for(session, true)
+      end
+      return S.conn.client
+    end,
+    on_thread_control = function(session, control, value)
+      if S.view.threads and type(S.view.threads.handle_option) == "function" then
+        return S.view.threads:handle_option(session, control, value)
+      end
+      return false
+    end,
+    on_control_applied = function(session, control, value)
+      if S.view.threads and type(S.view.threads.sync_applied_option) == "function" then
+        S.view.threads:sync_applied_option(session, control, value)
+      end
+    end,
+    ensure_draft_controls = function(session, cb)
+      if S.view.threads and type(S.view.threads.ensure_draft_controls) == "function" then
+        return S.view.threads:ensure_draft_controls(session, cb)
+      end
+      return false
+    end,
     generation = function()
       return ctx.Operations.generation
     end,
@@ -645,14 +668,17 @@ function M.build(ctx, opts, action)
   -- the tree can mark a session `[team off]` before the person acts on it.
   local function activate_session(session, opts)
     ctx.activate_session(session, opts)
-    if session and S.view.team then
-      local client = S.conn.client
+    if session and S.view.team and not session.draft_thread then
+      local client = (S.view.threads and S.view.threads:client_for(session, true)) or S.conn.client
       local live = client and client.proc and client.proc.instance or nil
       local instance = session.instance or live
-      if instance and not session.instance then
+      if instance and not session.instance and (session.thread_id == nil or session.acp_session_id ~= nil) then
         session.instance = live
       end
-      S.view.team:session_opened(instance, session.id, session.cwd or ctx.resolve_cwd())
+      local team_sid = session.thread_id ~= nil and session.acp_session_id or session.id
+      if type(team_sid) == "string" and team_sid ~= "" and not team_sid:match("^draft%-") then
+        S.view.team:session_opened(instance, team_sid, session.cwd or ctx.resolve_cwd())
+      end
     end
   end
 
@@ -676,7 +702,8 @@ function M.build(ctx, opts, action)
     end,
     focus_input = function()
       if S.view.panel and not S.view.panel:is_visible() then
-        pcall(ctx.open)
+        S.view.panel:set_views(S.view.chat, S.view.input)
+        S.view.panel:show()
       end
       if S.view.panel then
         pcall(ctx.focus, "input")
@@ -820,6 +847,9 @@ function M.build(ctx, opts, action)
       if S.view.threads then
         S.view.threads:prepare_turn(session, blocks, cb)
       end
+    end,
+    threads_ready = function()
+      return S.view.threads ~= nil and type(S.view.threads.enabled) == "function" and S.view.threads:enabled()
     end,
     client_for = function(session)
       if S.view.threads then
@@ -1141,15 +1171,28 @@ function M.build(ctx, opts, action)
     client = function()
       return S.conn.client
     end,
+    client_for = function(session)
+      if S.view.threads and type(S.view.threads.client_for) == "function" then
+        return S.view.threads:client_for(session, true)
+      end
+      return S.conn.client
+    end,
     generation = function()
       return ctx.Operations.generation
     end,
+    on_select_thread = function(selection, entry)
+      local threads = S.view.threads
+      if threads and type(threads.apply_selection) == "function" then
+        return threads:apply_selection(selection, entry)
+      end
+      return false
+    end,
     -- Wave 1 fallback for choosing a model on another agent: reuse the existing
     -- agent switch; Wave 2 plugs the in-chat thread handoff in here.
-    on_switch_agent = function(target, selection)
+    on_switch_agent = function(target, selection, entry)
       local threads = S.view.threads
       if threads and type(threads.enabled) == "function" and threads:enabled() then
-        threads:switch_agent(target, selection)
+        threads:switch_agent(target, selection, entry)
         return
       end
       ctx.pick_agent(target)

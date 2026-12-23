@@ -111,6 +111,8 @@ function M:select_session(session, opts)
   if
     not opts.no_close
     and previous
+    and not previous.draft_thread
+    and previous.thread_id == nil
     and owned
     and not same_session(previous, session)
     and previous.status == "idle"

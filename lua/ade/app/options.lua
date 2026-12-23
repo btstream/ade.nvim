@@ -32,6 +32,10 @@ function Options.new(opts)
     config = opts.config,
     current = opts.current,
     get_client = opts.client,
+    client_for = opts.client_for,
+    on_thread_control = opts.on_thread_control,
+    on_control_applied = opts.on_control_applied,
+    ensure_draft_controls = opts.ensure_draft_controls,
     generation = opts.generation,
     ui_current = opts.ui_current,
     run = opts.run,
@@ -39,6 +43,16 @@ function Options.new(opts)
     notify = opts.notify,
     changes = setmetatable({}, { __mode = "k" }),
   }, Options)
+end
+
+function Options:resolve_client(session)
+  if self.client_for then
+    local client = self.client_for(session)
+    if client then
+      return client
+    end
+  end
+  return self.get_client()
 end
 
 ---Whether a captured session is still the right target for a write.
@@ -65,6 +79,16 @@ end
 -- ACP replies can replace all configOptions; serialize writes per session so
 -- an older snapshot can never arrive after a newer write.
 function Options:apply(control, value, client, generation, session, cycling)
+  if self.on_thread_control and session then
+    local resolved = value
+    if type(resolved) == "function" then
+      resolved = resolved(control)
+    end
+    if resolved ~= nil and self.on_thread_control(session, control, resolved) then
+      return
+    end
+  end
+  client = client or self:resolve_client(session)
   if not client or not self:still_current(client, generation, session) then
     return
   end
@@ -187,12 +211,13 @@ function Options:write(control, value, change, session, on_finally)
   end
   local is_model = (session.controls and control == session.controls.model)
     or (type(control.option) == "table" and control.option.category == "model")
+  local rpc_session_id = session.acp_session_id or session.id
   self.run("control:" .. session.id, change.client, session, function(task)
     local ok, result
     if control.source == "modes" then
-      ok, result = task:call("set_mode", session.id, value)
+      ok, result = task:call("set_mode", rpc_session_id, value)
     else
-      ok, result = task:call("set_config_option", session.id, control.id, value)
+      ok, result = task:call("set_config_option", rpc_session_id, control.id, value)
     end
     if not ok then
       task.status = "failed"
@@ -220,6 +245,9 @@ function Options:write(control, value, change, session, on_finally)
       local cfg = self.config()
       local agent_name = session.agent_name or (type(cfg) == "table" and cfg.agent) or nil
       recent_models.record(agent_name, value, recent_model_limit(cfg))
+    end
+    if self.on_control_applied then
+      pcall(self.on_control_applied, session, control, value)
     end
     session._toolbar_labels = nil
     self.on_changed()
@@ -386,7 +414,7 @@ end
 ---Select by control key ("mode" | "model" | "thinking") or control id.
 ---@param key string
 ---@param title string
-function Options:pick(key, title)
+function Options:pick(key, title, _retried)
   local session = self.current()
   if not session then
     return
@@ -394,12 +422,23 @@ function Options:pick(key, title)
   if not session.controls then
     session:refresh_controls()
   end
-  local client, generation = self.get_client(), self.generation()
+  local client, generation = self:resolve_client(session), self.generation()
   local control = session.controls[key]
   if not control then
     control = controls_mod.by_id(session.controls, key)
   end
   if not control then
+    if not _retried and self.ensure_draft_controls and session.draft_thread then
+      if
+        self.ensure_draft_controls(session, function()
+          if self.current() == session then
+            self:pick(key, title, true)
+          end
+        end)
+      then
+        return
+      end
+    end
     self.notify("this agent does not offer " .. key .. " selection", vim.log.levels.INFO)
     return
   end
@@ -419,8 +458,12 @@ function Options:pick_mode()
 end
 
 function Options:cycle_mode()
-  local session, client = self.current(), self.get_client()
-  if not session or not client then
+  local session = self.current()
+  if not session then
+    return
+  end
+  local client = self:resolve_client(session)
+  if not client and not session.draft_thread then
     return
   end
   if not session.controls then
@@ -457,7 +500,7 @@ function Options:pick_thinking()
 end
 
 ---One picker for every control the agent offers.
-function Options:pick_config()
+function Options:pick_config(_retried)
   local session = self.current()
   if not session then
     return
@@ -465,7 +508,7 @@ function Options:pick_config()
   if not session.controls then
     session:refresh_controls()
   end
-  local client, generation = self.get_client(), self.generation()
+  local client, generation = self:resolve_client(session), self.generation()
   local items = {}
   for _, key in ipairs({ "mode", "model", "thinking" }) do
     local control = session.controls[key]
@@ -485,6 +528,17 @@ function Options:pick_config()
     }
   end
   if #items == 0 then
+    if not _retried and self.ensure_draft_controls and session.draft_thread then
+      if
+        self.ensure_draft_controls(session, function()
+          if self.current() == session then
+            self:pick_config(true)
+          end
+        end)
+      then
+        return
+      end
+    end
     self.notify("this agent offers no session options", vim.log.levels.INFO)
     return
   end
@@ -492,7 +546,7 @@ function Options:pick_config()
     title = "Configure",
     items = items,
     on_choice = function(choice)
-      if not self:still_current(client, generation, session) then
+      if not session.draft_thread and not self:still_current(client, generation, session) then
         return
       end
       if choice.control.kind == "boolean" then

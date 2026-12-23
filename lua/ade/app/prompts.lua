@@ -48,6 +48,7 @@ function Prompts.new(opts)
     dispatch_queued = opts.dispatch_queued,
     refresh_title = opts.refresh_title,
     prepare_thread = opts.prepare_thread,
+    threads_ready = opts.threads_ready,
     client_for = opts.client_for,
     capability_client_for = opts.capability_client_for,
     notify = opts.notify,
@@ -78,13 +79,38 @@ function Prompts:send(session, text, attachments, hooks, retrying)
     self.notify("No active session", vim.log.levels.WARN)
     return false
   end
-  local client = (self.client_for and self.client_for(session)) or self.get_client()
-  if self.connection() ~= "ready" or not client then
-    self.notify("No agent process is running", vim.log.levels.WARN)
-    return false
-  end
-  if client.is_ready and not client:is_ready() then
-    return false
+  local is_thread = self.prepare_thread ~= nil and (session.draft_thread == true or session.thread_id ~= nil)
+  local client
+  if is_thread then
+    client = self.capability_client_for and self.capability_client_for(session) or nil
+    if not client then
+      local thread_ready = self.threads_ready and self.threads_ready() == true
+      if not thread_ready then
+        local fallback = (self.client_for and self.client_for(session)) or self.get_client()
+        if self.connection() ~= "ready" or not fallback then
+          self.notify("No agent process is running", vim.log.levels.WARN)
+          return false
+        end
+        if fallback.is_ready and not fallback:is_ready() then
+          return false
+        end
+        client = fallback
+      end
+    elseif client.is_ready and not client:is_ready() then
+      client = nil
+      if not (self.threads_ready and self.threads_ready() == true) then
+        return false
+      end
+    end
+  else
+    client = (self.client_for and self.client_for(session)) or self.get_client()
+    if self.connection() ~= "ready" or not client then
+      self.notify("No agent process is running", vim.log.levels.WARN)
+      return false
+    end
+    if client.is_ready and not client:is_ready() then
+      return false
+    end
   end
   local runtime = self.get_runtime()
   if session.needs_load or runtime.replays[session.id] then

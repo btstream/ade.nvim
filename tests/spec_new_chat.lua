@@ -186,10 +186,12 @@ return function(t)
       t.eq(0, #h.connection.requests)
 
       -- Repeating :Ade new on the same 0-turn draft only focuses the composer.
+      local before_repeat = h.focus_input()
+      t.truthy(before_repeat >= 1, "creating a draft must focus the composer")
       t.truthy(h.flow:new_session_target({}))
       t.eq(session, h.state.sess.current)
       t.match("Already in a new conversation", h.notifications[#h.notifications].message)
-      t.eq(1, h.focus_input())
+      t.eq(before_repeat + 1, h.focus_input())
       t.eq(0, #h.connection.requests)
 
       -- :Ade new! opens the switcher first and starts the draft from its pick.
@@ -210,6 +212,59 @@ return function(t)
       t.eq("m2", picked.desired_model)
       t.eq("high", picked.desired_thinking)
       t.eq(0, #h2.connection.requests)
+    end)
+
+    t.it("never leaks boolean false into draft controls when inheriting from a native session", function()
+      local h = harness()
+      local native = h.state.sess.runtime:create("ses_native_1", "/tmp/project", {})
+      -- Native sessions may have `agent_name = nil` while running `cfg.agent`.
+      native:configure({
+        configOptions = {
+          {
+            id = "model",
+            name = "Model",
+            category = "model",
+            type = "select",
+            currentValue = "m1",
+            options = { { value = "m1", name = "Model 1" } },
+          },
+          {
+            id = "thinking",
+            name = "Thinking",
+            category = "thought_level",
+            type = "select",
+            currentValue = "high",
+            options = { { value = "high", name = "High" } },
+          },
+          {
+            id = "mode",
+            name = "Mode",
+            category = "mode",
+            type = "select",
+            currentValue = "build",
+            options = { { value = "build", name = "Build" } },
+          },
+        },
+      })
+      h.state.sess.current = native
+
+      -- Same agent (:Ade new) inherits string controls cleanly.
+      t.truthy(h.threads:new_draft({}))
+      local draft_same = h.state.sess.current
+      t.truthy(draft_same and draft_same.draft_thread)
+      t.eq("m1", draft_same.desired_model)
+      t.eq("high", draft_same.desired_thinking)
+      t.eq("build", draft_same.desired_mode)
+
+      -- Switching to another agent (:Ade new codex) leaves controls nil, never false.
+      h.state.sess.current = native
+      t.truthy(h.threads:new_draft({ agent = "codex" }))
+      local draft_other = h.state.sess.current
+      t.truthy(draft_other and draft_other.draft_thread)
+      t.eq(nil, draft_other.desired_model)
+      t.eq(nil, draft_other.desired_thinking)
+      t.eq(nil, draft_other.desired_mode)
+      t.eq(0, #(draft_other.config_options or {}))
     end)
 
     t.it("clears the previous agent's desired selections when :Ade new retargets a draft", function()
@@ -306,6 +361,228 @@ return function(t)
       t.eq("codex", S.sess.current.agent_name)
       t.eq(0, #connection.requests)
     end)
+
+    t.it("lets same-agent model switcher and options update a Draft Thread without bogus RPCs", function()
+      local controller = require("ade.controller")
+      controller.setup({
+        backend = "service",
+        agent = "draft_alpha",
+        ui = { icons = false },
+        agents = {
+          draft_alpha = { command = "alpha", args = {}, profile = "generic" },
+          codex = { command = "codex", args = {}, profile = "codex" },
+        },
+      }, { discard_queued = true })
+      local S = controller.state()
+      local connection = fake_connection()
+      S.conn.service.service_connection = function()
+        return connection
+      end
+      local set_calls = {}
+      local fake_client = {
+        generation = 1,
+        agent_id = "draft_alpha",
+        cwd = vim.fn.getcwd(),
+        is_ready = function()
+          return true
+        end,
+        set_config_option = function(_, sid, id, value)
+          set_calls[#set_calls + 1] = { method = "set_config_option", sid = sid, id = id, value = value }
+          return true, {}
+        end,
+        set_mode = function(_, sid, value)
+          set_calls[#set_calls + 1] = { method = "set_mode", sid = sid, value = value }
+          return true, {}
+        end,
+      }
+      S.conn.phase = "ready"
+      S.conn.client = fake_client
+
+      -- Seed a native session with full controls, then start a same-agent draft.
+      local native = S.sess.runtime:create("ses_live_1", vim.fn.getcwd(), {})
+      native:configure({
+        configOptions = {
+          {
+            id = "model",
+            name = "Model",
+            category = "model",
+            type = "select",
+            currentValue = "m1",
+            options = {
+              { value = "m1", name = "Model 1" },
+              { value = "m2", name = "Model 2" },
+            },
+          },
+          {
+            id = "thinking",
+            name = "Thinking",
+            category = "thought_level",
+            type = "select",
+            currentValue = "low",
+            options = {
+              { value = "low", name = "Low" },
+              { value = "high", name = "High" },
+            },
+          },
+          {
+            id = "mode",
+            name = "Mode",
+            category = "mode",
+            type = "select",
+            currentValue = "build",
+            options = {
+              { value = "build", name = "Build" },
+              { value = "plan", name = "Plan" },
+            },
+          },
+        },
+      })
+      S.sess.current = native
+
+      controller.new_session()
+      local draft = S.sess.current
+      t.truthy(draft and draft.draft_thread)
+      t.eq("draft_alpha", draft.agent_name)
+      t.eq("m1", draft.desired_model)
+      t.eq(2, #(draft.controls.model.options or {}), "same-agent draft inherits full model options")
+      t.eq(2, #(draft.controls.mode.options or {}), "same-agent draft inherits full mode options")
+
+      -- Selecting another model of the SAME agent via ModelSwitcher updates the draft locally.
+      S.view.model_switcher.entries.draft_alpha = {
+        config_options = native.config_options,
+      }
+      S.view.model_switcher:confirm({ agent = "draft_alpha", model = "m2", thinking = "high" })
+      t.eq("m2", draft.desired_model)
+      t.eq("high", draft.desired_thinking)
+      t.eq("m2", draft.controls.model.current)
+      t.eq("high", draft.controls.thinking.current)
+      t.eq(0, #set_calls, "draft thread must never send set_config_option with a draft-* id")
+
+      -- Cycling mode on the draft updates locally without sending set_mode RPC.
+      S.view.options:cycle_mode()
+      t.eq("plan", draft.desired_mode)
+      t.eq("plan", draft.controls.mode.current)
+      t.eq(0, #set_calls)
+
+      -- Once persisted with a real acp_session_id, Options writes to acp_session_id (not session.id)
+      -- and syncs desired_model + thread.select_target.
+      draft.draft_thread = false
+      draft.thread_id = "th_live_1"
+      draft.acp_session_id = "ses_acp_real_99"
+      draft.acp_agent = "draft_alpha"
+      S.view.options:apply(draft.controls.model, "m1", fake_client, S.view.options.generation(), draft)
+      t.truthy(vim.wait(300, function()
+        return #set_calls == 1
+      end, 10))
+      t.eq("ses_acp_real_99", set_calls[1].sid, "live control write must use acp_session_id")
+      t.eq("m1", draft.desired_model, "live control write must sync desired_model")
+    end)
+
+    t.it(
+      "routes thread cancel, draft send without active client, and permission responses to the right client",
+      function()
+        local controller = require("ade.controller")
+        controller.setup({
+          backend = "service",
+          agent = "alpha",
+          ui = { icons = false },
+          agents = {
+            alpha = { command = "alpha", args = {}, profile = "generic" },
+            codex = { command = "codex", args = {}, profile = "codex" },
+          },
+        }, { discard_queued = true })
+        local S = controller.state()
+        local connection = fake_connection()
+        S.conn.service.service_connection = function()
+          return connection
+        end
+
+        -- Turn:cancel sends acp_session_id to the thread's pooled client, not S.conn.client/session.id.
+        local alpha_cancels, codex_cancels = {}, {}
+        local alpha_client = {
+          agent_id = "alpha",
+          cwd = vim.fn.getcwd(),
+          is_ready = function()
+            return true
+          end,
+          cancel = function(_, sid)
+            alpha_cancels[#alpha_cancels + 1] = sid
+          end,
+        }
+        local codex_client = {
+          agent_id = "codex",
+          cwd = vim.fn.getcwd(),
+          is_ready = function()
+            return true
+          end,
+          cancel = function(_, sid)
+            codex_cancels[#codex_cancels + 1] = sid
+          end,
+        }
+        S.conn.client = alpha_client
+        S.conn.clients = { ["codex\0" .. vim.fn.getcwd()] = codex_client }
+        local th = S.sess.runtime:create("th_99", vim.fn.getcwd(), {})
+        th.thread_id = "th_99"
+        th.agent_name = "codex"
+        th.acp_session_id = "ses_codex_77"
+        th.status = "running"
+        S.sess.current = th
+        controller.cancel()
+        t.eq({}, alpha_cancels)
+        t.eq({ "ses_codex_77" }, codex_cancels)
+
+        -- Draft Thread can submit even when default S.conn.client is nil/disconnected (threads_ready = true).
+        S.conn.client = nil
+        S.conn.phase = "disconnected"
+        controller.new_session({ agent = "codex" })
+        local draft = S.sess.current
+        t.truthy(draft and draft.draft_thread)
+        local prepared_called = false
+        S.view.threads.prepare_turn = function(_, _, _, cb)
+          prepared_called = true
+          vim.schedule(function()
+            cb(false, "stub stop")
+          end)
+        end
+        local accepted = S.sess.prompts:send(draft, "hello codex")
+        t.eq(true, accepted, "draft thread prompt must reach prepare_thread even when default client is down")
+        t.truthy(vim.wait(300, function()
+          return prepared_called
+        end, 10))
+
+        -- Switching away from an idle Draft Thread must not send session/close("draft-...").
+        local closed_ids = {}
+        local orig_close = S.sess.service.close
+        S.sess.service.close = function(_, sid)
+          closed_ids[#closed_ids + 1] = sid
+        end
+        S.view.threads.deps.activate(th)
+        S.sess.service.close = orig_close
+        t.eq({}, closed_ids, "leaving a draft thread must never call session/close on a draft-* id")
+
+        -- Permission response goes to payload.client, not global S.conn.client.
+        local resolved_on = nil
+        local perm_client = {
+          resolve_permission = function(_, key, opt)
+            resolved_on = { key = key, opt = opt }
+          end,
+        }
+        S.conn.client = {
+          resolve_permission = function()
+            error("must not resolve on unrelated global client")
+          end,
+        }
+        S.conn.events:dispatch("permission_request", {
+          key = "perm-1",
+          session_id = "ses_codex_77",
+          tool_call = { title = "Run" },
+          options = { { optionId = "allow", name = "Allow" } },
+          client = perm_client,
+        })
+        S.view.interactions:answer("perm-1", { outcome = { outcome = "selected", optionId = "allow" } })
+        t.eq({ key = "perm-1", opt = "allow" }, resolved_on)
+      end
+    )
 
     t.it("routes :Ade new through plugin commands and completes configured agents", function()
       vim.cmd("runtime plugin/ade.lua")
