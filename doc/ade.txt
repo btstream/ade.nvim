@@ -234,6 +234,7 @@ picker、会话浏览器等自绘浮窗内部的按键不在 keymaps 管辖范�
       agent = "opencode",
       agents = {
         opencode = { command = "opencode", args = { "acp" } },
+        -- claude 与 antigravity 默认 default_mode = "auto"（可设 false 关闭）
       },
       layout = {
         backend = "native",   -- "native" | "external"

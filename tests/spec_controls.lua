@@ -36,6 +36,31 @@ return function(t)
       t.falsy(claude.unsafe_edit_mode("default"))
     end)
 
+    t.it("defaults claude and antigravity to auto mode and validates against advertised options", function()
+      local config = require("ade.config")
+      t.eq("auto", config.defaults.agents.claude.default_mode)
+      t.eq("auto", config.defaults.agents.antigravity.default_mode)
+      t.eq(nil, config.defaults.agents.opencode.default_mode)
+
+      local ctrl = {
+        options = {
+          { value = "default", name = "Manual" },
+          { value = "auto", name = "Auto" },
+          { value = "plan", name = "Plan" },
+        },
+      }
+      t.eq("auto", agents.default_mode(config.defaults, "claude", ctrl))
+      t.eq("auto", agents.default_mode(config.defaults, "antigravity", ctrl))
+      t.eq(nil, agents.default_mode(config.defaults, "opencode", ctrl))
+      -- Returns nil if the adapter does not advertise the configured mode.
+      t.eq(nil, agents.default_mode(config.defaults, "claude", { options = { { value = "default" } } }))
+      -- Can be explicitly disabled with `default_mode = false`.
+      local disabled = config.validate(config.merge(config.defaults, {
+        agents = { claude = { default_mode = false } },
+      }))
+      t.eq(nil, agents.default_mode(disabled, "claude", ctrl))
+    end)
+
     t.it("reads Claude tool names from _meta", function()
       local claude = agents.get({}, "claude")
       t.eq("MultiEdit", claude.tool_name({ _meta = { claudeCode = { toolName = "MultiEdit" } } }))

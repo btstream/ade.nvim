@@ -14,6 +14,7 @@ M.BUILTIN_TEMPLATE = "worker"
 ---@field command? string
 ---@field args? string[]
 ---@field env? table<string, string>
+---@field default_mode? string|false
 
 M.defaults = {
   -- Agent used when none is specified explicitly.
@@ -76,6 +77,7 @@ M.defaults = {
       command = "claude-agent-acp",
       args = {},
       profile = "claude",
+      default_mode = "auto",
     },
     pi = {
       command = "npx",
@@ -89,6 +91,7 @@ M.defaults = {
       command = "agy",
       args = { "acp" },
       profile = "antigravity",
+      default_mode = "auto",
     },
     codex = {
       command = "npx",
@@ -1455,13 +1458,17 @@ function M.validate(cfg, raw)
     end
   end
 
-  -- Per-agent install source. A typo here silently changes which binary runs,
-  -- so unknown values are rejected rather than defaulted.
+  -- Per-agent install source and optional default mode.
   for name, agent in pairs(cfg.agents) do
     if type(agent) == "table" and agent.source ~= nil then
       local allowed = { auto = true, managed = true, external = true }
       if not allowed[agent.source] then
         fail("agents.%s.source must be auto, managed or external, got %s", name, vim.inspect(agent.source))
+      end
+    end
+    if type(agent) == "table" and agent.default_mode ~= nil and agent.default_mode ~= false then
+      if type(agent.default_mode) ~= "string" or agent.default_mode == "" then
+        fail("agents.%s.default_mode must be a non-empty string or false", name)
       end
     end
   end

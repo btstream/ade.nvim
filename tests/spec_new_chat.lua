@@ -607,5 +607,20 @@ return function(t)
       t.truthy(vim.tbl_contains(completions, "codex"))
       t.truthy(vim.tbl_contains(completions, "opencode"))
     end)
+
+    t.it("applies default_mode = auto for claude and antigravity drafts and retargets", function()
+      local h = harness()
+      h.threads:new_draft({ agent = "claude" })
+      t.eq("claude", h.state.sess.current.agent_name)
+      t.eq("auto", h.state.sess.current.desired_mode)
+
+      h.threads:new_draft({ agent = "antigravity" })
+      t.eq("antigravity", h.state.sess.current.agent_name)
+      t.eq("auto", h.state.sess.current.desired_mode)
+
+      h.threads:new_draft({ agent = "opencode" })
+      t.eq("opencode", h.state.sess.current.agent_name)
+      t.eq(nil, h.state.sess.current.desired_mode)
+    end)
   end)
 end

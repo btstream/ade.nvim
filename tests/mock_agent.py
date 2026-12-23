@@ -211,6 +211,7 @@ CLAUDE_MODES = [
 ]
 PI_LEVELS = ["off", "minimal", "low", "medium", "high"]
 current_mode = {"claude": "default", "pi": "medium"}
+claude_state = {"model": "claude-sonnet-5-5", "fast": False}
 
 
 def initialize_result():
@@ -306,11 +307,14 @@ def new_session_result():
                 },
                 {
                     "id": "model", "name": "Model", "category": "model", "type": "select",
-                    "currentValue": "claude-sonnet-5-5",
+                    "currentValue": claude_state["model"],
                     "options": [{"value": "claude-sonnet-5-5", "name": "Sonnet"},
                                 {"value": "claude-opus-5-5", "name": "Opus"}],
                 },
-                {"id": "fast", "name": "Fast mode", "category": "other", "type": "boolean", "currentValue": False},
+                {
+                    "id": "fast", "name": "Fast mode", "category": "other", "type": "boolean",
+                    "currentValue": claude_state["fast"],
+                },
             ],
         }
     if PROFILE == "pi":
@@ -1045,16 +1049,27 @@ def handle(msg):
                 pending.event.set()
             result(target, {"stopReason": "cancelled"})
     elif method == "session/set_config_option":
-        result(msg_id, {"configOptions": [
-            {
-                "id": params.get("configId"),
-                "name": "Model",
-                "category": "model",
-                "type": "select",
-                "currentValue": params.get("value"),
-                "options": [{"value": params.get("value"), "name": str(params.get("value"))}],
-            }
-        ]})
+        if PROFILE == "claude":
+            cid = params.get("configId")
+            val = params.get("value")
+            if cid == "mode" and isinstance(val, str):
+                current_mode["claude"] = val
+            elif cid == "model" and isinstance(val, str):
+                claude_state["model"] = val
+            elif cid == "fast" and isinstance(val, bool):
+                claude_state["fast"] = val
+            result(msg_id, {"configOptions": new_session_result()["configOptions"]})
+        else:
+            result(msg_id, {"configOptions": [
+                {
+                    "id": params.get("configId"),
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": params.get("value"),
+                    "options": [{"value": params.get("value"), "name": str(params.get("value"))}],
+                }
+            ]})
     elif method == "session/set_mode":
         if PROFILE in current_mode:
             current_mode[PROFILE] = params.get("modeId")

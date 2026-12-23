@@ -289,6 +289,38 @@ function M.names()
   return names
 end
 
+---Resolve the configured default mode id for an agent, optionally validating
+---that the agent's advertised `mode_control` actually offers it.
+---@param cfg table|nil
+---@param agent_name string|nil
+---@param mode_control table|nil
+---@return string|nil
+function M.default_mode(cfg, agent_name, mode_control)
+  local agents = type(cfg) == "table" and type(cfg.agents) == "table" and cfg.agents or nil
+  local spec = agents and agent_name and agents[agent_name] or nil
+  local desired = type(spec) == "table" and spec.default_mode or nil
+  if type(desired) ~= "string" or desired == "" then
+    return nil
+  end
+  if type(mode_control) ~= "table" or type(mode_control.options) ~= "table" or #mode_control.options == 0 then
+    return desired
+  end
+  local lower = desired:lower()
+  local ci_match = nil
+  for _, opt in ipairs(mode_control.options) do
+    local val = type(opt) == "table" and (opt.value or opt.id) or nil
+    if type(val) == "string" then
+      if val == desired then
+        return val
+      end
+      if ci_match == nil and val:lower() == lower then
+        ci_match = val
+      end
+    end
+  end
+  return ci_match
+end
+
 -- Exposed for unit tests.
 M._registry = registry
 M._plan_mode = plan_mode

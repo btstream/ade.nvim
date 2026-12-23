@@ -3,6 +3,7 @@
 -- The runtime still owns the registry, replay staging and the outbox. This
 -- module orchestrates the user-visible flow and reports activation through
 -- callbacks, so it never touches the panel or the composer directly.
+local Agents = require("ade.agents")
 local capabilities = require("ade.protocol.capabilities")
 local log = require("ade.log")
 local async = require("ade.async")
@@ -238,6 +239,34 @@ function Sessions:create(on_missing, opts)
     end
     if instance then
       session.instance = instance
+    end
+    -- Apply per-agent default mode (e.g. `claude` / `antigravity` -> `"auto"`)
+    -- when advertised by the new session's mode control.
+    local cfg = type(self.config) == "function" and self.config() or nil
+    local mode_control = session.controls and session.controls.mode or nil
+    local desired_mode = cfg and Agents.default_mode(cfg, cfg.agent, mode_control) or nil
+    if mode_control and desired_mode and tostring(mode_control.current) ~= tostring(desired_mode) then
+      local mode_ok, mode_res
+      if mode_control.source == "modes" then
+        mode_ok, mode_res = task:call("set_mode", session.id, desired_mode)
+      else
+        mode_ok, mode_res = task:call("set_config_option", session.id, mode_control.id, desired_mode)
+      end
+      if mode_ok then
+        if mode_control.source == "modes" then
+          session.current_mode = desired_mode
+          session:refresh_controls()
+        elseif type(mode_res) == "table" and mode_res.configOptions ~= nil then
+          session:configure(mode_res)
+        else
+          mode_control.current = desired_mode
+          if mode_control.option then
+            mode_control.option.currentValue = desired_mode
+          end
+          session:refresh_controls()
+        end
+        session._toolbar_labels = nil
+      end
     end
     self.catalog:cwds()[session.id] = cwd
     if replayed > 0 then

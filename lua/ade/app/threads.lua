@@ -591,6 +591,10 @@ function Threads:refresh_preview(session, agent, model, thinking, mode, fetch, e
   end)
 end
 
+function Threads:default_mode_for(agent, mode_control)
+  return Agents.default_mode(self:config(), agent, mode_control)
+end
+
 function Threads:apply_draft_target(session, agent, model, thinking, mode, fetch, entry)
   local cfg = self:config()
   local same_agent = session.agent_name == agent
@@ -623,7 +627,7 @@ function Threads:apply_draft_target(session, agent, model, thinking, mode, fetch
   if mode ~= nil then
     session.desired_mode = mode
   elseif not same_agent then
-    session.desired_mode = nil
+    session.desired_mode = self:default_mode_for(agent)
   end
   session.thread_turn_seq = 0
   session.draft_thread = true
@@ -695,7 +699,7 @@ function Threads:new_draft(opts)
     end
     local model = opts.model or (same_agent and current.desired_model or nil)
     local thinking = opts.thinking or (same_agent and current.desired_thinking or nil)
-    local mode = opts.mode or (same_agent and current.desired_mode or nil)
+    local mode = opts.mode or (same_agent and current.desired_mode or self:default_mode_for(agent))
     self:apply_draft_target(current, agent, model, thinking, mode, false)
     if self.deps.refresh_chrome then
       pcall(self.deps.refresh_chrome)
@@ -727,6 +731,9 @@ function Threads:new_draft(opts)
     mode = opt_string(current.desired_mode)
       or opt_string(current.controls and current.controls.mode and current.controls.mode.current)
       or opt_string(current.current_mode)
+  end
+  if not mode then
+    mode = self:default_mode_for(agent)
   end
   self.draft_seq = (self.draft_seq or 0) + 1
   local id = string.format("draft-%s-%d", agent, self.draft_seq)
@@ -954,12 +961,13 @@ function Threads:select_persisted_target(session, target, selection, entry)
     return false
   end
   local same_agent = session.agent_name == target
+  local default_mode = not same_agent and self:default_mode_for(target) or nil
   local params = {
     thread_id = session.thread_id,
     agent = target,
     model = opt_string(selection.model) or (same_agent and opt_string(session.desired_model) or nil),
     thinking = opt_string(selection.thinking) or (same_agent and opt_string(session.desired_thinking) or nil),
-    mode = opt_string(selection.mode) or (same_agent and opt_string(session.desired_mode) or nil),
+    mode = opt_string(selection.mode) or (same_agent and opt_string(session.desired_mode) or default_mode),
   }
   ServiceThreads.select_target(connection, params, function(ok, value)
     if not ok then
@@ -988,7 +996,7 @@ function Threads:select_persisted_target(session, target, selection, entry)
     elseif same_agent and type(value) == "table" and type(value.thread) == "table" and value.thread.active_mode then
       session.desired_mode = opt_string(value.thread.active_mode)
     elseif not same_agent then
-      session.desired_mode = nil
+      session.desired_mode = default_mode
     end
     session.pending_handoff = type(value) == "table" and value.pending_handoff or nil
     if type(value) == "table" and type(value.binding) == "table" then
@@ -1378,7 +1386,10 @@ function Threads:apply_control(client, session, acp_session_id, control, desired
   if not ok then
     return false, result
   end
-  if type(result) == "table" and result.configOptions ~= nil then
+  if control.source == "modes" then
+    session.current_mode = desired
+    session:refresh_controls()
+  elseif type(result) == "table" and result.configOptions ~= nil then
     session:configure(result)
   else
     control.current = desired
@@ -1613,6 +1624,13 @@ function Threads:prepare_turn_coro(session, blocks)
     return nil, "unable to set thinking: " .. describe(thinking_err)
   end
   local mode_control = session.controls and session.controls.mode or controls.mode
+  if desired_mode == nil then
+    desired_mode = self:default_mode_for(target, mode_control)
+  elseif desired_mode == self:default_mode_for(target) and mode_control then
+    -- If the desired mode is the implicit agent default and this adapter does
+    -- not advertise it, fall back cleanly instead of failing the turn.
+    desired_mode = self:default_mode_for(target, mode_control)
+  end
   local ok_mode, mode_err = self:apply_control(client, session, acp_session_id, mode_control, desired_mode)
   if not ok_mode then
     return nil, "unable to set mode: " .. describe(mode_err)

@@ -181,6 +181,8 @@ return function(t)
     t.it("binds Shift-Tab to change the current Claude mode without a picker", function()
       local S = setup("claude")
       local session = S.sess.current
+      -- Claude defaults to auto mode on new sessions.
+      t.eq("auto", session.controls.mode.current)
       local sent = {}
       S.conn.client.set_config_option = function(_, session_id, config_id, value)
         sent[#sent + 1] = { session_id, config_id, value }
@@ -202,13 +204,13 @@ return function(t)
         end
         t.truthy(found)
         t.eq(vim.keycode("<S-Tab>"), vim.keycode(found.lhs))
-        local expected = mode == "n" and "acceptEdits" or "plan"
+        local expected = mode == "n" and "default" or "acceptEdits"
         t.eq(nil, capture(found.callback))
         t.truthy(vim.wait(3000, function()
           return session.controls.mode.current == expected
         end))
       end
-      t.eq({ { session.id, "mode", "acceptEdits" }, { session.id, "mode", "plan" } }, sent)
+      t.eq({ { session.id, "mode", "default" }, { session.id, "mode", "acceptEdits" } }, sent)
       controller.hide()
     end)
 
