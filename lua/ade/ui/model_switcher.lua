@@ -10,7 +10,7 @@ local highlights = require("ade.ui.highlights")
 local picker = require("ade.ui.picker")
 local model_text = require("ade.ui.session_browser.model")
 
-local HL = highlights.picker
+local HL = highlights.model_switcher
 local M = {}
 
 local function one_line(value)
@@ -107,7 +107,7 @@ function M.open(view)
     row = math.max(0, math.floor((vim.o.lines - 10) / 2) - 1),
     col = math.max(0, math.floor((vim.o.columns - width) / 2)),
   })
-  vim.wo[win].winhighlight = highlights.picker_winhl()
+  vim.wo[win].winhighlight = highlights.model_switcher_winhl()
   vim.wo[win].cursorline = false
   vim.wo[win].wrap = false
 
@@ -150,7 +150,7 @@ function M.open(view)
       entries[#entries + 1] = { type = "note", text = one_line(text), hl = hl or HL.description }
     end
     if type(state.view.status) == "string" and state.view.status ~= "" then
-      note("  ⚠ " .. model_text.error_text(state.view.status), HL.description)
+      note("  ⚠ " .. model_text.error_text(state.view.status), HL.warn)
     end
     local function add_model(agent, model, opts)
       opts = opts or {}
@@ -186,17 +186,17 @@ function M.open(view)
       if not agent then
         note("  no agents configured", HL.empty)
       elseif agent.available == false then
-        note("  " .. one_line(agent.id) .. " is unavailable", HL.description)
+        note("  " .. one_line(agent.id) .. " is unavailable", HL.disabled)
         if type(agent.reason) == "string" and agent.reason ~= "" then
-          note("  " .. one_line(agent.reason), HL.description)
+          note("  " .. one_line(agent.reason), HL.disabled)
         end
       else
         if agent.refreshing or agent.loading then
           local glyph = icon_glyph(ic, overrides, "loading", "agent_refreshing", "⟳")
-          note("  " .. glyph .. (glyph ~= "" and " " or "") .. "Loading...", HL.current_item)
+          note("  " .. glyph .. (glyph ~= "" and " " or "") .. "Loading...", HL.loading)
         end
         if type(agent.error) == "string" and agent.error ~= "" then
-          note("  ⚠ " .. model_text.error_text(agent.error), HL.description)
+          note("  ⚠ " .. model_text.error_text(agent.error), HL.warn)
         end
         local models = agent.models or {}
         if #models > 0 then
@@ -397,19 +397,24 @@ function M.open(view)
       list[#list + 1] = { kind = kind, s = s, e = e, payload = payload }
     end
 
+    local custom_rail_item = highlights.is_customized(HL.rail_item) or highlights.is_customized(highlights.picker.item)
+    local custom_item = highlights.is_customized(HL.item) or highlights.is_customized(highlights.picker.item)
+
     -- Top search / filter bar.
     local top = new_line()
     local refresh_text = icon_glyph(ic, overrides, "refresh", "agent_refreshing", "↻")
+    local cursor_col = 1
     if query == "" then
-      add_chunk(top, " Search all models and agents...", HL.description, 5)
+      add_chunk(top, " Search all models and agents...", HL.placeholder, 12)
     else
       local room = math.max(8, content_width - dw(refresh_text) - 8)
-      add_chunk(top, " ", HL.prompt, 5)
-      add_chunk(top, truncate(query, room), HL.prompt, 20)
+      add_chunk(top, " ", nil, 5)
+      local _, query_end = add_chunk(top, truncate(query, room), HL.query, 15)
+      cursor_col = query_end
     end
     local pad = math.max(1, content_width - dw(line_text(top)) - dw(refresh_text) - 1)
     add_chunk(top, string.rep(" ", pad))
-    local rs, re = add_chunk(top, refresh_text, HL.current, 12)
+    local rs, re = add_chunk(top, refresh_text, HL.refresh, 15)
     add_region(1, "refresh", rs, re)
     commit_line(top)
 
@@ -453,16 +458,19 @@ function M.open(view)
         local marker = agent.current and "✓ " or "  "
         local max_name = math.max(3, rail_width - dw(marker) - dw(icon) - (icon ~= "" and 1 or 0) - 1)
         add_chunk(rail, " ")
-        add_chunk(rail, marker, agent.current and HL.current or nil, 15)
+        add_chunk(rail, marker, agent.current and HL.active_mark or nil, 18)
         if icon ~= "" then
-          add_chunk(rail, icon .. " ", agent.available == false and HL.description or nil, 12)
+          add_chunk(rail, icon .. " ", agent.available == false and HL.disabled or nil, 15)
         end
-        add_chunk(
-          rail,
-          truncate(one_line(agent.id), max_name),
-          agent.available == false and HL.description or (selected_rail and HL.current_item or HL.item),
-          12
-        )
+        local name_hl, name_prio
+        if agent.available == false then
+          name_hl, name_prio = HL.disabled, 15
+        elseif selected_rail then
+          name_hl, name_prio = HL.rail_active_item, 15
+        elseif custom_rail_item then
+          name_hl, name_prio = HL.rail_item, 5
+        end
+        add_chunk(rail, truncate(one_line(agent.id), max_name), name_hl, name_prio)
       end
       local rail_used = dw(line_text(rail))
       if rail_used < rail_width then
@@ -475,7 +483,7 @@ function M.open(view)
       end
       if agent then
         if agent.id == selected_agent then
-          b.spans[#b.spans + 1] = { s = 0, e = rail_end, hl = HL.selection, priority = 10 }
+          b.spans[#b.spans + 1] = { s = 0, e = rail_end, hl = HL.rail_active, priority = 10 }
         end
         b.regions[#b.regions + 1] = { kind = "rail", s = 0, e = rail_end, payload = agent }
       end
@@ -486,6 +494,7 @@ function M.open(view)
         if entry.type == "model" then
           local a, m = entry.agent, entry.model
           local active = a.id == state.view.current_agent and tostring(state.view.current_model) == tostring(m.id)
+          local focused = entry.selectable_index == selected_pos
           local marker = active and "✓ " or "  "
           local icon_agent = entry.tag and icons.chat_agent_icon(ic, overrides, a.id, a.profile or a.id) or ""
           local agent_name = one_line(a.id)
@@ -502,23 +511,37 @@ function M.open(view)
           local name_room = math.max(4, main_width - dw(base_prefix) - dw(desc_part) - 1)
           local name_text = truncate(one_line(m.name or tostring(m.id)), name_room)
           add_chunk(b, " ")
-          add_chunk(b, marker, active and HL.current or nil, 15)
+          add_chunk(b, marker, active and HL.active_mark or nil, 18)
           if entry.tag then
             if icon_agent ~= "" then
-              add_chunk(b, icon_agent .. " ", HL.description, 6)
+              add_chunk(b, icon_agent .. " ", HL.tag, 15)
             end
-            add_chunk(b, agent_name .. " · ", HL.meta, 6)
+            add_chunk(b, agent_name, HL.tag, 15)
+            add_chunk(b, " · ", HL.separator, 15)
           end
-          add_chunk(b, name_text, active and HL.current_item or HL.item, 12)
+          local model_hl, model_prio
+          if focused then
+            model_hl, model_prio = HL.selection_item, 15
+          elseif active then
+            model_hl, model_prio = HL.active_item, 15
+          elseif custom_item then
+            model_hl, model_prio = HL.item, 5
+          end
+          add_chunk(b, name_text, model_hl, model_prio)
           if desc_part ~= "" then
-            add_chunk(b, desc_part, HL.description, 6)
+            add_chunk(b, desc_part, HL.description, 15)
           end
-          b.regions[#b.regions + 1] = { kind = "model", s = main_start_col, e = b.col, payload = entry }
-          if entry.selectable_index == selected_pos then
-            b.spans[#b.spans + 1] = { s = main_start_col, e = b.col, hl = HL.selection, priority = 10 }
+          local main_text = line_text(b):sub(main_start_col + 1)
+          local main_used = dw(main_text)
+          if main_used < main_width then
+            add_chunk(b, string.rep(" ", main_width - main_used))
+          end
+          local main_end_col = b.col
+          b.regions[#b.regions + 1] = { kind = "model", s = main_start_col, e = main_end_col, payload = entry }
+          if focused then
+            b.spans[#b.spans + 1] = { s = main_start_col, e = main_end_col, hl = HL.selection, priority = 10 }
           end
           if query ~= "" then
-            local main_text = line_text(b):sub(main_start_col + 1)
             for _, range in ipairs(picker.fuzzy_ranges(query, main_text) or {}) do
               b.spans[#b.spans + 1] = {
                 s = main_start_col + range.s,
@@ -531,9 +554,9 @@ function M.open(view)
         elseif entry.type == "separator" then
           add_chunk(b, truncate("  " .. string.rep("─", math.max(4, main_width - 4)), main_width), HL.separator, 5)
         elseif entry.type == "header" then
-          add_chunk(b, truncate(entry.text or "", main_width), HL.current_item, 8)
+          add_chunk(b, truncate(entry.text or "", main_width), HL.section, 12)
         else
-          add_chunk(b, truncate(one_line(entry.text), main_width), entry.hl or HL.description, 8)
+          add_chunk(b, truncate(one_line(entry.text), main_width), entry.hl or HL.description, 12)
         end
       end
       commit_line(b)
@@ -546,16 +569,13 @@ function M.open(view)
     -- Bottom thinking / reasoning effort bar.
     local thinking_line = new_line()
     local label = tstate and one_line(tstate.name) or "Thinking"
-    add_chunk(thinking_line, " " .. label .. "  ", HL.meta, 6)
+    add_chunk(thinking_line, " " .. label .. "  ", HL.label, 12)
     if tstate then
       for index, option in ipairs(tstate.options) do
         local pill = " " .. one_line(option.name or option.value) .. " "
         local selected = index == tstate.index
         local ps, pe =
-          add_chunk(thinking_line, pill, selected and HL.current_item or HL.description, selected and 15 or 6)
-        if selected then
-          thinking_line.spans[#thinking_line.spans + 1] = { s = ps, e = pe, hl = HL.selection, priority = 10 }
-        end
+          add_chunk(thinking_line, pill, selected and HL.thinking_active or HL.thinking, selected and 15 or 12)
         thinking_line.regions[#thinking_line.regions + 1] = {
           kind = "thinking",
           s = ps,
@@ -565,26 +585,53 @@ function M.open(view)
         add_chunk(thinking_line, " ")
       end
     else
-      add_chunk(thinking_line, "—", HL.description, 6)
+      add_chunk(thinking_line, "—", HL.description, 12)
     end
     commit_line(thinking_line)
 
     -- Footer hints (and the direct-backend fallback hint).
+    local function add_footer_hints(line_buf, items)
+      local used = 0
+      local function push_part(text, hl)
+        local remaining = content_width - used
+        if remaining <= 0 or text == "" then
+          return
+        end
+        local piece = dw(text) <= remaining and text or truncate(text, remaining)
+        if piece ~= "" then
+          add_chunk(line_buf, piece, hl, 12)
+          used = used + dw(piece)
+        end
+      end
+      for index, pair in ipairs(items) do
+        push_part(index == 1 and " " or "  ", HL.footer)
+        push_part(pair[1], HL.key)
+        push_part(" " .. pair[2], HL.footer)
+      end
+    end
+
     local footer = new_line()
     local hint = type(state.view.hint) == "string" and state.view.hint ~= "" and state.view.hint or nil
     if hint then
-      add_chunk(footer, truncate(" <CR> select  [ ] thinking  <C-r> refresh  Esc close", content_width), HL.footer, 6)
+      add_footer_hints(footer, {
+        { "<CR>", "select" },
+        { "[ ]", "thinking" },
+        { "<C-r>", "refresh" },
+        { "Esc", "close" },
+      })
       commit_line(footer)
       local hint_line = new_line()
-      add_chunk(hint_line, truncate(" " .. one_line(hint), content_width), HL.description, 6)
+      add_chunk(hint_line, truncate(" " .. one_line(hint), content_width), HL.description, 12)
       commit_line(hint_line)
     else
-      add_chunk(
-        footer,
-        truncate(" ↑↓ select  Tab agent  [ ] thinking  <C-r> refresh  <CR> select  Esc close", content_width),
-        HL.footer,
-        6
-      )
+      add_footer_hints(footer, {
+        { "↑↓", "select" },
+        { "Tab", "agent" },
+        { "[ ]", "thinking" },
+        { "<C-r>", "refresh" },
+        { "<CR>", "select" },
+        { "Esc", "close" },
+      })
       commit_line(footer)
     end
 
@@ -605,7 +652,7 @@ function M.open(view)
     end
     local target_height = math.max(6, math.min(#lines, (vim.o.lines or 24) - 2))
     pcall(vim.api.nvim_win_set_height, win, target_height)
-    pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+    pcall(vim.api.nvim_win_set_cursor, win, { 1, cursor_col })
   end
 
   local function move(delta)

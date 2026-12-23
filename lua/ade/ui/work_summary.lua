@@ -7,7 +7,10 @@ local M = {}
 
 local MUTED = "AdeWorkSummaryMuted"
 local COUNT = "AdeWorkSummaryCount"
-local FAILED = "AdeToolError"
+local SEP = "AdeWorkSummarySep"
+local CHEVRON = "AdeWorkSummaryChevron"
+local CHEVRON_EXPANDED = "AdeWorkSummaryChevronExpanded"
+local FAILED = "AdeWorkSummaryError"
 local SEPARATOR = " · "
 
 local OLD_TEXT_KEYS = { "oldString", "old_string", "oldText", "old_text", "before" }
@@ -279,7 +282,7 @@ function M.summarize(run_blocks)
     component({
       { text = "Read ", group = MUTED },
       { text = file_count(read_count), group = COUNT },
-      { text = ", ", group = MUTED },
+      { text = ", ", group = SEP },
       { text = search_count(counts.search), group = COUNT },
     })
   elseif read_count > 0 then
@@ -313,7 +316,7 @@ function M.summarize(run_blocks)
     else
       component({
         { text = "Thought", group = MUTED },
-        { text = SEPARATOR, group = MUTED },
+        { text = SEPARATOR, group = SEP },
         { text = step_count(counts.thoughts), group = COUNT },
       })
     end
@@ -325,7 +328,7 @@ function M.summarize(run_blocks)
   local segments = {}
   for index, item in ipairs(components) do
     if index > 1 then
-      segments[#segments + 1] = { text = SEPARATOR, group = MUTED }
+      segments[#segments + 1] = { text = SEPARATOR, group = SEP }
     end
     for _, segment in ipairs(item.segments) do
       segments[#segments + 1] = { text = segment.text, group = segment.group }
@@ -413,7 +416,7 @@ function M.render_header(summary, ctx, expanded, cfg)
   end
   push("  ")
   if chevron and chevron ~= "" then
-    push(chevron, MUTED)
+    push(chevron, expanded and CHEVRON_EXPANDED or CHEVRON)
     push(" ")
   end
   for _, segment in ipairs(type(summary) == "table" and summary.segments or {}) do

@@ -130,10 +130,10 @@ return function(t)
       t.eq("Ran 7 commands · Read 1 file, 4 searches", summary.text)
       t.eq("AdeWorkSummaryMuted", segment_group(summary, "Ran "))
       t.eq("AdeWorkSummaryCount", segment_group(summary, "7 commands"))
-      t.eq("AdeWorkSummaryMuted", segment_group(summary, " · "))
+      t.eq("AdeWorkSummarySep", segment_group(summary, " · "))
       t.eq("AdeWorkSummaryMuted", segment_group(summary, "Read "))
       t.eq("AdeWorkSummaryCount", segment_group(summary, "1 file"))
-      t.eq("AdeWorkSummaryMuted", segment_group(summary, ", "))
+      t.eq("AdeWorkSummarySep", segment_group(summary, ", "))
       t.eq("AdeWorkSummaryCount", segment_group(summary, "4 searches"))
 
       local cfg = config({ ui = { icons = false } })
@@ -157,14 +157,22 @@ return function(t)
       local found_chevron = false
       for _, segment in ipairs(expanded[1].segments or {}) do
         if expanded[1].text:sub(segment.s + 1, segment.e) == down then
-          found_chevron = segment.group == "AdeWorkSummaryMuted"
+          found_chevron = segment.group == "AdeWorkSummaryChevronExpanded"
         end
       end
-      t.truthy(found_chevron, "expanded chevron must use the muted summary group")
+      t.truthy(found_chevron, "expanded chevron must use AdeWorkSummaryChevronExpanded")
 
       local with_chevron = config({ ui = { icons = false, work_summary = { show_chevron = true } } })
       local shown = work.render_header(summary, ctx, false, with_chevron.ui.work_summary)
-      t.match("^  " .. vim.pesc(icons.get(false).chevron_right) .. " Ran 7 commands", shown[1].text)
+      local right = icons.get(false).chevron_right
+      t.match("^  " .. vim.pesc(right) .. " Ran 7 commands", shown[1].text)
+      local found_collapsed_chevron = false
+      for _, segment in ipairs(shown[1].segments or {}) do
+        if shown[1].text:sub(segment.s + 1, segment.e) == right then
+          found_collapsed_chevron = segment.group == "AdeWorkSummaryChevron"
+        end
+      end
+      t.truthy(found_collapsed_chevron, "collapsed chevron must use AdeWorkSummaryChevron")
 
       local narrow = work.render_header(summary, { icons = icons.get(false), width = 12 }, false, cfg.ui.work_summary)
       for _, line in ipairs(narrow) do
@@ -289,7 +297,7 @@ return function(t)
         tool("e2", "execute"),
       }, "Ran 2 commands · (1 failed)")
       local failed = summary_of({ tool("e1", "execute", { status = "failed" }) })
-      t.eq("AdeToolError", segment_group(failed, "(1 failed)"))
+      t.eq("AdeWorkSummaryError", segment_group(failed, "(1 failed)"))
 
       assert_summary(
         {
@@ -1012,10 +1020,29 @@ return function(t)
 
     t.it("registers the Work Summary highlight groups", function()
       t.eq("AdeMuted", highlights.groups.AdeWorkSummaryMuted.link)
-      t.eq("Normal", highlights.groups.AdeWorkSummaryCount.link)
+      t.eq("AdeWorkSummaryMuted", highlights.groups.AdeWorkSummaryCount.link)
+      t.eq("AdeSeparator", highlights.groups.AdeWorkSummarySep.link)
+      t.eq("AdeSeparator", highlights.groups.AdeWorkSummaryChevron.link)
+      t.eq("DiagnosticInfo", highlights.groups.AdeWorkSummaryChevronExpanded.link)
+      t.eq("AdeToolError", highlights.groups.AdeWorkSummaryError.link)
       highlights.setup()
-      t.eq("AdeMuted", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryMuted" }).link)
-      t.eq("Normal", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryCount" }).link)
+      t.eq("AdeSeparator", vim.api.nvim_get_hl(0, { name = "AdeWorkSummarySep" }).link)
+      t.eq("AdeSeparator", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryChevron" }).link)
+      t.eq("DiagnosticInfo", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryChevronExpanded" }).link)
+      t.eq("AdeToolError", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryError" }).link)
+      local muted = vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryMuted", link = false })
+      local count = vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryCount", link = false })
+      local comment = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
+      if comment.fg ~= nil or comment.ctermfg ~= nil then
+        t.eq(comment.fg, muted.fg)
+        t.falsy(muted.italic, "AdeWorkSummaryMuted should stay upright")
+        t.eq(comment.fg, count.fg)
+        t.eq(true, count.bold, "AdeWorkSummaryCount should be bold")
+        t.falsy(count.italic, "AdeWorkSummaryCount should stay upright")
+      end
+      highlights.setup({ AdeWorkSummaryCount = { fg = "#abcdef" } })
+      t.eq(0xabcdef, vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryCount", link = false }).fg)
+      highlights.setup()
     end)
   end)
 end

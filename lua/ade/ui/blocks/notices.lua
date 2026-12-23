@@ -77,6 +77,28 @@ function M.render_compaction(block, ctx)
   return out
 end
 
+---Build a rendered line from `{ text, group }` chunks.
+---@param chunks { [1]: string, [2]?: string }[]
+---@return AdeRenderedLine
+local function build_line(chunks)
+  local parts, segments, offset = {}, {}, 0
+  for _, chunk in ipairs(chunks) do
+    local piece = chunk[1] or ""
+    if piece ~= "" then
+      local start = offset
+      offset = offset + #piece
+      parts[#parts + 1] = piece
+      if chunk[2] then
+        segments[#segments + 1] = { s = start, e = offset, group = chunk[2] }
+      end
+    end
+  end
+  return {
+    text = table.concat(parts),
+    segments = #segments > 0 and segments or nil,
+  }
+end
+
 ---Rule shown where the speaking agent changes inside a shared thread.
 ---@param block AdeBlock
 ---@param ctx table
@@ -90,17 +112,26 @@ function M.render_agent_switch(block, ctx)
   else
     model = nil
   end
-  local text = "── ⇄ Switched to " .. one_line(to_agent)
+  local chunks = {
+    { "── ", "AdeSeparator" },
+    { "⇄", "AdeThreadSwitchIcon" },
+    { " Switched to ", "AdeThreadSwitchMuted" },
+    { one_line(to_agent), "AdeThreadSwitchAccent" },
+  }
   if model then
-    text = text .. " (" .. one_line(model) .. ")"
+    chunks[#chunks + 1] = { " (", "AdeThreadSwitchMuted" }
+    chunks[#chunks + 1] = { one_line(model), "AdeThreadSwitchAccent" }
+    chunks[#chunks + 1] = { ")", "AdeThreadSwitchMuted" }
   end
   local synced = tonumber(info.synced_turns)
   if synced and synced > 0 then
-    text = text .. " · synced " .. tostring(synced) .. " turns"
+    chunks[#chunks + 1] = { " · ", "AdeWorkSummarySep" }
+    chunks[#chunks + 1] = { "synced ", "AdeThreadSwitchMuted" }
+    chunks[#chunks + 1] = { tostring(synced) .. " turns", "AdeThreadSwitchAccent" }
   end
-  text = text .. " ──"
+  chunks[#chunks + 1] = { " ──", "AdeSeparator" }
   return {
-    { text = text, segments = { { s = 0, e = -1, group = "AdeSeparator" } } },
+    build_line(chunks),
     { text = "", segments = nil },
   }
 end
@@ -125,25 +156,36 @@ function M.render_handoff(block, ctx)
     size = string.format("%d B", bytes)
   end
   local turns = tostring(from_turn) .. "–" .. tostring(to_turn)
-  local label = string.format("%s ↳ context handoff: turns %s (%s)", caret, turns, size)
   local out = {
-    { text = label, segments = { { s = 0, e = -1, group = "AdeMuted" } } },
+    build_line({
+      { caret, expanded and "AdeWorkSummaryChevronExpanded" or "AdeWorkSummaryChevron" },
+      { " " },
+      { "↳", "AdeThreadSwitchIcon" },
+      { " context handoff: ", "AdeThreadHandoffMuted" },
+      { "turns " .. turns, "AdeThreadHandoffMeta" },
+      { " (" .. size .. ")", "AdeThreadHandoffMuted" },
+    }),
   }
   if expanded then
-    local function detail(text)
-      out[#out + 1] = {
-        text = "  " .. text,
-        segments = { { s = 2, e = -1, group = "AdeMuted" } },
-      }
+    local function detail(label_text, value_text, value_hl)
+      out[#out + 1] = build_line({
+        { "  " },
+        { label_text, "AdeThreadHandoffMuted" },
+        { value_text, value_hl or "AdeThreadHandoffMeta" },
+      })
     end
-    detail(string.format("Synced turns: %s", turns))
-    detail(string.format("Bytes: %s (%d)", size, bytes))
-    detail("Truncated: " .. (info.truncated and "yes" or "no"))
+    detail("Synced turns: ", turns)
+    detail("Bytes: ", string.format("%s (%d)", size, bytes))
+    detail(
+      "Truncated: ",
+      info.truncated and "yes" or "no",
+      info.truncated and "AdeNoticeWarn" or "AdeThreadHandoffMeta"
+    )
     if type(info.mode) == "string" and info.mode ~= "" then
-      detail("Mode: " .. one_line(info.mode))
+      detail("Mode: ", one_line(info.mode))
     end
     if type(info.spill_path) == "string" and info.spill_path ~= "" then
-      detail("Full transcript: " .. one_line(info.spill_path))
+      detail("Full transcript: ", one_line(info.spill_path), "AdeLink")
     end
   end
   out[#out + 1] = { text = "", segments = nil }

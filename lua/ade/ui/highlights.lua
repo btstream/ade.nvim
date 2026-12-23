@@ -181,8 +181,21 @@ M.groups = {
   AdeToolSuccess = { link = "DiagnosticOk" },
   AdeToolError = { link = "DiagnosticError" },
   AdeToolCancelled = { link = "Comment" },
+  -- Work Summary (collapsible thought/tool runs inside a thread).
+  -- Muted/Count derive upright Comment fg in `define_derived` so themes with
+  -- italic comments do not produce slanted/upright oscillation on one line.
   AdeWorkSummaryMuted = { link = "AdeMuted" },
-  AdeWorkSummaryCount = { link = "Normal" },
+  AdeWorkSummaryCount = { link = "AdeWorkSummaryMuted" },
+  AdeWorkSummarySep = { link = "AdeSeparator" },
+  AdeWorkSummaryChevron = { link = "AdeSeparator" },
+  AdeWorkSummaryChevronExpanded = { link = "DiagnosticInfo" },
+  AdeWorkSummaryError = { link = "AdeToolError" },
+  -- Shared-thread transition & context handoff rows.
+  AdeThreadSwitchIcon = { link = "DiagnosticInfo" },
+  AdeThreadSwitchMuted = { link = "AdeWorkSummaryMuted" },
+  AdeThreadSwitchAccent = { link = "AdeWorkSummaryCount" },
+  AdeThreadHandoffMuted = { link = "AdeWorkSummaryMuted" },
+  AdeThreadHandoffMeta = { link = "AdeWorkSummaryCount" },
 
   -- Content shares the treesitter captures used by a Markdown buffer, except
   -- inline code: `@markup.raw` is a warm accent there, which reads as emphasis
@@ -247,6 +260,40 @@ M.groups = {
   AdePickerPrompt = { link = "AdeToolbarAccent" },
   -- Footer hints and transient status ("deleting...", "deleted").
   AdePickerFooter = { link = "Comment" },
+
+  -- Unified Agent + Model + Thinking switcher (`:Ade model`).
+  -- Chrome links to `AdePicker*` so existing picker customization carries over,
+  -- while inner regions get their own 3-tier focus hierarchy (rail scope,
+  -- primary model cursor, and thinking effort pill) without `Normal` bg bleed
+  -- or `StatusLine` blocks on inline icons.
+  AdeModelSwitcherNormal = { link = "AdePickerNormal" },
+  AdeModelSwitcherBorder = { link = "AdePickerBorder" },
+  AdeModelSwitcherTitle = { link = "AdePickerTitle" },
+  AdeModelSwitcherSeparator = { link = "AdePickerSeparator" },
+  AdeModelSwitcherPlaceholder = { link = "AdePickerDescription" },
+  AdeModelSwitcherQuery = { link = "AdePickerPrompt" },
+  AdeModelSwitcherRefresh = { link = "DiagnosticInfo" },
+  AdeModelSwitcherRailItem = { link = "AdePickerItem" },
+  AdeModelSwitcherRailActive = { link = "CursorLine" },
+  AdeModelSwitcherRailActiveItem = { link = "Title" },
+  AdeModelSwitcherDisabled = { link = "AdePickerDescription" },
+  AdeModelSwitcherSection = { link = "AdeWorkSummaryCount" },
+  AdeModelSwitcherItem = { link = "AdePickerItem" },
+  AdeModelSwitcherSelection = { link = "AdePickerSelection" },
+  AdeModelSwitcherSelectionItem = { bold = true },
+  AdeModelSwitcherActiveMark = { link = "DiagnosticOk" },
+  AdeModelSwitcherActiveItem = { link = "DiagnosticOk" },
+  AdeModelSwitcherDescription = { link = "AdePickerDescription" },
+  AdeModelSwitcherTag = { link = "Special" },
+  AdeModelSwitcherMatch = { link = "AdePickerMatch" },
+  AdeModelSwitcherLoading = { link = "DiagnosticInfo" },
+  AdeModelSwitcherWarn = { link = "DiagnosticWarn" },
+  AdeModelSwitcherEmpty = { link = "AdePickerEmpty" },
+  AdeModelSwitcherLabel = { link = "AdePickerMeta" },
+  AdeModelSwitcherThinking = { link = "AdePickerDescription" },
+  AdeModelSwitcherThinkingActive = { link = "PmenuSel" },
+  AdeModelSwitcherKey = { link = "Special" },
+  AdeModelSwitcherFooter = { link = "AdePickerFooter" },
 
   -- Question and permission cards use their own theme roles.
   -- Default to AdeNormal so the card blends with the chat background while
@@ -326,14 +373,109 @@ local function define_review()
   end
 end
 
+---Extract foreground colour from a theme group without inheriting `bg` or
+---unwanted style flags (such as `italic` on `Comment`). Falls back to a plain
+---link when the theme does not expose a foreground colour.
+---@param source string
+---@param extra table|nil
+---@param fallback string|nil
+---@return table
+local function fg_from(source, extra, fallback)
+  local ok, def = pcall(vim.api.nvim_get_hl, 0, { name = source, link = false })
+  if ok and type(def) == "table" and (def.fg ~= nil or def.ctermfg ~= nil) then
+    local spec = {}
+    if def.fg ~= nil then
+      spec.fg = def.fg
+    end
+    if def.ctermfg ~= nil then
+      spec.ctermfg = def.ctermfg
+    end
+    if type(extra) == "table" then
+      for k, v in pairs(extra) do
+        spec[k] = v
+      end
+    end
+    return spec
+  end
+  if fallback then
+    return { link = fallback }
+  end
+  return { link = source }
+end
+
+---Extract background colour from a theme group without inheriting `fg` or
+---`underline`. Falls back to a plain link when the theme sets no background.
+---@param source string
+---@param fallback string|nil
+---@return table
+local function bg_from(source, fallback)
+  local ok, def = pcall(vim.api.nvim_get_hl, 0, { name = source, link = false })
+  if ok and type(def) == "table" and (def.bg ~= nil or def.ctermbg ~= nil) then
+    local spec = {}
+    if def.bg ~= nil then
+      spec.bg = def.bg
+    end
+    if def.ctermbg ~= nil then
+      spec.ctermbg = def.ctermbg
+    end
+    return spec
+  end
+  return { link = fallback or source }
+end
+
+---Compute derived specs for Work Summary and Model Switcher groups.
+---
+---Like `define_review`, this only reads resolved theme colours (never blending
+---them) so foregrounds remain upright and backgrounds never clobber syntax or
+---icon accents layered on top.
+---@return table<string, table>
+local function derived_specs()
+  local comment_upright = fg_from("Comment", { italic = false }, "AdeMuted")
+  local comment_bold = fg_from("Comment", { bold = true, italic = false }, "AdeWorkSummaryMuted")
+  local title_bold = fg_from("Title", { bold = true }, "Title")
+  local ok_fg = fg_from("DiagnosticOk", nil, "DiagnosticOk")
+  local ok_bold = fg_from("DiagnosticOk", { bold = true }, "DiagnosticOk")
+  local normal_bold = fg_from("Normal", { bold = true }, nil)
+  if normal_bold.link == "Normal" then
+    normal_bold = { bold = true }
+  end
+  local selection_bg = M.is_customized("AdePickerSelection") and { link = "AdePickerSelection" }
+    or bg_from("Visual", "AdePickerSelection")
+
+  return {
+    AdeWorkSummaryMuted = comment_upright,
+    AdeWorkSummaryCount = comment_bold,
+    AdeModelSwitcherPlaceholder = comment_upright,
+    AdeModelSwitcherQuery = title_bold,
+    AdeModelSwitcherRailActive = bg_from("CursorLine", "CursorLine"),
+    AdeModelSwitcherRailActiveItem = title_bold,
+    AdeModelSwitcherDisabled = comment_upright,
+    AdeModelSwitcherSection = comment_bold,
+    AdeModelSwitcherSelection = selection_bg,
+    AdeModelSwitcherSelectionItem = normal_bold,
+    AdeModelSwitcherActiveMark = ok_bold,
+    AdeModelSwitcherActiveItem = ok_fg,
+    AdeModelSwitcherDescription = comment_upright,
+    AdeModelSwitcherTag = fg_from("Special", nil, "Special"),
+    AdeModelSwitcherEmpty = comment_upright,
+    AdeModelSwitcherLabel = comment_upright,
+    AdeModelSwitcherThinking = comment_upright,
+    AdeModelSwitcherFooter = comment_upright,
+  }
+end
+
 ---Define every group. Safe to call again after a colorscheme change.
 ---
----Every group is a literal spec or a link; nothing is computed from the current
----theme. That keeps overrides predictable: setting one role group reaches every
----surface linked to it, and a review always resolves to the same definitions.
+---Every group is a literal spec or a link; derived groups only read resolved
+---theme attributes (never blending colours). That keeps overrides predictable:
+---setting one role group reaches every surface linked to it.
 local function apply()
   for _, name in ipairs(forced) do
     force_hl(name, {})
+  end
+  local derived = derived_specs()
+  for name, spec in pairs(derived) do
+    set_hl(name, spec)
   end
   for name, spec in pairs(M.groups) do
     set_hl(name, spec)
@@ -342,7 +484,9 @@ local function apply()
   -- The previous overrides were cleared above, which makes `default` skip them;
   -- put their built-in spec back before applying the current overrides.
   for _, name in ipairs(forced) do
-    if M.groups[name] then
+    if derived[name] then
+      force_hl(name, derived[name])
+    elseif M.groups[name] then
       force_hl(name, M.groups[name])
     end
   end
@@ -399,6 +543,37 @@ M.picker = {
   separator = "AdePickerSeparator",
   prompt = "AdePickerPrompt",
   footer = "AdePickerFooter",
+}
+
+M.model_switcher = {
+  normal = "AdeModelSwitcherNormal",
+  border = "AdeModelSwitcherBorder",
+  title = "AdeModelSwitcherTitle",
+  separator = "AdeModelSwitcherSeparator",
+  placeholder = "AdeModelSwitcherPlaceholder",
+  query = "AdeModelSwitcherQuery",
+  refresh = "AdeModelSwitcherRefresh",
+  rail_item = "AdeModelSwitcherRailItem",
+  rail_active = "AdeModelSwitcherRailActive",
+  rail_active_item = "AdeModelSwitcherRailActiveItem",
+  disabled = "AdeModelSwitcherDisabled",
+  section = "AdeModelSwitcherSection",
+  item = "AdeModelSwitcherItem",
+  selection = "AdeModelSwitcherSelection",
+  selection_item = "AdeModelSwitcherSelectionItem",
+  active_mark = "AdeModelSwitcherActiveMark",
+  active_item = "AdeModelSwitcherActiveItem",
+  description = "AdeModelSwitcherDescription",
+  tag = "AdeModelSwitcherTag",
+  match = "AdeModelSwitcherMatch",
+  loading = "AdeModelSwitcherLoading",
+  warn = "AdeModelSwitcherWarn",
+  empty = "AdeModelSwitcherEmpty",
+  label = "AdeModelSwitcherLabel",
+  thinking = "AdeModelSwitcherThinking",
+  thinking_active = "AdeModelSwitcherThinkingActive",
+  key = "AdeModelSwitcherKey",
+  footer = "AdeModelSwitcherFooter",
 }
 
 ---Whether a highlight group currently differs from its built-in default.
@@ -532,6 +707,18 @@ function M.picker_winhl()
     "NormalNC:" .. M.picker.normal,
     "FloatBorder:" .. M.picker.border,
     "FloatTitle:" .. M.picker.title,
+  }, ",")
+end
+
+---`winhighlight` string that maps the unified model switcher's chrome onto the
+---`AdeModelSwitcher*` groups (which link to `AdePicker*` by default).
+---@return string
+function M.model_switcher_winhl()
+  return table.concat({
+    "Normal:" .. M.model_switcher.normal,
+    "NormalNC:" .. M.model_switcher.normal,
+    "FloatBorder:" .. M.model_switcher.border,
+    "FloatTitle:" .. M.model_switcher.title,
   }, ",")
 end
 

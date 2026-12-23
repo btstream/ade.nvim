@@ -609,20 +609,44 @@ return function(t)
         "\n"
       )
       t.match("codex %(m2%)", assistant)
-      local divider = ui_blocks.render_block(switch_blocks[1], ctx)[1].text
-      t.match("Switched to codex %(m2%) · synced 1 turns", divider)
-      local handoff_closed = ui_blocks.render_block(handoff_blocks[1], ctx)[1].text
-      t.match("context handoff: turns 1–1 %(3%.1 KB%)", handoff_closed)
+      local divider_line = ui_blocks.render_block(switch_blocks[1], ctx)[1]
+      t.match("Switched to codex %(m2%) · synced 1 turns", divider_line.text)
+      local divider_groups = {}
+      for _, seg in ipairs(divider_line.segments or {}) do
+        divider_groups[seg.group] = true
+      end
+      t.truthy(divider_groups.AdeThreadSwitchIcon)
+      t.truthy(divider_groups.AdeThreadSwitchMuted)
+      t.truthy(divider_groups.AdeThreadSwitchAccent)
+      local handoff_closed_line = ui_blocks.render_block(handoff_blocks[1], ctx)[1]
+      t.match("context handoff: turns 1–1 %(3%.1 KB%)", handoff_closed_line.text)
+      local closed_groups = {}
+      for _, seg in ipairs(handoff_closed_line.segments or {}) do
+        closed_groups[seg.group] = true
+      end
+      t.truthy(closed_groups.AdeWorkSummaryChevron)
+      t.truthy(closed_groups.AdeThreadHandoffMuted)
+      t.truthy(closed_groups.AdeThreadHandoffMeta)
       handoff_blocks[1].expanded = true
+      local handoff_open_lines = ui_blocks.render_block(handoff_blocks[1], ctx)
       local handoff_open = table.concat(
         vim.tbl_map(function(line)
           return line.text
-        end, ui_blocks.render_block(handoff_blocks[1], ctx)),
+        end, handoff_open_lines),
         "\n"
       )
       t.match("transcript%.md", handoff_open)
       t.match("Truncated: yes", handoff_open)
       t.match("Mode: build", handoff_open)
+      local open_groups = {}
+      for _, line in ipairs(handoff_open_lines) do
+        for _, seg in ipairs(line.segments or {}) do
+          open_groups[seg.group] = true
+        end
+      end
+      t.truthy(open_groups.AdeWorkSummaryChevronExpanded)
+      t.truthy(open_groups.AdeNoticeWarn)
+      t.truthy(open_groups.AdeLink)
     end)
 
     t.it("waits for a newly attached client to become ready before using it", function()

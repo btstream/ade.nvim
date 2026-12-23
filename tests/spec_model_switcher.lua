@@ -873,5 +873,106 @@ return function(t)
       t.eq("/tmp/project", params[1].cwd)
       t.match("not found", unavailable.missing)
     end)
+
+    t.it("uses dedicated AdeModelSwitcher highlight roles and layered priorities", function()
+      local highlights = require("ade.ui.highlights")
+      highlights.setup()
+      local ui = require("ade.ui.model_switcher").open({
+        current_agent = "alpha",
+        current_model = "m1",
+        status = "rate limited",
+        agents = {
+          {
+            id = "alpha",
+            current = true,
+            available = true,
+            recent = { "m1" },
+            models = {
+              {
+                id = "m1",
+                name = "Alpha One",
+                description = "Primary",
+                thinking = {
+                  id = "reasoning_effort",
+                  name = "Thinking",
+                  current = "high",
+                  options = {
+                    { value = "low", name = "low" },
+                    { value = "high", name = "high" },
+                  },
+                },
+              },
+              {
+                id = "m2",
+                name = "Alpha Two",
+                description = "Secondary",
+                thinking = {
+                  id = "reasoning_effort",
+                  name = "Thinking",
+                  current = "high",
+                  options = {
+                    { value = "low", name = "low" },
+                    { value = "high", name = "high" },
+                  },
+                },
+              },
+            },
+          },
+          { id = "beta", available = false, reason = "not installed", models = {} },
+        },
+      })
+      -- Move focus to m2 so both active-unfocused (m1) and focused (m2) render at once.
+      ui:press("<Down>")
+      ui:press("<Down>")
+
+      local winhl = vim.wo[ui.win].winhighlight
+      t.truthy(winhl:find("Normal:AdeModelSwitcherNormal", 1, true), winhl)
+      t.truthy(winhl:find("FloatBorder:AdeModelSwitcherBorder", 1, true), winhl)
+      t.truthy(winhl:find("FloatTitle:AdeModelSwitcherTitle", 1, true), winhl)
+
+      local ns = vim.api.nvim_get_namespaces().ade_model_switcher
+      local marks = vim.api.nvim_buf_get_extmarks(ui.buf, ns, 0, -1, { details = true })
+      local seen = {}
+      local prios = {}
+      for _, mark in ipairs(marks) do
+        local hl = mark[4] and mark[4].hl_group
+        if hl then
+          seen[hl] = true
+          prios[hl] = mark[4].priority
+        end
+      end
+      t.truthy(seen.AdeModelSwitcherPlaceholder)
+      t.truthy(seen.AdeModelSwitcherRefresh)
+      t.truthy(seen.AdeModelSwitcherWarn)
+      t.truthy(seen.AdeModelSwitcherSection)
+      t.truthy(seen.AdeModelSwitcherRailActive)
+      t.truthy(seen.AdeModelSwitcherRailActiveItem)
+      t.truthy(seen.AdeModelSwitcherDisabled)
+      t.truthy(seen.AdeModelSwitcherActiveMark)
+      t.truthy(seen.AdeModelSwitcherActiveItem)
+      t.truthy(seen.AdeModelSwitcherSelection)
+      t.truthy(seen.AdeModelSwitcherSelectionItem)
+      t.truthy(seen.AdeModelSwitcherThinking)
+      t.truthy(seen.AdeModelSwitcherThinkingActive)
+      t.truthy(seen.AdeModelSwitcherKey)
+      t.truthy(seen.AdeModelSwitcherFooter)
+      t.falsy(seen.AdePickerCurrent, "inline icons must not use AdePickerCurrent (StatusLine)")
+      t.falsy(seen.AdeModelSwitcherItem, "default model rows inherit float normal instead of painting Normal bg")
+      t.truthy(prios.AdeModelSwitcherSelection < prios.AdeModelSwitcherSelectionItem)
+      t.truthy(prios.AdeModelSwitcherRailActive < prios.AdeModelSwitcherRailActiveItem)
+      t.truthy(prios.AdeModelSwitcherRailActive < prios.AdeModelSwitcherActiveMark)
+
+      t.eq({ 1, 1 }, vim.api.nvim_win_get_cursor(ui.win), "empty search places cursor at start of input")
+      for _, char in ipairs({ "d", "e", "e" }) do
+        ui:press(char)
+      end
+      t.eq({ 1, 4 }, vim.api.nvim_win_get_cursor(ui.win), "typing advances cursor to end of query")
+      ui:press("<BS>")
+      t.eq({ 1, 3 }, vim.api.nvim_win_get_cursor(ui.win), "backspace moves cursor back with query")
+      ui:press("<C-u>")
+      t.eq({ 1, 1 }, vim.api.nvim_win_get_cursor(ui.win), "clearing query resets cursor to start of input")
+
+      ui:close()
+    end)
   end)
 end

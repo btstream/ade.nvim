@@ -753,8 +753,13 @@ spill_bytes 默认 64 MiB，是完整 JSON 行异步落盘的工作集目标；�
 单独操作。摘要行上按 <CR> 展开/折叠并保持光标在摘要行。等待用户、进行中的
 工具/思考、已展开分组、ui.show_thoughts=true 以及边界块不会被折叠隐藏。
 ui.work_summary.trigger 支持 "on_reply"（默认）与 "on_turn_end"；
-include_plan 默认 false 保持计划可见。摘要使用 AdeWorkSummaryMuted（链接
-AdeMuted）与 AdeWorkSummaryCount（链接 Normal），失败计数使用 AdeToolError。
+include_plan 默认 false 保持计划可见。摘要使用 AdeWorkSummaryMuted（正体
+Comment 前景）、AdeWorkSummaryCount（正体加粗 Comment 前景）、
+AdeWorkSummarySep（分隔符，链接 AdeSeparator）、AdeWorkSummaryChevron /
+AdeWorkSummaryChevronExpanded（折叠/展开箭头）与 AdeWorkSummaryError（失败
+计数，链接 AdeToolError）。共享线程内的 Agent 切换分隔线与上下文交接块分别使用
+AdeThreadSwitchIcon / AdeThreadSwitchMuted / AdeThreadSwitchAccent 与
+AdeThreadHandoffMuted / AdeThreadHandoffMeta。
 
 权限选择器按 Esc 或 q 关闭视为拒绝；若 Agent 没有提供 reject 选项，则返回
 cancelled。
@@ -820,6 +825,27 @@ AdeDiffAdd / AdeDiffDelete 是整行背景（链接 DiffAdd / DiffDelete），+/
     AdePickerCurrent  AdePickerCurrentItem  AdePickerDescription
     AdePickerMeta  AdePickerEmpty  AdePickerSeparator
     AdePickerPrompt  AdePickerFooter
+
+统一模型切换窗口（:Ade model / <M-m>）使用独立的 AdeModelSwitcher* 组：
+
+    AdeModelSwitcherNormal  AdeModelSwitcherBorder  AdeModelSwitcherTitle
+    AdeModelSwitcherSeparator  AdeModelSwitcherPlaceholder
+    AdeModelSwitcherQuery  AdeModelSwitcherRefresh
+    AdeModelSwitcherRailItem  AdeModelSwitcherRailActive
+    AdeModelSwitcherRailActiveItem  AdeModelSwitcherDisabled
+    AdeModelSwitcherSection  AdeModelSwitcherItem
+    AdeModelSwitcherSelection  AdeModelSwitcherSelectionItem
+    AdeModelSwitcherActiveMark  AdeModelSwitcherActiveItem
+    AdeModelSwitcherDescription  AdeModelSwitcherTag
+    AdeModelSwitcherMatch  AdeModelSwitcherLoading  AdeModelSwitcherWarn
+    AdeModelSwitcherEmpty  AdeModelSwitcherLabel
+    AdeModelSwitcherThinking  AdeModelSwitcherThinkingActive
+    AdeModelSwitcherKey  AdeModelSwitcherFooter
+
+其中外框（Normal / Border / Title / Separator）默认链接 AdePicker*，已自定义
+的 picker 外框样式会自动继承；内部采用三层焦点层次（左侧 Agent 栏为 CursorLine
+柔和底色，右侧当前模型为满宽 Visual 底色，底部 Thinking 档位为 PmenuSel 胶囊），
+避免普通项背景遮挡选区或 StatusLine 反色块干扰行内图标。
 
 AdePickerNormal / AdePickerBorder / AdePickerTitle 通过 winhighlight 映射到浮窗
 的背景、边框和标题，所以能在 style = "minimal" 的浮窗里单独改色，不必修改全局的
