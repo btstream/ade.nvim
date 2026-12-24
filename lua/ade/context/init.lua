@@ -490,6 +490,140 @@ function M.sequence(text, attachments)
   return parts
 end
 
+---Strip an injected `<shared_conversation_handoff ...>` context block from a
+---replayed user message.
+---
+---Handles both well-formed blocks terminated with `</shared_conversation_handoff>`
+---and legacy blocks saved in agent sessions before the closing tag was added.
+---@param text string|nil
+---@return string cleaned
+---@return boolean stripped
+function M.strip_shared_handoff(text)
+  if type(text) ~= "string" then
+    return "", false
+  end
+  local open_start, open_end, attrs = text:find("^%s*<shared_conversation_handoff([^>]*)>")
+  if not open_start then
+    return text, false
+  end
+
+  local function strip_leading_artifacts(s)
+    -- Agents may flatten a spillover `resource_link` block into Markdown right
+    -- after the handoff text.
+    s = s:gsub("^%s*%[conversation%-transcript%.md%]%(file://[^%)]+%)%s*", "")
+    s = s:gsub("^[\r\n]+", "")
+    return s
+  end
+
+  -- Fast exact path: explicit closing tag.
+  local _, close_end = text:find("</shared_conversation_handoff>", open_end + 1, true)
+  if close_end then
+    return strip_leading_artifacts(text:sub(close_end + 1)), true
+  end
+
+  -- Legacy path: no closing tag (sessions recorded before `</shared_conversation_handoff>`
+  -- was emitted). Locate the final synced turn section and drop all handoff
+  -- paragraphs, keeping only the user's actual follow-up message after them.
+  local body = text:sub(open_end + 1)
+  local to_turn = attrs and attrs:match('synced_turns="%d+%.%.(%d+)"') or nil
+  local anchor = 1
+  if to_turn then
+    local last_full = nil
+    local pos = 1
+    while true do
+      local s = body:find("\n## Turn " .. to_turn, pos, true)
+      if not s then
+        break
+      end
+      last_full = s + 1
+      pos = s + 1
+    end
+    local last_skel = nil
+    pos = 1
+    while true do
+      local s = body:find("\n- Turn " .. to_turn .. " [", pos, true)
+      if not s then
+        break
+      end
+      last_skel = s + 1
+      pos = s + 1
+    end
+    anchor = math.max(anchor, last_full or 1, last_skel or 1)
+  end
+  if anchor == 1 then
+    local pos = 1
+    while true do
+      local s = body:find("\n## Turn %d+", pos)
+      if not s then
+        break
+      end
+      anchor = math.max(anchor, s + 1)
+      pos = s + 1
+    end
+    pos = 1
+    while true do
+      local s = body:find("\n%- Turn %d+ %[", pos)
+      if not s then
+        break
+      end
+      anchor = math.max(anchor, s + 1)
+      pos = s + 1
+    end
+  end
+
+  local function is_handoff_paragraph(chunk)
+    local first = chunk:match("^%s*([^\r\n]+)") or ""
+    if
+      vim.startswith(first, "You are continuing a shared conversation.")
+      or vim.startswith(first, "Full transcript:")
+      or vim.startswith(first, "Latest plan:")
+      or vim.startswith(first, "## Turn ")
+      or vim.startswith(first, "- Turn ")
+      or vim.startswith(first, "User:")
+      or vim.startswith(first, "Assistant:")
+      or vim.startswith(first, "Tools:")
+      or vim.startswith(first, "Error:")
+      or vim.startswith(first, "- ")
+      or vim.startswith(first, "... [truncated] ...")
+      or vim.startswith(first, "[conversation-transcript.md](")
+      or first:match("^Turns %d+%.%.%d+ omitted") ~= nil
+    then
+      return true
+    end
+    return false
+  end
+
+  local tail = body:sub(anchor)
+  local paragraphs = {}
+  local start_pos = 1
+  while start_pos <= #tail do
+    local gap_s, gap_e = tail:find("\r?\n%s*\r?\n", start_pos)
+    if gap_s then
+      paragraphs[#paragraphs + 1] = tail:sub(start_pos, gap_s - 1)
+      start_pos = gap_e + 1
+    else
+      paragraphs[#paragraphs + 1] = tail:sub(start_pos)
+      break
+    end
+  end
+
+  local keep_from = #paragraphs + 1
+  for i, para in ipairs(paragraphs) do
+    if para:find("%S") and not is_handoff_paragraph(para) then
+      keep_from = i
+      break
+    end
+  end
+  if keep_from > #paragraphs then
+    return "", true
+  end
+  local kept = {}
+  for i = keep_from, #paragraphs do
+    kept[#kept + 1] = paragraphs[i]
+  end
+  return strip_leading_artifacts(table.concat(kept, "\n\n")), true
+end
+
 ---Reconstruct the composer's visible image positions for the local transcript.
 function M.display_text(text, attachments)
   local parts, placed = {}, {}

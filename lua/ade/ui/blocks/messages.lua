@@ -32,6 +32,10 @@ function M.render_user(block, ctx)
   else
     text, placed = context.display_text(block.text, block.attachments)
   end
+  local stripped_handoff = false
+  if not collapsed_summary and (not block.attachments or #block.attachments == 0) then
+    text, stripped_handoff = context.strip_shared_handoff(text)
+  end
   local chips = {}
   if block.attachments then
     for _, att in ipairs(block.attachments) do
@@ -39,6 +43,11 @@ function M.render_user(block, ctx)
         chips[#chips + 1] = "[" .. one_line(att.label or att.path or "?") .. "]"
       end
     end
+  end
+  -- A standalone replayed `<shared_conversation_handoff>` chunk with no user
+  -- prompt text of its own should stay hidden from the transcript.
+  if stripped_handoff and #chips == 0 and not text:find("%S") then
+    return {}
   end
   local label = "You"
   local header = USER_PREFIX .. ic.user .. " " .. label

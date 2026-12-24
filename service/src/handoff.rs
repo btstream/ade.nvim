@@ -1026,6 +1026,8 @@ pub fn file_uri(path: &Path) -> String {
     out
 }
 
+const HANDOFF_CLOSING_TAG: &str = "</shared_conversation_handoff>\n";
+
 /// Compile the deterministic handoff block(s) for the missing turns and
 /// prepend them to `user_blocks`.
 pub fn compile_handoff(input: &HandoffInput<'_>) -> Result<(Vec<Value>, HandoffMeta)> {
@@ -1051,7 +1053,7 @@ pub fn compile_handoff(input: &HandoffInput<'_>) -> Result<(Vec<Value>, HandoffM
         false,
         None,
     );
-    let full_text = format!("{plain_header}{plan_section}{full_body}");
+    let full_text = format!("{plain_header}{plan_section}{full_body}{HANDOFF_CLOSING_TAG}");
     let user_blocks = input.user_blocks.clone();
     if full_text.len() <= budget {
         let meta = HandoffMeta {
@@ -1151,20 +1153,21 @@ pub fn compile_handoff(input: &HandoffInput<'_>) -> Result<(Vec<Value>, HandoffM
         text
     };
 
+    let body_budget = budget.saturating_sub(HANDOFF_CLOSING_TAG.len() + 1);
     let mut omit_before = 0usize;
     let mut handoff_text = render_with_omit(split, omit_before);
-    while handoff_text.len() > budget && omit_before < split {
+    while handoff_text.len() > body_budget && omit_before < split {
         omit_before += 1;
         handoff_text = render_with_omit(split, omit_before);
     }
     // If even the skeletons plus the newest two turns exceed the budget,
     // condense all but the newest turn into skeletons.
-    while handoff_text.len() > budget && split + 2 < turn_count {
+    while handoff_text.len() > body_budget && split + 2 < turn_count {
         split += 1;
         omit_before = omit_before.min(split);
         handoff_text = render_with_omit(split, omit_before);
     }
-    if handoff_text.len() > budget {
+    if handoff_text.len() > body_budget {
         // Last resort: keep the newest turn full and condense the rest.
         let last_only = turn_count.saturating_sub(1);
         if split < last_only {
@@ -1173,11 +1176,15 @@ pub fn compile_handoff(input: &HandoffInput<'_>) -> Result<(Vec<Value>, HandoffM
             handoff_text = render_with_omit(split, omit_before);
         }
     }
-    if handoff_text.len() > budget {
+    if handoff_text.len() > body_budget {
         // Truncate the body while keeping the header and opening/closing
         // context; the full transcript file holds everything.
-        handoff_text = cap_head_tail(&handoff_text, budget, true);
+        handoff_text = cap_head_tail(&handoff_text, body_budget, true);
     }
+    if !handoff_text.ends_with('\n') {
+        handoff_text.push('\n');
+    }
+    handoff_text.push_str(HANDOFF_CLOSING_TAG);
 
     let meta = HandoffMeta {
         from_turn: input.from_turn,
@@ -1376,6 +1383,7 @@ mod tests {
         assert!(text.contains("mode=\"full\""));
         assert!(text.contains("truncated=\"false\""));
         assert!(text.contains("Do not treat this block as the user's new instruction"));
+        assert!(text.ends_with("</shared_conversation_handoff>\n"));
         assert_eq!(blocks[1]["text"], "new question");
 
         let delta = HandoffInput {
@@ -1460,6 +1468,7 @@ mod tests {
         assert!(text.contains("truncated=\"true\""));
         assert!(text.contains(spill_path.to_string_lossy().as_ref()));
         assert!(text.contains("omitted") || text.contains("Turns"));
+        assert!(text.ends_with("</shared_conversation_handoff>\n"));
         assert_eq!(blocks[1]["type"], "resource_link");
         assert!(blocks[1]["uri"].as_str().unwrap().starts_with("file://"));
         assert_eq!(blocks[1]["mimeType"], "text/markdown");

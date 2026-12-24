@@ -529,13 +529,17 @@ function Input:recall(direction, blocks)
     if #lines ~= 1 or lines[1] ~= "" then
       return false
     end
+    local context = require("ade.context")
     local items = {}
     for i = #blocks, 1, -1 do
       local block = blocks[i]
-      if block.kind == "user" and not block.generated_prompt and block.text and block.text:find("%S") then
-        items[#items + 1] = block.text
-        if #items >= limit then
-          break
+      if block.kind == "user" and not block.generated_prompt and block.text then
+        local text = context.strip_shared_handoff(block.text)
+        if text:find("%S") then
+          items[#items + 1] = text
+          if #items >= limit then
+            break
+          end
         end
       end
     end

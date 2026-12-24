@@ -366,16 +366,17 @@ function M.full(session, view, opts)
       local block = session.blocks[index]
       row_starts[index], turn_counts[index], render_order[index] = #lines + 1, turn, block.id
       seen[block.id] = true
+      local entry = render_cached(block)
       -- The divider belongs to the transcript, not to any block: it is inserted
       -- between two turns rather than appended to one of them, so it never shows
-      -- up as a block the cursor can land on.
-      if block.kind == "user" then
+      -- up as a block the cursor can land on. Hidden handoff-only user blocks
+      -- render zero lines and do not open a new visible turn.
+      if block.kind == "user" and #entry.lines > 0 then
         turn = turn + 1
         if show_separator and turn > 1 then
           append_separator(lines, meta, ctx, separator.form, turn)
         end
       end
-      local entry = render_cached(block)
       append_entry(block, entry)
       if opts.checkpoint and index < last then
         opts.checkpoint()
@@ -563,13 +564,13 @@ function M.dirty(session, view, first_block)
       local block = session.blocks[index]
       present[block.id] = true
       view.row_starts[index], view.turn_counts[index], view.render_order[index] = offset + #lines + 1, turn, block.id
-      if block.kind == "user" then
+      local entry = render_dirty_block(block)
+      if block.kind == "user" and #entry.lines > 0 then
         turn = turn + 1
         if separator.form ~= "off" and turn > 1 then
           append_separator(lines, meta, ctx, separator.form, turn)
         end
       end
-      local entry = render_dirty_block(block)
       append_entry(block, entry)
       index = index + 1
     end

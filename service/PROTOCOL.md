@@ -326,7 +326,7 @@ other notifications).
 
 | Recorded event | When | Replayed as |
 |---|---|---|
-| agent `session/update` | the agent writes it, **except** `user_message_chunk` (see below) | itself, unchanged |
+| agent `session/update` | the agent writes it, **except** live `user_message_chunk` echoes (see below) | itself, unchanged |
 | synthetic `user_prompt` | a front end sends `session/prompt` | one `user_message_chunk` update per prompt content block |
 | synthetic `config` | a `session/set_config_option` response carries `configOptions`, or an update replaces them | a `config_option_update` update with the full list |
 | synthetic `mode` | a `session/set_mode` succeeds | a `current_mode_update` update |
@@ -348,12 +348,15 @@ Rules:
   (section 12 declines to replay it).
 - A synthetic `user_prompt` event is limited to 8 MiB: a content block larger than
   1 MiB is replaced by a text block `[content omitted from the replay log]`.
-- The agent's `user_message_chunk` updates are **not** recorded. ACP agents echo
-  the user's prompt back as `user_message_chunk`, and the front end's prompt is
-  already in the log as the synthetic `user_prompt`; recording both would replay
-  every user message twice. The echo is still delivered to the front end live; it
-  is only left out of the log, so the replay has exactly one copy of each user
-  message (the synthetic event).
+- Live `user_message_chunk` echoes from the agent are **not** recorded. ACP
+  agents echo the user's prompt back as `user_message_chunk`, and the front
+  end's prompt is already in the log as the synthetic `user_prompt`; recording
+  both would replay every user message twice. The echo is still delivered to
+  the front end live; it is only left out of the log, so the replay has exactly
+  one copy of each user message (the synthetic event). During a forwarded
+  `session/load` replay (when no live `session/prompt` is in flight for that
+  session), however, the agent's `user_message_chunk` updates **are** recorded
+  because that pre-existing history has no synthetic `user_prompt` in the log.
 - `--event-log off` disables recording entirely: `features` has no `"log"`,
   `attach` returns no sessions, and section 12 never applies.
 - Writing the log never blocks the relay. A read for replay first waits until
@@ -381,9 +384,11 @@ response's `configOptions`.
 `updated_at` is the time of the last recorded event for the session.
 
 A session is **complete** when the log holds every event since the service first
-saw it and none was pruned. A session the service first saw through
-`session/load` is complete from that load on (the agent's replay is itself
-logged).
+saw it and none was pruned. A session the service first saw through a forwarded
+`session/load` is complete from that load on (the agent's replay, including its
+`user_message_chunk` updates, is itself logged). An unseen session seen only
+through `session/resume` is **not** complete, because `session/resume` does not
+replay earlier history.
 
 ## 12. Emulated `session/load`
 

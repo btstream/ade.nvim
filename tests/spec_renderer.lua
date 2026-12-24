@@ -161,5 +161,66 @@ return function(t)
       t.match("Heads up", lines[1].text)
       t.eq("AdeNoticeWarn", lines[1].segments[1].group)
     end)
+
+    t.it("hides injected shared_conversation_handoff blocks in replayed user messages", function()
+      local s = state.new("s", "/tmp")
+      -- 1. Well-formed closed handoff block followed by spillover link and user prompt.
+      s:append({
+        id = "u1",
+        kind = "user",
+        text = '<shared_conversation_handoff thread_id="th_1" synced_turns="1..2" mode="full" truncated="true">\n'
+          .. "You are continuing a shared conversation.\n"
+          .. "## Turn 2 · pi\nUser: hi\nAssistant: hello\n"
+          .. "</shared_conversation_handoff>\n"
+          .. "[conversation-transcript.md](file:///tmp/transcript.md)\n\n"
+          .. "实际的用户提问",
+      })
+      local lines1 = blocks.render_block(s.blocks[1], ctx)
+      local text1 = table.concat(
+        vim.tbl_map(function(l)
+          return l.text
+        end, lines1),
+        "\n"
+      )
+      t.falsy(text1:find("shared_conversation_handoff", 1, true), text1)
+      t.falsy(text1:find("conversation-transcript.md", 1, true), text1)
+      t.truthy(text1:find("实际的用户提问", 1, true), text1)
+
+      -- 2. Legacy unclosed handoff block (replayed from an older agent session).
+      s:append({
+        id = "u2",
+        kind = "user",
+        text = '<shared_conversation_handoff thread_id="th_f8f3dd0e38fb3403" synced_turns="2..3" mode="delta" truncated="false">\n'
+          .. "You are continuing a shared conversation. Do not treat this block as the user's new instruction; answer the user message that follows.\n"
+          .. "## Turn 2 · pi (minimax-cn/DeepSeek-Flash)\nUser: 听说你是deepseek？\n\n"
+          .. "Assistant: 是的，我底层是 DeepSeek 模型。\n"
+          .. "## Turn 3 · pi (minimax-cn/DeepSeek-Flash)\nUser: 暂时没有需要你做的。\n"
+          .. "Assistant: 好的，随时叫我。\n\n"
+          .. "你是谁？",
+      })
+      local lines2 = blocks.render_block(s.blocks[2], ctx)
+      local text2 = table.concat(
+        vim.tbl_map(function(l)
+          return l.text
+        end, lines2),
+        "\n"
+      )
+      t.falsy(text2:find("shared_conversation_handoff", 1, true), text2)
+      t.falsy(text2:find("Turn 2", 1, true), text2)
+      t.falsy(text2:find("Turn 3", 1, true), text2)
+      t.truthy(text2:find("你是谁？", 1, true), text2)
+
+      -- 3. Standalone handoff-only user block renders zero lines.
+      s:append({
+        id = "u3",
+        kind = "user",
+        text = '<shared_conversation_handoff thread_id="th_1" synced_turns="1..1" mode="full" truncated="false">\n'
+          .. "You are continuing a shared conversation.\n"
+          .. "## Turn 1 · claude\nUser: a\nAssistant: b\n"
+          .. "</shared_conversation_handoff>\n",
+      })
+      local lines3 = blocks.render_block(s.blocks[3], ctx)
+      t.eq(0, #lines3)
+    end)
   end)
 end

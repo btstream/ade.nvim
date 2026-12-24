@@ -780,6 +780,25 @@ impl Relay {
             .map(|session| session.state.clone())
     }
 
+    /// Whether a forwarded `session/load` for `session_id` is currently
+    /// replaying history from the agent (with no live `session/prompt` in
+    /// flight for that session).
+    fn has_inflight_load(&self, session_id: &str) -> bool {
+        let mut loading = false;
+        for outgoing in self.outgoing.values() {
+            if outgoing.untracked || outgoing.session_id.as_deref() != Some(session_id) {
+                continue;
+            }
+            if outgoing.method == "session/prompt" {
+                return false;
+            }
+            if outgoing.method == "session/load" {
+                loading = true;
+            }
+        }
+        loading
+    }
+
     /// Whether the session has a `session/prompt` whose requesting connection
     /// is gone (PROTOCOL.md 13).
     pub fn has_orphan_turn(&self, session_id: &str, attached: &[ConnId]) -> bool {
@@ -1499,12 +1518,15 @@ impl Relay {
                 });
             }
         }
-        // The agent's own update, verbatim, except its `user_message_chunk`
-        // echo: the prompt is already in the log as the synthetic
-        // `user_prompt`, and recording both would replay every user message
-        // twice (PROTOCOL.md 10). The echo is still forwarded live.
-        let echoed_user_message =
+        // The agent's own update, verbatim, except live `user_message_chunk`
+        // echoes: live prompts are already recorded as synthetic `user_prompt`
+        // events, and recording both would replay every user message twice
+        // (PROTOCOL.md 10). During a forwarded `session/load`, however, the
+        // agent is replaying history that has no synthetic `user_prompt` in
+        // this log, so those `user_message_chunk` updates must be recorded.
+        let is_user_message =
             update.get("sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk");
+        let echoed_user_message = is_user_message && !self.has_inflight_load(&session_id);
         if self.log_enabled && !echoed_user_message {
             events.push(PendingEvent {
                 seq,
@@ -1895,11 +1917,20 @@ impl Relay {
                     },
                 );
             }
-            "session/load" | "session/resume" => {
+            "session/load" => {
                 let Some(session_id) = &outgoing.session_id else {
                     return None;
                 };
                 let cwd = outgoing.cwd.clone().unwrap_or_default();
+                // A first-time `session/load` recorded the agent's complete
+                // replay from scratch; if the session was already tracked as
+                // incomplete (e.g. previously resumed without replay), keep it
+                // incomplete so later loads forward rather than replay mixed
+                // rows.
+                let complete = self
+                    .sessions
+                    .get(session_id)
+                    .map_or(true, |existing| existing.complete);
                 self.sessions.insert(
                     session_id.clone(),
                     Session {
@@ -1907,7 +1938,29 @@ impl Relay {
                         cwd,
                         state: result.clone(),
                         updated_at: now,
-                        complete: true,
+                        complete,
+                    },
+                );
+            }
+            "session/resume" => {
+                let Some(session_id) = &outgoing.session_id else {
+                    return None;
+                };
+                let cwd = outgoing.cwd.clone().unwrap_or_default();
+                // `session/resume` does not replay prior history, so an unseen
+                // session cannot satisfy a future emulated `session/load`.
+                let complete = self
+                    .sessions
+                    .get(session_id)
+                    .is_some_and(|existing| existing.complete);
+                self.sessions.insert(
+                    session_id.clone(),
+                    Session {
+                        id: session_id.clone(),
+                        cwd,
+                        state: result.clone(),
+                        updated_at: now,
+                        complete,
                     },
                 );
             }
@@ -2922,6 +2975,131 @@ mod tests {
             })
             .count();
         assert_eq!(user_chunks, 1, "the user message is replayed once");
+    }
+
+    #[test]
+    fn replayed_user_message_chunks_during_session_load_are_recorded() {
+        let mut relay = Relay::new(json!({
+            "agentCapabilities": {"loadSession": true},
+        }));
+
+        // First load of a pre-existing session is forwarded to the agent.
+        let load = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/load",
+            "params": {"sessionId": "sess_old", "cwd": "/tmp/project"},
+        });
+        let forwarded = relay
+            .frontend_message(A, &load)
+            .forwarded()
+            .expect("first load forwards to agent")
+            .clone();
+        let agent_load_id = forwarded["id"].as_u64().expect("agent id");
+
+        // Agent replays historical user and assistant chunks before answering.
+        let mut recorded = Vec::new();
+        for update in [
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "messageId": "u1",
+                "content": {"type": "text", "text": "hello from history"},
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "a1",
+                "content": {"type": "text", "text": "hi back"},
+            }),
+        ] {
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "sess_old", "update": update},
+            });
+            let outcome = relay.agent_message_full(&notif, &[A]);
+            recorded.extend(outcome.events);
+        }
+        assert_eq!(
+            recorded.len(),
+            2,
+            "both replayed user and assistant chunks must be recorded: {recorded:?}"
+        );
+        assert!(recorded[0].message.contains("user_message_chunk"));
+        assert!(recorded[0].message.contains("hello from history"));
+
+        // Completing `session/load` marks the session complete.
+        let load_reply = json!({
+            "jsonrpc": "2.0",
+            "id": agent_load_id,
+            "result": {"modes": {"currentModeId": "build"}},
+        });
+        relay.agent_message_full(&load_reply, &[A]);
+        assert!(relay.session_is_complete("sess_old"));
+
+        // A subsequent live echo after `session/load` finished is still skipped.
+        let live_echo = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_old",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "u2",
+                    "content": {"type": "text", "text": "live echo"},
+                },
+            },
+        });
+        assert!(relay.agent_message_full(&live_echo, &[A]).events.is_empty());
+
+        // Replaying the recorded log yields the historical user message.
+        let stored: Vec<crate::store::Event> = recorded
+            .iter()
+            .map(|event| crate::store::Event {
+                seq: event.seq,
+                instance_key: "k".to_string(),
+                session_id: event.session_id.clone(),
+                kind: crate::store::EventKind::AgentNotification,
+                message: event.message.clone(),
+                ts_ms: 0,
+            })
+            .collect();
+        let replayed = Relay::replay_messages(&stored);
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(
+            replayed[0].1["params"]["update"]["sessionUpdate"],
+            "user_message_chunk"
+        );
+        assert_eq!(
+            replayed[0].1["params"]["update"]["content"]["text"],
+            "hello from history"
+        );
+    }
+
+    #[test]
+    fn session_resume_of_unseen_session_does_not_mark_it_complete() {
+        let mut relay = Relay::new(json!({
+            "agentCapabilities": {"loadSession": true},
+        }));
+        let resume = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/resume",
+            "params": {"sessionId": "sess_resumed", "cwd": "/tmp/project"},
+        });
+        let forwarded = relay
+            .frontend_message(A, &resume)
+            .forwarded()
+            .expect("resume forwards")
+            .clone();
+        let agent_id = forwarded["id"].as_u64().expect("agent id");
+        relay.agent_message_full(
+            &json!({"jsonrpc": "2.0", "id": agent_id, "result": {}}),
+            &[A],
+        );
+        assert!(
+            !relay.session_is_complete("sess_resumed"),
+            "session/resume has no history replay and must not enable emulated session/load"
+        );
     }
 
     // --- turn adoption (PROTOCOL.md 13) --------------------------------------
