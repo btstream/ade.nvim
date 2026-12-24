@@ -1930,7 +1930,7 @@ impl Relay {
                 let complete = self
                     .sessions
                     .get(session_id)
-                    .map_or(true, |existing| existing.complete);
+                    .is_none_or(|existing| existing.complete);
                 self.sessions.insert(
                     session_id.clone(),
                     Session {
