@@ -198,12 +198,30 @@ return function(t)
     t.it("keeps conceal segments through rendering", function()
       local lines = render("a **bold** word")
       local concealed = 0
-      for _, seg in ipairs(lines[1].segments or {}) do
+      for _, seg in ipairs(lines[2].segments or {}) do
         if seg.conceal then
           concealed = concealed + 1
         end
       end
       t.eq(2, concealed, "bold delimiters should be concealed after rendering")
+    end)
+
+    t.it("renders blockquotes with a vertical bar and styled bullets", function()
+      local lines = render("> quoted wisdom\n- bullet item")
+      local quote_line, bullet_line
+      for _, line in ipairs(lines) do
+        if line.text:find("quoted wisdom", 1, true) then
+          quote_line = line
+        elseif line.text:find("bullet item", 1, true) then
+          bullet_line = line
+        end
+      end
+      t.truthy(quote_line)
+      t.match("^  ▎ quoted wisdom", quote_line.text)
+      t.eq("AdeQuoteBar", quote_line.segments[1].group)
+      t.truthy(bullet_line)
+      t.match("^  • bullet item", bullet_line.text)
+      t.eq("AdeMdBullet", bullet_line.segments[1].group)
     end)
 
     t.it("keeps conceal segments inside thoughts", function()

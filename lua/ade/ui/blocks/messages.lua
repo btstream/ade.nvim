@@ -8,20 +8,16 @@ local M = {}
 local one_line = text_layout.one_line
 local render_text = text_layout.render_text
 local indent_lines = text_layout.indent_lines
+local wrap_rendered_lines = text_layout.wrap_rendered_lines
 
 -- Markdown body lines are indented by this many cells under the message header.
 local BODY_INDENT = 2
-
----Heading groups produced by the Markdown scanner.
----
----A heading that opens an assistant turn names that turn, so it is restyled as
----`AdeAssistantTitle`; headings later in the body keep their level.
-local HEADING_GROUPS = {
-  AdeH1 = true,
-  AdeH2 = true,
-  AdeH3 = true,
-  AdeH4 = true,
-}
+local USER_BAR = "▎"
+local USER_PREFIX = USER_BAR .. " "
+local USER_PREFIX_LEN = #USER_PREFIX
+local THOUGHT_RAIL = "│"
+local THOUGHT_PREFIX = THOUGHT_RAIL .. " "
+local THOUGHT_PREFIX_LEN = #THOUGHT_PREFIX
 
 function M.render_user(block, ctx)
   local ic = ctx.icons
@@ -44,31 +40,61 @@ function M.render_user(block, ctx)
       end
     end
   end
-  -- The glyph and the name are separate regions: the icon marks who is
-  -- speaking, the label names the turn, so they can be coloured apart.
   local label = "You"
-  local header = ic.user .. " " .. label
-  if #chips > 0 then
-    header = header .. "  " .. table.concat(chips, " ")
-  end
+  local header = USER_PREFIX .. ic.user .. " " .. label
+  local icon_start = USER_PREFIX_LEN
+  local icon_end = icon_start + #ic.user
+  local label_start = icon_end + 1
+  local label_end = label_start + #label
   local segments = {
-    { s = 0, e = #ic.user, group = "AdeUserIcon" },
-    { s = #ic.user + 1, e = #ic.user + 1 + #label, group = "AdeUserTitle" },
+    { s = 0, e = #USER_BAR, group = "AdeUserBar" },
+    { s = icon_start, e = icon_end, group = "AdeUserIcon" },
+    { s = label_start, e = label_end, group = "AdeUserTitle" },
   }
   if #chips > 0 then
-    -- Attachment chips keep the plain user colour rather than the title colour.
-    segments[#segments + 1] = { s = #ic.user + 1 + #label, e = -1, group = "AdeUser" }
+    local offset = #header
+    for idx, chip in ipairs(chips) do
+      local gap = idx == 1 and "  " or " "
+      header = header .. gap .. chip
+      local chip_start = offset + #gap
+      local chip_end = chip_start + #chip
+      segments[#segments + 1] = { s = chip_start, e = chip_end, group = "AdeUserChip" }
+      offset = chip_end
+    end
   end
   if collapsed_summary then
+    local sep_start = #header + 2
     header = header .. "  " .. ic.chevron_right
+    segments[#segments + 1] = { s = sep_start, e = -1, group = "AdeWorkSummaryChevron" }
   end
   local out = {
-    { text = header, segments = segments },
+    { text = header, segments = segments, bg = "AdeUserBg" },
   }
   block._md_user = block._md_user or {}
-  local body = indent_lines(render_text(text, "AdeUser", ctx.width, block._md_user), "  ")
+  local body_width = math.max(20, (ctx.width or 80) - BODY_INDENT - 1)
+  local body = wrap_rendered_lines(
+    render_text(text, "AdeUserBody", body_width, block._md_user),
+    body_width,
+    { preserve_indent = true }
+  )
   for _, line in ipairs(body) do
-    out[#out + 1] = line
+    local line_segs = { { s = 0, e = #USER_BAR, group = "AdeUserBar" } }
+    for _, seg in ipairs(line.segments or {}) do
+      line_segs[#line_segs + 1] = {
+        s = (seg.s or 0) + USER_PREFIX_LEN,
+        e = (seg.e ~= nil and seg.e >= 0) and (seg.e + USER_PREFIX_LEN) or seg.e,
+        group = seg.group,
+        conceal = seg.conceal,
+      }
+    end
+    out[#out + 1] = {
+      text = USER_PREFIX .. (line.text or ""),
+      segments = line_segs,
+      bg = line.bg or "AdeUserBg",
+      bg_col = line.bg and USER_PREFIX_LEN or nil,
+      source = line.source,
+      decorations = decoration.shift(line.decorations, USER_PREFIX_LEN),
+    }
   end
   out[#out + 1] = { text = "", segments = nil }
   return out
@@ -112,63 +138,48 @@ function M.render_assistant(block, ctx)
   local ic = ctx.icons
   local prefix = block.child and (ic.child .. " ") or ""
   local speaker = (ctx.show_speakers or block.show_speaker == true) and block.agent_name or nil
-  local head
-  local head_group_icon
+  local header_text
+  local header_segments = {}
   if speaker then
     local icons_mod = require("ade.ui.icons")
     local icon = icons_mod.chat_agent_icon(ic, ctx.icon_overrides, speaker, speaker)
     local model = type(block.model_name) == "string" and require("ade.ui.presenter").short_model_name(block.model_name)
       or nil
-    local speaker_label = (icon ~= "" and (icon .. " ") or "") .. one_line(speaker)
-    if model and model ~= "" then
-      speaker_label = speaker_label .. " (" .. one_line(model) .. ")"
+    local name = one_line(speaker)
+    local icon_part = icon ~= "" and (icon .. " ") or ""
+    header_text = prefix .. icon_part .. name
+    if icon_part ~= "" then
+      header_segments[#header_segments + 1] = { s = 0, e = #prefix + #icon, group = "AdeAssistantIcon" }
+    elseif #prefix > 0 then
+      header_segments[#header_segments + 1] = { s = 0, e = #prefix, group = "AdeAssistantIcon" }
     end
-    head = prefix .. speaker_label .. " "
-    head_group_icon = speaker_label
+    local name_start = #prefix + #icon_part
+    header_segments[#header_segments + 1] = { s = name_start, e = name_start + #name, group = "AdeAssistantTitle" }
+    if model and model ~= "" then
+      local meta_text = " (" .. one_line(model) .. ")"
+      local meta_start = #header_text
+      header_text = header_text .. meta_text
+      header_segments[#header_segments + 1] = { s = meta_start, e = -1, group = "AdeWorkSummaryMuted" }
+    end
   else
-    head = prefix .. ic.assistant .. " "
-    head_group_icon = ic.assistant
+    local label = "Assistant"
+    header_text = prefix .. ic.assistant .. " " .. label
+    header_segments[#header_segments + 1] = { s = 0, e = #prefix + #ic.assistant, group = "AdeAssistantIcon" }
+    header_segments[#header_segments + 1] = { s = #prefix + #ic.assistant + 1, e = -1, group = "AdeAssistantTitle" }
   end
+
   block._md_agent = block._md_agent or {}
-  -- Body lines are indented by two cells, so a table has to fit in what remains.
-  -- One extra cell is left spare so a full-width table does not sit against the
-  -- window edge.
-  local body_width = math.max(20, ctx.width - BODY_INDENT - 1)
+  -- Every body row starts with two leading spaces so Neovim's `breakindent`
+  -- keeps wrapped continuations aligned across all paragraphs (including the
+  -- first), tables, quotes and code blocks.
+  local body_width = math.max(20, (ctx.width or 80) - BODY_INDENT - 1)
   local body = render_text(block.text or "", "AdeAssistant", body_width, block._md_agent)
 
-  -- A table cannot share a line with the header glyph: the icon would shift only
-  -- the first row and break the columns. In that case the glyph gets its own
-  -- line and the table starts below it.
-  local starts_with_table = body[1] and body[1].table
-  local out = {}
-  if starts_with_table then
-    out[1] = {
-      text = prefix .. head_group_icon,
-      segments = { { s = 0, e = -1, group = "AdeAssistantIcon" } },
-    }
-    for _, line in ipairs(indent_lines(body, string.rep(" ", BODY_INDENT))) do
-      out[#out + 1] = line
-    end
-  else
-    out = indent_lines(body, string.rep(" ", BODY_INDENT), head)
-    -- The header glyph belongs to the assistant highlight on the first line.
-    if #out > 0 then
-      out[1].segments =
-        vim.list_extend({ { s = 0, e = #prefix + #head_group_icon, group = "AdeAssistantIcon" } }, out[1].segments)
-      -- When the turn opens with a heading, that line names it: style it as the
-      -- block title instead of a generic heading, so it can be themed apart
-      -- from headings in the body.
-      for _, seg in ipairs(out[1].segments) do
-        if seg.group and HEADING_GROUPS[seg.group] then
-          seg.group = "AdeAssistantTitle"
-        end
-      end
-    else
-      out[1] = {
-        text = prefix .. head_group_icon,
-        segments = { { s = 0, e = -1, group = "AdeAssistantIcon" } },
-      }
-    end
+  local out = {
+    { text = header_text, segments = header_segments },
+  }
+  for _, line in ipairs(indent_lines(body, string.rep(" ", BODY_INDENT))) do
+    out[#out + 1] = line
   end
   out[#out + 1] = { text = "", segments = nil }
   return out
@@ -192,16 +203,14 @@ function M.render_thought(block, ctx)
   end
   local label = streaming and "Thinking" or "Thought"
   local caret = expanded and ic.chevron_down or ic.chevron_right
-  -- The header is always drawn when thoughts are enabled: without it there is
-  -- nothing for the user to expand.
-  --
-  -- Only the icon and the label are highlighted; the disclosure caret keeps its
-  -- own colour, so the header does not read as a solid block of search colour.
+  local caret_group = expanded and "AdeWorkSummaryChevronExpanded" or "AdeWorkSummaryChevron"
+  -- Only the icon and the label take `AdeThought`; the disclosure caret shares
+  -- the Work Summary chevron scale so every collapsible row reads as one UI.
   local icon_start = #caret + 1
   local header = {
     text = caret .. " " .. ic.thought .. " " .. label,
     segments = {
-      { s = 0, e = #caret, group = "AdeSeparator" },
+      { s = 0, e = #caret, group = caret_group },
       { s = icon_start, e = -1, group = "AdeThought" },
     },
   }
@@ -210,30 +219,35 @@ function M.render_thought(block, ctx)
   end
 
   block._md_thought = block._md_thought or {}
-  -- Expanded reasoning sits on the same surface as an expanded tool card, so the
-  -- two read as the same kind of content. The body sets no highlight group of
-  -- its own; it inherits the card background.
-  local body = render_text(block.text or "", nil, ctx.width - 2, block._md_thought)
+  -- Expanded reasoning renders as a lightweight italic stream along a quiet
+  -- vertical rail (no solid card box), hard-wrapped to the window budget so
+  -- soft-wrapping can never break the `│ ` rail.
+  local body_width = math.max(20, (ctx.width or 80) - BODY_INDENT)
+  local body = wrap_rendered_lines(
+    render_text(block.text or "", "AdeThoughtBody", body_width, block._md_thought),
+    body_width,
+    { preserve_indent = true }
+  )
   local out = { header }
-  out[#out + 1] = { text = "  ", segments = nil, bg = "AdeCardBg" }
   for _, line in ipairs(body) do
+    local segments = { { s = 0, e = #THOUGHT_RAIL, group = "AdeWorkSummaryRail" } }
+    for _, seg in ipairs(line.segments or {}) do
+      segments[#segments + 1] = {
+        s = (seg.s or 0) + THOUGHT_PREFIX_LEN,
+        e = (seg.e ~= nil and seg.e >= 0) and (seg.e + THOUGHT_PREFIX_LEN) or seg.e,
+        group = seg.group,
+        conceal = seg.conceal,
+      }
+    end
     out[#out + 1] = {
-      text = "  " .. line.text,
-      segments = vim.tbl_map(function(seg)
-        return {
-          s = seg.s + 2,
-          e = seg.e >= 0 and seg.e + 2 or seg.e,
-          group = seg.group,
-          -- Conceal must survive the indent shift or markup markers reappear.
-          conceal = seg.conceal,
-        }
-      end, line.segments or {}),
-      bg = "AdeCardBg",
+      text = THOUGHT_PREFIX .. (line.text or ""),
+      segments = segments,
+      bg = line.bg,
+      bg_col = line.bg and THOUGHT_PREFIX_LEN or nil,
       source = line.source,
-      decorations = decoration.shift(line.decorations, 2),
+      decorations = decoration.shift(line.decorations, THOUGHT_PREFIX_LEN),
     }
   end
-  out[#out + 1] = { text = "  ", segments = nil, bg = "AdeCardBg" }
   out[#out + 1] = { text = "", segments = nil }
   return out
 end

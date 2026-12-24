@@ -3,6 +3,9 @@
 -- No buffers, windows or session mutation live here: transcript layout calls
 -- `analyze`, `summarize` and `render_header` for both full and incremental
 -- renders, and the resulting rows and metadata stay byte-identical between them.
+local decoration = require("ade.ui.decoration")
+local text_layout = require("ade.ui.text")
+
 local M = {}
 
 local MUTED = "AdeWorkSummaryMuted"
@@ -10,8 +13,13 @@ local COUNT = "AdeWorkSummaryCount"
 local SEP = "AdeWorkSummarySep"
 local CHEVRON = "AdeWorkSummaryChevron"
 local CHEVRON_EXPANDED = "AdeWorkSummaryChevronExpanded"
+local RAIL = "AdeWorkSummaryRail"
 local FAILED = "AdeWorkSummaryError"
 local SEPARATOR = " · "
+local RAIL_GLYPH = "│"
+local RAIL_PREFIX = RAIL_GLYPH .. " "
+
+M.RAIL_WIDTH = 2
 
 local OLD_TEXT_KEYS = { "oldString", "old_string", "oldText", "old_text", "before" }
 local NEW_TEXT_KEYS = { "newString", "new_string", "newText", "new_text", "content", "after" }
@@ -385,7 +393,7 @@ function M.render_header(summary, ctx, expanded, cfg)
   local chevron = nil
   if expanded then
     chevron = ic.chevron_down or "▾"
-  elseif resolved.show_chevron == true then
+  elseif resolved.show_chevron ~= false then
     chevron = ic.chevron_right or "▸"
   end
   local parts, segments, used, byte_offset = {}, {}, 0, 0
@@ -414,7 +422,6 @@ function M.render_header(summary, ctx, expanded, cfg)
       segments[#segments + 1] = { s = start, e = byte_offset, group = group }
     end
   end
-  push("  ")
   if chevron and chevron ~= "" then
     push(chevron, expanded and CHEVRON_EXPANDED or CHEVRON)
     push(" ")
@@ -430,6 +437,92 @@ function M.render_header(summary, ctx, expanded, cfg)
     return { header }
   end
   return { header, { text = "", segments = nil } }
+end
+
+---Whether a rendered line is a blank inter-block spacer.
+---@param line table|nil
+---@return boolean
+local function is_blank_spacer(line)
+  if type(line) ~= "table" then
+    return true
+  end
+  if line.bg ~= nil then
+    return false
+  end
+  if type(line.text) == "string" and line.text ~= "" then
+    return false
+  end
+  return line.segments == nil or #line.segments == 0
+end
+
+---Count non-spacer visible lines for a rendered child block.
+---@param lines AdeRenderedLine[]|nil
+---@return integer
+function M.visible_child_line_count(lines)
+  local count = type(lines) == "table" and #lines or 0
+  while count > 0 and is_blank_spacer(lines[count]) do
+    count = count - 1
+  end
+  return count
+end
+
+---Wrap one expanded WorkRun child block under the vertical timeline rail.
+---
+---Drops trailing inter-block blank spacers so collapsed children stack
+---compactly, hard-wraps prose lines to `opts.width` so Neovim soft-wrapping
+---never breaks the `"│ "` rail or bleeds `AdeCardBg` into col 0, shifts
+---segments and lazy syntax decorations past `"│ "`, and insets card/diff
+---backgrounds (`bg_col`) so the rail gutter stays clean.
+---@param lines AdeRenderedLine[]|nil
+---@param opts { is_last?: boolean, width?: integer }|nil
+---@return AdeRenderedLine[]
+function M.wrap_child_lines(lines, opts)
+  opts = type(opts) == "table" and opts or {}
+  local count = M.visible_child_line_count(lines)
+  if count == 0 then
+    return {}
+  end
+  local max_width = tonumber(opts.width)
+  local shift = #RAIL_PREFIX
+  local rail_end = #RAIL_GLYPH
+  local has_card = false
+  local out = {}
+  for index = 1, count do
+    local source_line = lines[index]
+    local pieces = (max_width and max_width >= 8)
+        and text_layout.wrap_rendered_line(source_line, max_width, { preserve_indent = true })
+      or { source_line }
+    for _, line in ipairs(pieces) do
+      if line.bg ~= nil then
+        has_card = true
+      end
+      local segments = { { s = 0, e = rail_end, group = RAIL } }
+      for _, seg in ipairs(line.segments or {}) do
+        segments[#segments + 1] = {
+          s = (seg.s or 0) + shift,
+          e = (seg.e ~= nil and seg.e >= 0) and (seg.e + shift) or seg.e,
+          group = seg.group,
+          conceal = seg.conceal,
+        }
+      end
+      out[#out + 1] = {
+        text = RAIL_PREFIX .. (line.text or ""),
+        segments = segments,
+        bg = line.bg,
+        bg_col = line.bg and shift or nil,
+        location = line.location,
+        source = line.source,
+        decorations = decoration.shift(line.decorations, shift),
+      }
+    end
+  end
+  if has_card and not opts.is_last then
+    out[#out + 1] = {
+      text = RAIL_GLYPH,
+      segments = { { s = 0, e = rail_end, group = RAIL } },
+    }
+  end
+  return out
 end
 
 ---Identify collapsible/expandable WorkRuns in `blocks`.
@@ -515,7 +608,11 @@ function M.analyze(blocks, opts)
           has_thought = true
         end
       end
-      if eligible and safe then
+      -- A lone thought already collapses to a single disclosure row on its own;
+      -- wrapping it in an outer Work Summary would create a duplicate "Thought"
+      -- header and force two `<CR>` presses to read the reasoning.
+      local lone_thought = i == j and blocks[i].kind == "thought"
+      if eligible and safe and not lone_thought then
         local first = blocks[i]
         local id = M.group_id(first)
         local expanded = expanded_groups[id] == true

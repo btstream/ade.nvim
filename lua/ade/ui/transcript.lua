@@ -247,18 +247,30 @@ function M.full(session, view, opts)
     meta[#lines + 1] = { kind = "notice", segments = { { s = 0, e = -1, group = "AdeMuted" } } }
   end
 
-  local function render_cached(block)
+  local child_ctx = vim.tbl_extend("force", {}, ctx, {
+    width = math.max(20, (ctx.width or 80) - work_summary.RAIL_WIDTH),
+  })
+
+  local function render_cached(block, render_ctx)
+    render_ctx = render_ctx or ctx
     session_state.block_text(block)
     local sig = block_signature(block)
     local entry = cache[block.id]
     if
       not entry
       or entry.block ~= block
+      or entry.width ~= render_ctx.width
       or (session.tracked and entry.revision ~= block._revision)
       or not signature_equal(entry.sig, sig)
     then
       local render_start = metrics.start(view)
-      entry = { block = block, sig = sig, revision = block._revision, lines = blocks.render_block(block, ctx) }
+      entry = {
+        block = block,
+        sig = sig,
+        revision = block._revision,
+        width = render_ctx.width,
+        lines = blocks.render_block(block, render_ctx),
+      }
       if render_start then
         metrics.record(view, "block_layout", render_start, metrics.describe(block))
       end
@@ -275,9 +287,9 @@ function M.full(session, view, opts)
     return entry
   end
 
-  local function append_entry(block, entry)
+  local function append_lines(block, rendered_lines)
     starts[block.id] = #lines + 1
-    for _, line in ipairs(entry.lines) do
+    for _, line in ipairs(rendered_lines) do
       lines[#lines + 1] = line.text or ""
       meta[#meta + 1] = {
         block_id = block.id,
@@ -286,10 +298,15 @@ function M.full(session, view, opts)
         location = line.location,
         segments = line.segments,
         bg = line.bg,
+        bg_col = line.bg_col,
         source = line.source,
         decorations = line.decorations,
       }
     end
+  end
+
+  local function append_entry(block, entry)
+    append_lines(block, entry.lines)
   end
 
   local index = first
@@ -313,19 +330,34 @@ function M.full(session, view, opts)
         meta[#meta + 1] = work_meta(group, expanded, line, line_index == 1)
       end
       if expanded then
+        local child_entries = {}
+        local last_visible = nil
         for idx = group.start_idx, group.end_idx do
           local block = session.blocks[idx]
           seen[block.id] = true
+          local entry = render_cached(block, child_ctx)
+          child_entries[idx] = entry
+          if work_summary.visible_child_line_count(entry.lines) > 0 then
+            last_visible = idx
+          end
+        end
+        for idx = group.start_idx, group.end_idx do
+          local block = session.blocks[idx]
           local row = #lines + 1
           if idx ~= group.start_idx then
             row_starts[idx] = row
           end
-          local entry = render_cached(block)
-          append_entry(block, entry)
+          local wrapped = work_summary.wrap_child_lines(child_entries[idx].lines, {
+            is_last = idx == last_visible,
+            width = child_ctx.width,
+          })
+          append_lines(block, wrapped)
           if opts.checkpoint and idx < last then
             opts.checkpoint()
           end
         end
+        lines[#lines + 1] = ""
+        meta[#meta + 1] = work_meta(group, expanded, { text = "" }, false)
       elseif opts.checkpoint and group.end_idx < last then
         opts.checkpoint()
       end
@@ -432,12 +464,22 @@ function M.dirty(session, view, first_block)
     removed[#removed + 1] = view.render_order[i]
   end
 
-  local function render_dirty_block(block)
+  local child_ctx = vim.tbl_extend("force", {}, ctx, {
+    width = math.max(20, (ctx.width or 80) - work_summary.RAIL_WIDTH),
+  })
+
+  local function render_dirty_block(block, render_ctx)
+    render_ctx = render_ctx or ctx
     local entry = view.cache[block.id]
-    if not entry or entry.block ~= block or entry.revision ~= block._revision then
+    if not entry or entry.block ~= block or entry.revision ~= block._revision or entry.width ~= render_ctx.width then
       local render_start = metrics.start(view)
       session_state.block_text(block)
-      entry = { block = block, revision = block._revision, lines = blocks.render_block(block, ctx) }
+      entry = {
+        block = block,
+        revision = block._revision,
+        width = render_ctx.width,
+        lines = blocks.render_block(block, render_ctx),
+      }
       if render_start then
         metrics.record(view, "block_layout", render_start, metrics.describe(block))
       end
@@ -446,9 +488,9 @@ function M.dirty(session, view, first_block)
     return entry
   end
 
-  local function append_entry(block, entry)
+  local function append_lines(block, rendered_lines)
     view.line_starts[block.id] = offset + #lines + 1
-    for _, line in ipairs(entry.lines) do
+    for _, line in ipairs(rendered_lines) do
       lines[#lines + 1] = (line.text or ""):gsub("[\r\n]", " ")
       meta[#meta + 1] = {
         block_id = block.id,
@@ -457,10 +499,15 @@ function M.dirty(session, view, first_block)
         location = line.location,
         segments = line.segments,
         bg = line.bg,
+        bg_col = line.bg_col,
         source = line.source,
         decorations = line.decorations,
       }
     end
+  end
+
+  local function append_entry(block, entry)
+    append_lines(block, entry.lines)
   end
 
   local index = first_block
@@ -485,16 +532,31 @@ function M.dirty(session, view, first_block)
         meta[#meta + 1] = work_meta(group, expanded, line, line_index == 1)
       end
       if expanded then
+        local child_entries = {}
+        local last_visible = nil
+        for idx = group.start_idx, group.end_idx do
+          local block = session.blocks[idx]
+          present[block.id] = true
+          local entry = render_dirty_block(block, child_ctx)
+          child_entries[idx] = entry
+          if work_summary.visible_child_line_count(entry.lines) > 0 then
+            last_visible = idx
+          end
+        end
         for idx = group.start_idx, group.end_idx do
           local block = session.blocks[idx]
           local row = offset + #lines + 1
           if idx ~= group.start_idx then
             view.row_starts[idx] = row
           end
-          present[block.id] = true
-          local entry = render_dirty_block(block)
-          append_entry(block, entry)
+          local wrapped = work_summary.wrap_child_lines(child_entries[idx].lines, {
+            is_last = idx == last_visible,
+            width = child_ctx.width,
+          })
+          append_lines(block, wrapped)
         end
+        lines[#lines + 1] = ""
+        meta[#meta + 1] = work_meta(group, expanded, { text = "" }, false)
       end
       index = group.end_idx + 1
     else

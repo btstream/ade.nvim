@@ -302,7 +302,7 @@ M.defaults = {
       trigger = "on_reply", -- "on_reply" | "on_turn_end"
       include_thoughts = true,
       include_plan = false,
-      show_chevron = false,
+      show_chevron = true,
     },
     follow_output = true,
     wrap = true,

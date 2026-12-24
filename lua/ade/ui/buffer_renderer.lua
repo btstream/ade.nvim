@@ -61,24 +61,35 @@ M.ns_bg = ns_bg
 ---backgrounds need repainting at all: streaming text inside a card changes
 ---lines but not the layout, so the common tick does no extmark work.
 ---@param meta table[]
----@return {s: integer, e: integer, group: string}[] runs, using 0-based rows
+---@return {s: integer, e: integer, group: string, col: integer}[] runs, using 0-based rows
 function M.background_runs(meta)
   local runs = {}
   local row = 0
   while row < #meta do
-    local bg = meta[row + 1] and meta[row + 1].bg
+    local entry = meta[row + 1]
+    local bg = entry and entry.bg
     if bg then
-      local stop = row
-      while
-        stop + 1 < #meta
-        and meta[stop + 2]
-        and meta[stop + 2].bg == bg
-        and meta[stop + 2].block_id == meta[row + 1].block_id
-      do
-        stop = stop + 1
+      local col = entry.bg_col or 0
+      if col > 0 then
+        -- Inset backgrounds (e.g. expanded cards inside a Work Summary rail)
+        -- need a per-row extmark so `col` applies to every row rather than only
+        -- the first row of a multi-line mark.
+        runs[#runs + 1] = { s = row, e = row + 1, group = bg, col = col }
+        row = row + 1
+      else
+        local stop = row
+        while
+          stop + 1 < #meta
+          and meta[stop + 2]
+          and meta[stop + 2].bg == bg
+          and (meta[stop + 2].bg_col or 0) == 0
+          and meta[stop + 2].block_id == entry.block_id
+        do
+          stop = stop + 1
+        end
+        runs[#runs + 1] = { s = row, e = stop + 1, group = bg }
+        row = stop + 1
       end
-      runs[#runs + 1] = { s = row, e = stop + 1, group = bg }
-      row = stop + 1
     else
       row = row + 1
     end
@@ -93,11 +104,11 @@ end
 ---would paint stale rows. Backgrounds are therefore always cleared and redrawn
 ---as a whole; callers avoid the work when the runs did not change.
 ---@param buf integer
----@param runs {s: integer, e: integer, group: string}[]
+---@param runs {s: integer, e: integer, group: string, col?: integer}[]
 function M.paint_backgrounds(buf, runs)
   vim.api.nvim_buf_clear_namespace(buf, ns_bg, 0, -1)
   for _, run in ipairs(runs) do
-    pcall(vim.api.nvim_buf_set_extmark, buf, ns_bg, run.s, 0, {
+    pcall(vim.api.nvim_buf_set_extmark, buf, ns_bg, run.s, run.col or 0, {
       end_row = run.e,
       end_col = 0,
       hl_group = run.group,
@@ -109,8 +120,8 @@ function M.paint_backgrounds(buf, runs)
   end
 end
 
----@param a {s: integer, e: integer, group: string}[]|nil
----@param b {s: integer, e: integer, group: string}[]
+---@param a {s: integer, e: integer, group: string, col?: integer}[]|nil
+---@param b {s: integer, e: integer, group: string, col?: integer}[]
 ---@return boolean
 function M.runs_equal(a, b)
   if not a or #a ~= #b then
@@ -118,7 +129,7 @@ function M.runs_equal(a, b)
   end
   for i = 1, #a do
     local x, y = a[i], b[i]
-    if x.s ~= y.s or x.e ~= y.e or x.group ~= y.group then
+    if x.s ~= y.s or x.e ~= y.e or x.group ~= y.group or (x.col or 0) ~= (y.col or 0) then
       return false
     end
   end
@@ -368,12 +379,17 @@ function M.write_suffix(buf, lines, meta, old_lines, old_meta, offset)
   -- Extmarks already move with edits. Reuse them when their actual post-edit
   -- geometry matches the new layout (e.g. prose streaming after a code fence).
   for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns_bg, { offset, 0 }, -1, { details = true })) do
-    actual[#actual + 1] = { s = mark[2] - offset, e = mark[4].end_row - offset, group = mark[4].hl_group }
+    actual[#actual + 1] = {
+      s = mark[2] - offset,
+      e = mark[4].end_row - offset,
+      group = mark[4].hl_group,
+      col = mark[3] > 0 and mark[3] or nil,
+    }
   end
   if not M.runs_equal(actual, runs) then
     vim.api.nvim_buf_clear_namespace(buf, ns_bg, offset, -1)
     for _, run in ipairs(runs) do
-      vim.api.nvim_buf_set_extmark(buf, ns_bg, offset + run.s, 0, {
+      vim.api.nvim_buf_set_extmark(buf, ns_bg, offset + run.s, run.col or 0, {
         end_row = offset + run.e,
         end_col = 0,
         hl_group = run.group,

@@ -31,7 +31,7 @@ return function(t)
       )
       t.falsy(joined:find("hash-one.png", 1, true))
       t.falsy(joined:find("hash-two.png", 1, true))
-      t.truthy(joined:find("[Image 2]前\n  中[Image 1]后", 1, true), joined)
+      t.truthy(joined:find("[Image 2]前\n▎ 中[Image 1]后", 1, true), joined)
       -- A streamed multimodal echo must not duplicate images or invalidate the
       -- byte offsets recorded for the complete local prompt.
       s:user_chunk("前", "echo")
@@ -53,9 +53,9 @@ return function(t)
       local s = state.new("s", "/tmp")
       s:append({ id = "a", kind = "agent", text = "first\nsecond\n- bullet" })
       local lines = blocks.render_block(s.blocks[1], ctx)
-      for _, line in ipairs(lines) do
-        if line.text ~= "" and not line.text:find("first", 1, true) then
-          t.match("^  ", line.text, "continuation line is not indented by two cells: " .. line.text)
+      for idx, line in ipairs(lines) do
+        if idx > 1 and line.text ~= "" then
+          t.match("^  ", line.text, "body line is not indented by two cells: " .. line.text)
         end
       end
     end)

@@ -107,18 +107,23 @@ return function(t)
       t.eq(nil, block.expanded, "show_thoughts should not mutate the block")
     end)
 
-    t.it("puts expanded reasoning on the same surface as a tool card", function()
-      local block = thought("visible reasoning")
+    t.it("renders expanded reasoning as a borderless italic rail stream with hard wrapping", function()
+      local block =
+        thought('The user says "在不在？" (Are you there?). Simple greeting. Respond in Chinese, concise.')
       block.expanded = true
-      local lines = blocks.render_block(block, ctx())
-      local bg_lines = 0
-      for _, line in ipairs(lines) do
-        if line.bg then
-          bg_lines = bg_lines + 1
-          t.eq("AdeCardBg", line.bg, "thoughts and tool cards must share a surface")
+      local lines = blocks.render_block(block, ctx({ width = 46 }))
+      local body_rows = 0
+      for idx = 2, #lines do
+        local line = lines[idx]
+        if line.text ~= "" then
+          body_rows = body_rows + 1
+          t.eq(nil, line.bg, "expanded thought prose must stay borderless without AdeCardBg")
+          t.match("^│ ", line.text, "expanded thought rows must carry the vertical rail")
+          t.eq("AdeWorkSummaryRail", line.segments[1].group)
+          t.truthy(vim.api.nvim_strwidth(line.text) <= 46, "thought row overflowed width: " .. line.text)
         end
       end
-      t.truthy(bg_lines >= 2, "expanded reasoning should have a padded surface")
+      t.truthy(body_rows >= 2, "long thought prose must hard-wrap into multiple rail rows")
     end)
 
     t.it("does not paint the collapsed header", function()
@@ -140,7 +145,7 @@ return function(t)
       local lines = blocks.render_block(thought("x"), ctx())
       local header = lines[1]
       local caret_end = #ic.chevron_right
-      t.eq("AdeSeparator", header.segments[1].group, "the caret must keep its own colour")
+      t.eq("AdeWorkSummaryChevron", header.segments[1].group, "the caret must use the disclosure chevron group")
       t.eq(0, header.segments[1].s)
       t.eq(caret_end, header.segments[1].e)
       t.eq("AdeThought", header.segments[2].group, "icon and label take the thought colour")

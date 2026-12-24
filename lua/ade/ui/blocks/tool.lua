@@ -335,7 +335,7 @@ function M.render_tool(block, ctx)
   local glyph_end = glyph_start + #glyph
   local tag_start = glyph_end + 1
   local segments = {
-    { s = 0, e = caret_end, group = "AdeSeparator" },
+    { s = 0, e = caret_end, group = block.expanded and "AdeWorkSummaryChevronExpanded" or "AdeWorkSummaryChevron" },
     { s = glyph_start, e = glyph_end, group = glyph_hl },
     -- Quiet by default: the header names the call, it is not the important part
     -- of the transcript. `AdeToolTitle` is a muted tone rather than a link to
@@ -483,10 +483,6 @@ function M.render_tool(block, ctx)
   -- listed when no diff was drawn.
   local locations = diffed and {} or (block.locations or {})
   if block.expanded and (#body_lines > 0 or #locations > 0) then
-    -- The card is padded so the background forms a solid block rather than
-    -- hugging the text. Width is the panel width minus nothing: `hl_eol` fills
-    -- the remaining cells, so the padding only needs to exist.
-    out[#out + 1] = { text = "  ", bg = "AdeCardBg", segments = {} }
     for _, line in ipairs(body_lines) do
       out[#out + 1] = {
         text = "  " .. line.text,
@@ -512,7 +508,6 @@ function M.render_tool(block, ctx)
         bg = "AdeCardBg",
       }
     end
-    out[#out + 1] = { text = "  ", bg = "AdeCardBg", segments = {} }
   elseif block.detail and block.detail ~= "" then
     -- Collapsed: one muted preview line, as before.
     local first = block.detail:match("([^\r\n]*)") or ""

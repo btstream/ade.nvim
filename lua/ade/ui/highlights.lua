@@ -53,6 +53,7 @@ M.groups = {
   -- Only a foreground: the background is inherited from `AdeToolbar` via the
   -- `%$...$` markup, so there is nothing to set here.
   AdeToolbarAccent = { fg = "fg" },
+  AdeToolbarMuted = { link = "AdeWorkSummaryMuted" },
   -- Modes are badges with a distinct foreground on a dark background.
   AdeToolbarModeDefault = { link = "AdeToolbarModeClaudeDefault" },
   AdeToolbarModePlan = { bg = "None", fg = "#ffcb6b" },
@@ -73,6 +74,9 @@ M.groups = {
   AdeToolbarCancelling = { link = "DiagnosticError" },
 
   AdeUser = { link = "Function" },
+  AdeUserBg = { link = "CursorLine" },
+  AdeUserBar = { link = "AdeUserIcon" },
+  AdeUserBody = { link = "AdeNormal" },
   AdeUserChip = { link = "Visual" },
   AdeInputImage = { fg = "#292929", bg = "#ffcc80", bold = true },
   AdeInputPaste = { link = "AdeInputImage" },
@@ -146,6 +150,7 @@ M.groups = {
   AdeAssistantTitle = { link = "Keyword" },
   -- Thoughts are quiet reasoning text; there is no standard capture for them.
   AdeThought = { link = "@markup.raw" },
+  AdeThoughtBody = { link = "AdeWorkSummaryMuted" },
   -- Tool headers label a call, they are not the content, so they stay quiet.
   AdeToolTitle = { link = "Comment" },
   AdeToolTag = { link = "Comment" },
@@ -182,13 +187,15 @@ M.groups = {
   AdeToolError = { link = "DiagnosticError" },
   AdeToolCancelled = { link = "Comment" },
   -- Work Summary (collapsible thought/tool runs inside a thread).
-  -- Muted/Count derive upright Comment fg in `define_derived` so themes with
-  -- italic comments do not produce slanted/upright oscillation on one line.
+  -- Muted/Count/Sep/Chevron/Rail derive contrast-guarded upright colours in
+  -- `derived_specs` so dim Comment/NonText themes stay legible without italic
+  -- oscillation on one line.
   AdeWorkSummaryMuted = { link = "AdeMuted" },
   AdeWorkSummaryCount = { link = "AdeWorkSummaryMuted" },
   AdeWorkSummarySep = { link = "AdeSeparator" },
   AdeWorkSummaryChevron = { link = "AdeSeparator" },
   AdeWorkSummaryChevronExpanded = { link = "DiagnosticInfo" },
+  AdeWorkSummaryRail = { link = "AdeWorkSummarySep" },
   AdeWorkSummaryError = { link = "AdeToolError" },
   -- Shared-thread transition & context handoff rows.
   AdeThreadSwitchIcon = { link = "DiagnosticInfo" },
@@ -214,6 +221,8 @@ M.groups = {
   AdeH3 = { link = "@markup.heading.3" },
   AdeH4 = { link = "@markup.heading.4" },
   AdeQuote = { link = "@markup.quote" },
+  AdeQuoteBar = { link = "AdeWorkSummaryRail" },
+  AdeMdBullet = { link = "AdeUserIcon" },
   AdeLink = { link = "@markup.link" },
 
   AdePlan = { link = "DiagnosticInfo" },
@@ -589,10 +598,77 @@ local function derived_specs()
     normal_bold = { bold = true }
   end
 
-  local surface_bg = hl_bg("NormalFloat") or hl_bg("Normal")
+  local chat_bg = hl_bg("Normal")
+  local surface_bg = hl_bg("NormalFloat") or chat_bg
   local normal_fg = hl_fg("Normal")
   local comment_fg = hl_fg("Comment")
+  local nontext_fg = hl_fg("NonText")
   local accent_fg = hl_fg("Title") or hl_fg("DiagnosticInfo") or hl_fg("Function")
+
+  -- Contrast-guarded transcript metadata (Work Summary rows, expanded timeline
+  -- rail, user callout surface, thought stream, markdown chrome, tool-call
+  -- headers, and toolbar secondary metadata) against `Normal`.
+  local work_muted = comment_upright
+  local work_count = comment_bold
+  local work_sep = nil
+  local work_chevron = nil
+  local work_rail = nil
+  local tool_tag = nil
+  local tool_title = nil
+  local user_bg_spec = nil
+  local user_bar_spec = nil
+  local user_body_spec = nil
+  local card_bg_spec = nil
+  local thought_header_spec = nil
+  local thought_body_spec = nil
+  local quote_spec = nil
+  local quote_bar_spec = nil
+  local bullet_spec = nil
+  local separator_spec = nil
+  local toolbar_muted_spec = nil
+  if chat_bg and normal_fg then
+    if comment_fg then
+      local muted_fg = lift_contrast(comment_fg, normal_fg, chat_bg, 4.6)
+      local count_fg = lift_contrast(comment_fg, normal_fg, chat_bg, 7.2)
+      local title_fg = lift_contrast(comment_fg, normal_fg, chat_bg, 6.5)
+      work_muted = { fg = muted_fg, italic = false }
+      work_count = { fg = count_fg, bold = true, italic = false }
+      tool_tag = { fg = muted_fg, italic = false }
+      tool_title = { fg = title_fg, italic = false }
+      toolbar_muted_spec = { fg = lift_contrast(comment_fg, normal_fg, chat_bg, 4.8), italic = false }
+      thought_body_spec = { fg = lift_contrast(comment_fg, normal_fg, chat_bg, 4.4), italic = true }
+      if accent_fg then
+        local thought_tint = mix_rgb(muted_fg, accent_fg, 0.22)
+        thought_header_spec = { fg = lift_contrast(thought_tint, normal_fg, chat_bg, 5.0), italic = false }
+      else
+        thought_header_spec = { fg = muted_fg, italic = false }
+      end
+      local quote_base = hl_fg("@markup.quote") or comment_fg
+      quote_spec = { fg = lift_contrast(quote_base, normal_fg, chat_bg, 5.2), italic = true }
+    end
+    local sep_base = nontext_fg or comment_fg
+    if sep_base then
+      work_sep = { fg = lift_contrast(sep_base, normal_fg, chat_bg, 2.6) }
+      work_rail = { fg = lift_contrast(sep_base, normal_fg, chat_bg, 2.2) }
+      quote_bar_spec = { fg = lift_contrast(sep_base, normal_fg, chat_bg, 2.8) }
+      separator_spec = { fg = lift_contrast(sep_base, normal_fg, chat_bg, 2.2) }
+    end
+    local chevron_base = comment_fg or nontext_fg
+    if chevron_base then
+      work_chevron = { fg = lift_contrast(chevron_base, normal_fg, chat_bg, 3.6) }
+    end
+    if accent_fg then
+      local user_bg_int = mix_rgb(chat_bg, accent_fg, 0.08)
+      user_bg_spec = { bg = user_bg_int }
+      user_bar_spec = { fg = accent_fg, bg = user_bg_int }
+      user_body_spec = { fg = normal_fg }
+      bullet_spec = { fg = accent_fg }
+    end
+    local soft_card = mix_rgb(chat_bg, normal_fg, 0.06)
+    if soft_card ~= chat_bg and soft_card ~= surface_bg then
+      card_bg_spec = { bg = soft_card }
+    end
+  end
 
   -- Contrast-guarded secondary (descriptions, metadata, footer, inactive pills)
   -- and tertiary (placeholders, disabled items, empty state) foregrounds.
@@ -672,9 +748,9 @@ local function derived_specs()
     key_spec = { fg = lift_contrast(accent_fg, normal_fg, surface_bg, 5.0) }
   end
 
-  return {
-    AdeWorkSummaryMuted = comment_upright,
-    AdeWorkSummaryCount = comment_bold,
+  local out = {
+    AdeWorkSummaryMuted = work_muted,
+    AdeWorkSummaryCount = work_count,
     AdeFloatTitle = float_title,
     AdeFloatPlaceholder = tertiary,
     AdeFloatQuery = title_bold,
@@ -696,6 +772,55 @@ local function derived_specs()
     AdeFloatKey = key_spec,
     AdeFloatFooter = secondary,
   }
+  if work_sep then
+    out.AdeWorkSummarySep = work_sep
+  end
+  if work_chevron then
+    out.AdeWorkSummaryChevron = work_chevron
+  end
+  if work_rail then
+    out.AdeWorkSummaryRail = work_rail
+  end
+  if tool_tag then
+    out.AdeToolTag = tool_tag
+  end
+  if tool_title then
+    out.AdeToolTitle = tool_title
+  end
+  if user_bg_spec then
+    out.AdeUserBg = user_bg_spec
+  end
+  if user_bar_spec then
+    out.AdeUserBar = user_bar_spec
+  end
+  if user_body_spec then
+    out.AdeUserBody = user_body_spec
+  end
+  if card_bg_spec then
+    out.AdeCardBg = card_bg_spec
+  end
+  if thought_header_spec then
+    out.AdeThought = thought_header_spec
+  end
+  if thought_body_spec then
+    out.AdeThoughtBody = thought_body_spec
+  end
+  if quote_spec then
+    out.AdeQuote = quote_spec
+  end
+  if quote_bar_spec then
+    out.AdeQuoteBar = quote_bar_spec
+  end
+  if bullet_spec then
+    out.AdeMdBullet = bullet_spec
+  end
+  if separator_spec then
+    out.AdeSeparator = separator_spec
+  end
+  if toolbar_muted_spec then
+    out.AdeToolbarMuted = toolbar_muted_spec
+  end
+  return out
 end
 
 ---Define every group. Safe to call again after a colorscheme change.

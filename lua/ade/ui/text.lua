@@ -23,6 +23,9 @@ local decoration = require("ade.ui.decoration")
 -- A small left gutter keeps the text off the surface's edge.
 local CODE_GUTTER = "  "
 local CODE_GUTTER_LEN = #CODE_GUTTER
+local QUOTE_BAR = "▎"
+local QUOTE_PREFIX = QUOTE_BAR .. " "
+local QUOTE_PREFIX_LEN = #QUOTE_PREFIX
 
 local cell_width = function(s)
   return vim.api.nvim_strwidth(s)
@@ -94,6 +97,207 @@ function M.truncate_width(s, max)
   return s:sub(1, starts[best + 1] - 1)
 end
 
+---Shift a segment list by `offset` bytes (0-based coordinates).
+---@param segments table[]|nil
+---@param offset integer
+---@return table[]
+local function shift_segments(segments, offset)
+  local out = {}
+  for _, seg in ipairs(segments or {}) do
+    out[#out + 1] = {
+      s = (seg.s or 0) + offset,
+      e = (seg.e ~= nil and seg.e >= 0) and (seg.e + offset) or seg.e,
+      group = seg.group,
+      conceal = seg.conceal,
+      syntax = seg.syntax,
+    }
+  end
+  return out
+end
+
+---Slice `segments` (0-based) to the 1-based inclusive byte slice `[cs, ce]` and
+---shift surviving pieces by `prefix_bytes`.
+---@param segments table[]|nil
+---@param text_len integer
+---@param cs integer 1-based start byte
+---@param ce integer 1-based inclusive end byte
+---@param prefix_bytes integer
+---@return table[]
+local function slice_segments(segments, text_len, cs, ce, prefix_bytes)
+  local out = {}
+  local lo = cs - 1
+  local hi = ce
+  for _, seg in ipairs(segments or {}) do
+    local ss = seg.s or 0
+    local se = (seg.e ~= nil and seg.e >= 0) and seg.e or text_len
+    local os = math.max(ss, lo)
+    local oe = math.min(se, hi)
+    if oe > os then
+      out[#out + 1] = {
+        s = (os - lo) + prefix_bytes,
+        e = (oe - lo) + prefix_bytes,
+        group = seg.group,
+        conceal = seg.conceal,
+        syntax = seg.syntax,
+      }
+    end
+  end
+  return out
+end
+
+---Build a byte lookup table for concealed bytes (1-based) so display width
+---calculations match what Neovim draws with `conceallevel = 2`.
+---@param segments table[]|nil
+---@param text_len integer
+---@return table<integer, boolean>
+local function concealed_map(segments, text_len)
+  local hidden = {}
+  for _, seg in ipairs(segments or {}) do
+    if seg.conceal then
+      local s = math.max(1, (seg.s or 0) + 1)
+      local e = math.min(text_len, (seg.e ~= nil and seg.e >= 0) and seg.e or text_len)
+      for i = s, e do
+        hidden[i] = true
+      end
+    end
+  end
+  return hidden
+end
+
+---Wrap one rendered prose line to `max_width` visible display cells, preserving
+---inline highlight segments and conceal ranges across wrapped chunks.
+---
+---Tables and lines carrying deferred syntax decorations are returned untouched
+---so column geometry and treesitter row projections remain intact.
+---@param line AdeRenderedLine
+---@param max_width integer
+---@param opts { preserve_indent?: boolean, cont_prefix?: string, cont_segments?: table[] }|nil
+---@return AdeRenderedLine[]
+function M.wrap_rendered_line(line, max_width, opts)
+  opts = type(opts) == "table" and opts or {}
+  local text = type(line.text) == "string" and line.text or ""
+  if max_width < 4 or text == "" or line.table or line.decorations then
+    return { line }
+  end
+  local text_len = #text
+  local hidden = concealed_map(line.segments, text_len)
+  local starts = char_starts(text)
+  local total_chars = #starts - 1
+
+  -- Fast path: measure visible width first; skip allocation when it fits.
+  local total_w = 0
+  for idx = 1, total_chars do
+    local b1 = starts[idx]
+    if not hidden[b1] then
+      total_w = total_w + cell_width(text:sub(b1, starts[idx + 1] - 1))
+    end
+  end
+  if total_w <= max_width then
+    return { line }
+  end
+
+  local cont_prefix = opts.cont_prefix
+  local cont_segments = opts.cont_segments
+  if cont_prefix == nil and opts.preserve_indent then
+    cont_prefix = text:match("^ +") or ""
+  end
+  cont_prefix = cont_prefix or ""
+  local cont_prefix_w = cell_width(cont_prefix)
+  if cont_prefix_w >= max_width - 2 then
+    cont_prefix = ""
+    cont_prefix_w = 0
+    cont_segments = nil
+  end
+
+  local out = {}
+  local char_idx = 1
+  local first_chunk = true
+  while char_idx <= total_chars do
+    local prefix = first_chunk and "" or cont_prefix
+    local prefix_w = first_chunk and 0 or cont_prefix_w
+    local limit = math.max(1, max_width - prefix_w)
+    local chunk_start_char = char_idx
+    local used = 0
+    local break_char = nil
+    local break_is_space = false
+    local i = char_idx
+    while i <= total_chars do
+      local b1 = starts[i]
+      local b2 = starts[i + 1] - 1
+      local ch = text:sub(b1, b2)
+      local w = hidden[b1] and 0 or cell_width(ch)
+      if used + w > limit and i > chunk_start_char then
+        break
+      end
+      used = used + w
+      if ch == " " or ch == "\t" then
+        break_char = i
+        break_is_space = true
+      elseif w >= 2 or ch == "-" or ch == "/" then
+        break_char = i
+        break_is_space = false
+      end
+      i = i + 1
+    end
+
+    local end_char
+    local next_char
+    if i > total_chars then
+      end_char = total_chars
+      next_char = total_chars + 1
+    elseif break_char and break_char >= chunk_start_char then
+      if break_is_space and break_char > chunk_start_char then
+        end_char = break_char - 1
+        next_char = break_char + 1
+      else
+        end_char = break_char
+        next_char = break_char + 1
+      end
+    else
+      end_char = math.max(chunk_start_char, i - 1)
+      next_char = end_char + 1
+    end
+
+    local cs = starts[chunk_start_char]
+    local ce = starts[end_char + 1] - 1
+    local segs = {}
+    if not first_chunk and cont_segments then
+      for _, seg in ipairs(cont_segments) do
+        segs[#segs + 1] = { s = seg.s, e = seg.e, group = seg.group, conceal = seg.conceal }
+      end
+    end
+    for _, seg in ipairs(slice_segments(line.segments, text_len, cs, ce, #prefix)) do
+      segs[#segs + 1] = seg
+    end
+    out[#out + 1] = {
+      text = prefix .. text:sub(cs, ce),
+      segments = #segs > 0 and segs or nil,
+      bg = line.bg,
+      bg_col = line.bg_col,
+      location = line.location,
+      source = line.source,
+    }
+    first_chunk = false
+    char_idx = next_char
+  end
+
+  return out
+end
+
+---Wrap a list of rendered lines to `max_width` display cells.
+---@param lines AdeRenderedLine[]
+---@param max_width integer
+---@param opts { preserve_indent?: boolean, cont_prefix?: string, cont_segments?: table[] }|nil
+---@return AdeRenderedLine[]
+function M.wrap_rendered_lines(lines, max_width, opts)
+  local out = {}
+  for _, line in ipairs(lines or {}) do
+    for _, wrapped in ipairs(M.wrap_rendered_line(line, max_width, opts)) do
+      out[#out + 1] = wrapped
+    end
+  end
+  return out
+end
 ---Pad `text` with spaces to `width` display cells.
 ---Padding is real text because an extmark cannot colour past the end of a line.
 ---@param text string
@@ -129,9 +333,9 @@ local function render_line(raw, base_hl, state)
     state.fence_lang = fence
     state.fence_code = {}
     return {
-      -- The language label sits on the block's top row and acts as padding.
-      text = fence ~= "" and fence or "",
-      segments = { { s = 0, e = -1, group = "AdeCodeLang" } },
+      -- The language label sits on the block's top row aligned with the code gutter.
+      text = fence ~= "" and (CODE_GUTTER .. fence) or "",
+      segments = fence ~= "" and { { s = CODE_GUTTER_LEN, e = -1, group = "AdeCodeLang" } } or nil,
       bg = "AdeCodeBlockBg",
       code_open = true,
     }
@@ -154,10 +358,39 @@ local function render_line(raw, base_hl, state)
     -- Levels 1..4 get their own group; deeper headings reuse the last one.
     base = "AdeH" .. math.min(#heading_level, 4)
   elseif line:match("^>%s?") then
-    line = line:gsub("^>%s?", "")
-    base = "AdeQuote"
-  elseif line:match("^[%-%*]%s+") or line:match("^%d+[%.%)]%s+") then
-    line = line:gsub("^([%-%*])%s+", "• "):gsub("^(%d+[%.%)])%s+", "%1 ")
+    local body = line:gsub("^>%s?", "")
+    local inner = Markdown.parse_inline(body, "AdeQuote")
+    local segs = { { s = 0, e = #QUOTE_BAR, group = "AdeQuoteBar" } }
+    for _, seg in ipairs(shift_segments(inner, QUOTE_PREFIX_LEN)) do
+      segs[#segs + 1] = seg
+    end
+    return {
+      text = QUOTE_PREFIX .. body,
+      segments = segs,
+      quote = true,
+    }
+  else
+    local indent, bullet_rest = line:match("^(%s*)[%-%*]%s+(.*)")
+    if indent then
+      local marker = "•"
+      local prefix = indent .. marker .. " "
+      local inner = Markdown.parse_inline(bullet_rest, base)
+      local segs = { { s = #indent, e = #indent + #marker, group = "AdeMdBullet" } }
+      for _, seg in ipairs(shift_segments(inner, #prefix)) do
+        segs[#segs + 1] = seg
+      end
+      return { text = prefix .. bullet_rest, segments = segs }
+    end
+    local num_indent, num_marker, num_rest = line:match("^(%s*)(%d+[%.%)])%s+(.*)")
+    if num_indent then
+      local prefix = num_indent .. num_marker .. " "
+      local inner = Markdown.parse_inline(num_rest, base)
+      local segs = { { s = #num_indent, e = #num_indent + #num_marker, group = "AdeMdBullet" } }
+      for _, seg in ipairs(shift_segments(inner, #prefix)) do
+        segs[#segs + 1] = seg
+      end
+      return { text = prefix .. num_rest, segments = segs }
+    end
   end
   -- Inline markup. The text keeps its delimiters; they are concealed later, so
   -- the byte offsets stay identical to `line`.
@@ -354,7 +587,20 @@ function M.render_text(text, base_hl, width, cache)
         mark.fence_start = nil
       elseif line then
         line.source = raw_start
-        lines[#lines + 1] = line
+        if line.quote and width and width >= 8 then
+          line.quote = nil
+          for _, wrapped in
+            ipairs(M.wrap_rendered_line(line, width, {
+              cont_prefix = QUOTE_PREFIX,
+              cont_segments = { { s = 0, e = #QUOTE_BAR, group = "AdeQuoteBar" } },
+            }))
+          do
+            lines[#lines + 1] = wrapped
+          end
+        else
+          line.quote = nil
+          lines[#lines + 1] = line
+        end
         if line.code_open then
           -- The fence marker itself is the last pushed line; code starts after it.
           mark.fence_start = #lines + 1
@@ -408,7 +654,20 @@ function M.render_text(text, base_hl, width, cache)
         mark.fence_start = nil
       elseif line then
         line.source = search
-        lines[#lines + 1] = line
+        if line.quote and width and width >= 8 then
+          line.quote = nil
+          for _, wrapped in
+            ipairs(M.wrap_rendered_line(line, width, {
+              cont_prefix = QUOTE_PREFIX,
+              cont_segments = { { s = 0, e = #QUOTE_BAR, group = "AdeQuoteBar" } },
+            }))
+          do
+            lines[#lines + 1] = wrapped
+          end
+        else
+          line.quote = nil
+          lines[#lines + 1] = line
+        end
         if line.code_open then
           mark.fence_start = #lines + 1
         end
@@ -448,8 +707,8 @@ function M.indent_lines(lines, prefix, first_prefix)
     out[#out + 1] = {
       text = head .. line.text,
       segments = segs,
-      -- Background is line-wide, so it survives indentation unchanged.
       bg = line.bg,
+      bg_col = line.bg_col or (line.bg == "AdeCodeBlockBg" and #head or nil),
       location = line.location,
       table = line.table,
       source = line.source,

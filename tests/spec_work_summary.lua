@@ -138,22 +138,33 @@ return function(t)
 
       local cfg = config({ ui = { icons = false } })
       local ctx = { icons = icons.get(false), width = 80 }
+      local right = icons.get(false).chevron_right
+      local down = icons.get(false).chevron_down
       local collapsed = work.render_header(summary, ctx, false, cfg.ui.work_summary)
-      t.eq("  Ran 7 commands · Read 1 file, 4 searches", collapsed[1].text)
+      t.eq(right .. " Ran 7 commands · Read 1 file, 4 searches", collapsed[1].text)
       t.eq("", collapsed[2].text)
-      t.falsy(collapsed[1].text:find("▸", 1, true))
-      t.falsy(collapsed[1].text:find(icons.get(false).chevron_right, 1, true))
+      local found_collapsed_chevron = false
       for _, segment in ipairs(collapsed[1].segments or {}) do
         local piece = collapsed[1].text:sub(segment.s + 1, segment.e)
         t.truthy(#piece > 0, "empty highlight segment")
-        local expected_group = segment_group(summary, piece)
-        t.truthy(expected_group, "unexpected segment piece: " .. piece)
-        t.eq(expected_group, segment.group)
+        if piece == right and segment.s == 0 then
+          t.eq("AdeWorkSummaryChevron", segment.group)
+          found_collapsed_chevron = true
+        else
+          local expected_group = segment_group(summary, piece)
+          t.truthy(expected_group, "unexpected segment piece: " .. piece)
+          t.eq(expected_group, segment.group)
+        end
       end
+      t.truthy(found_collapsed_chevron, "collapsed chevron must use AdeWorkSummaryChevron at col 0")
 
       local expanded = work.render_header(summary, ctx, true, cfg.ui.work_summary)
-      local down = icons.get(false).chevron_down
-      t.match("^  " .. vim.pesc(down) .. " Ran 7 commands", expanded[1].text)
+      t.eq(down .. " Ran 7 commands · Read 1 file, 4 searches", expanded[1].text)
+      t.eq(
+        collapsed[1].text:find("Ran 7 commands", 1, true),
+        expanded[1].text:find("Ran 7 commands", 1, true),
+        "summary text must stay horizontally aligned across collapse and expand"
+      )
       local found_chevron = false
       for _, segment in ipairs(expanded[1].segments or {}) do
         if expanded[1].text:sub(segment.s + 1, segment.e) == down then
@@ -162,17 +173,10 @@ return function(t)
       end
       t.truthy(found_chevron, "expanded chevron must use AdeWorkSummaryChevronExpanded")
 
-      local with_chevron = config({ ui = { icons = false, work_summary = { show_chevron = true } } })
-      local shown = work.render_header(summary, ctx, false, with_chevron.ui.work_summary)
-      local right = icons.get(false).chevron_right
-      t.match("^  " .. vim.pesc(right) .. " Ran 7 commands", shown[1].text)
-      local found_collapsed_chevron = false
-      for _, segment in ipairs(shown[1].segments or {}) do
-        if shown[1].text:sub(segment.s + 1, segment.e) == right then
-          found_collapsed_chevron = segment.group == "AdeWorkSummaryChevron"
-        end
-      end
-      t.truthy(found_collapsed_chevron, "collapsed chevron must use AdeWorkSummaryChevron")
+      local without_chevron = config({ ui = { icons = false, work_summary = { show_chevron = false } } })
+      local hidden = work.render_header(summary, ctx, false, without_chevron.ui.work_summary)
+      t.eq("Ran 7 commands · Read 1 file, 4 searches", hidden[1].text)
+      t.falsy(hidden[1].text:find(right, 1, true))
 
       local narrow = work.render_header(summary, { icons = icons.get(false), width = 12 }, false, cfg.ui.work_summary)
       for _, line in ipairs(narrow) do
@@ -356,7 +360,7 @@ return function(t)
       t.eq("w1", meta.block_id)
       t.eq(false, meta.expanded)
       local live_text = chat_text(chat)
-      t.truthy(live_text:find("  Ran 1 command", 1, true))
+      t.truthy(live_text:find(icons.get(false).chevron_right .. " Ran 1 command", 1, true))
       t.falsy(live_text:find("secret reasoning", 1, true), "collapsed work leaked thought text")
       t.falsy(live_text:find("cargo build", 1, true), "collapsed work leaked tool text")
       t.truthy(live_text:find("finished answer", 1, true))
@@ -393,8 +397,8 @@ return function(t)
       t.truthy(text:find("first reasoning", 1, true) == nil)
       t.truthy(text:find("first reply", 1, true))
       t.truthy(text:find("second reply", 1, true))
-      t.truthy(text:find("  Ran 1 command", 1, true))
-      t.truthy(text:find("  Read 1 file", 1, true))
+      t.truthy(text:find(icons.get(false).chevron_right .. " Ran 1 command", 1, true))
+      t.truthy(text:find(icons.get(false).chevron_right .. " Read 1 file", 1, true))
     end)
 
     t.it("supports trigger = on_turn_end", function()
@@ -417,7 +421,7 @@ return function(t)
       local _, meta = find_meta(idle.meta, "work_summary")
       t.truthy(meta)
       t.eq(false, meta.expanded)
-      t.truthy(lines_text(idle):find("  Ran 1 command", 1, true))
+      t.truthy(lines_text(idle):find(icons.get(false).chevron_right .. " Ran 1 command", 1, true))
 
       -- Incremental Chat rendering notices the status transition without a
       -- block mutation (the on_turn_end trigger).
@@ -459,6 +463,7 @@ return function(t)
       -- A later user block proves the first run belongs to a finished turn.
       local earlier = work.analyze({
         thought("w1", "reasoning"),
+        tool("w1b", "execute"),
         agent("a1", "reply"),
         { id = "u2", kind = "user", text = "next turn" },
         tool("w2", "execute"),
@@ -467,6 +472,14 @@ return function(t)
       t.eq(1, #earlier)
       t.eq("work:w1", earlier[1].id)
       t.eq(false, earlier[1].expanded)
+
+      -- A lone thought already collapses to one disclosure row on its own and
+      -- must not be double-wrapped in an outer Work Summary.
+      local lone = work.analyze({
+        thought("t1", "only reasoning"),
+        agent("a1", "reply"),
+      }, { work_summary = cfg.ui.work_summary, status = "idle" })
+      t.eq(0, #lone)
 
       local s = State.new("s", "/proj")
       s:track_changes()
@@ -607,7 +620,7 @@ return function(t)
       t.truthy(plan_meta)
       t.eq("w1", plan_meta.block_id)
       local plan_text = lines_text(plan_layout)
-      t.truthy(plan_text:find("  Ran 1 command · Updated plan", 1, true))
+      t.truthy(plan_text:find(icons.get(false).chevron_right .. " Ran 1 command · Updated plan", 1, true))
       t.falsy(plan_text:find("step one", 1, true))
 
       local shown = State.new("t", "/proj")
@@ -702,7 +715,7 @@ return function(t)
       t.eq("work:w1", meta.group_id)
       t.eq(layout.meta[1].page, -1)
       local text = lines_text(layout)
-      t.truthy(text:find("  Ran 1 command", 1, true))
+      t.truthy(text:find(icons.get(false).chevron_right .. " Ran 1 command", 1, true))
       t.falsy(text:find("Run Command · build", 1, true))
     end)
 
@@ -763,7 +776,7 @@ return function(t)
       t.eq(false, meta.expanded)
       t.eq("work:w1", meta.group_id)
       local text = lines_text(layout)
-      t.truthy(text:find("  Ran 1 command · Read 1 file", 1, true))
+      t.truthy(text:find(icons.get(false).chevron_right .. " Ran 1 command · Read 1 file", 1, true))
       t.falsy(text:find("replayed reasoning", 1, true))
       t.falsy(text:find("echo", 1, true))
       t.truthy(text:find("replayed answer", 1, true))
@@ -810,7 +823,7 @@ return function(t)
       t.eq("work:w1", summary_meta.group_id)
       t.eq(false, summary_meta.expanded)
       local collapsed_lines = vim.api.nvim_buf_get_lines(chat.buf, 0, -1, false)
-      t.eq("  Ran 1 command", collapsed_lines[summary_row])
+      t.eq(ic.chevron_right .. " Ran 1 command", collapsed_lines[summary_row])
       t.eq("", collapsed_lines[summary_row + 1])
       t.falsy(chat_text(chat):find("cargo build", 1, true))
 
@@ -823,7 +836,13 @@ return function(t)
       t.truthy(expanded_row)
       t.eq(true, expanded_meta.expanded)
       local expanded_lines = vim.api.nvim_buf_get_lines(chat.buf, 0, -1, false)
-      t.eq("  " .. ic.chevron_down .. " Ran 1 command", expanded_lines[expanded_row])
+      t.eq(ic.chevron_down .. " Ran 1 command", expanded_lines[expanded_row])
+      -- Expanded children stack compactly under the vertical guide rail (`│ `),
+      -- followed by a single blank spacer before the assistant reply.
+      t.match("^│ ", expanded_lines[expanded_row + 1])
+      t.match("^│ ", expanded_lines[expanded_row + 2])
+      t.eq("AdeWorkSummaryRail", chat.meta[expanded_row + 1].segments[1].group)
+      t.eq("│", expanded_lines[expanded_row + 1]:sub(1, chat.meta[expanded_row + 1].segments[1].e))
       t.eq(expanded_row, vim.api.nvim_win_get_cursor(win)[1], "cursor moved off the summary header")
       t.eq(chat.line_starts["work:w1"], vim.api.nvim_win_get_cursor(win)[1])
       t.truthy(find_meta(chat.meta, "thought", function(entry)
@@ -849,6 +868,25 @@ return function(t)
       local _, still_expanded = find_meta(chat.meta, "work_summary")
       t.eq(true, still_expanded.expanded)
       t.eq(chat.line_starts.w2, vim.api.nvim_win_get_cursor(win)[1], "inner toggle must keep its own cursor")
+      -- Expanded inner card rows inset their background past `"│ "` so the
+      -- vertical rail gutter stays unshaded.
+      local renderer = require("ade.ui.buffer_renderer")
+      local bg_marks = vim.api.nvim_buf_get_extmarks(chat.buf, renderer.ns_bg, 0, -1, { details = true })
+      local card_marks = {}
+      for _, mark in ipairs(bg_marks) do
+        if mark[4].hl_group == "AdeCardBg" then
+          card_marks[#card_marks + 1] = mark
+          t.eq(#"│ ", mark[3], "inner tool card bg must start after the rail prefix")
+        end
+      end
+      t.truthy(#card_marks > 0, "expanded inner tool card must paint AdeCardBg")
+      -- Incremental render with expanded inner card must match a fresh full render.
+      local ref = Chat.new({ config = cfg })
+      ref:set_session(s)
+      ref:render(true)
+      t.eq(table.concat(vim.api.nvim_buf_get_lines(ref.buf, 0, -1, false), "\n"), chat_text(chat))
+      t.eq(vim.inspect(ref.meta), vim.inspect(chat.meta))
+      ref:destroy()
 
       local header_row = find_meta(chat.meta, "work_summary")
       vim.api.nvim_win_set_cursor(win, { header_row, 0 })
@@ -1000,7 +1038,7 @@ return function(t)
       t.eq("on_reply", Config.defaults.ui.work_summary.trigger)
       t.eq(true, Config.defaults.ui.work_summary.include_thoughts)
       t.eq(false, Config.defaults.ui.work_summary.include_plan)
-      t.eq(false, Config.defaults.ui.work_summary.show_chevron)
+      t.eq(true, Config.defaults.ui.work_summary.show_chevron)
       local cfg = config({ ui = { work_summary = { trigger = "on_turn_end", enabled = false } } })
       t.eq("on_turn_end", cfg.ui.work_summary.trigger)
       t.eq(false, cfg.ui.work_summary.enabled)
@@ -1018,28 +1056,110 @@ return function(t)
       end
     end)
 
-    t.it("registers the Work Summary highlight groups", function()
+    t.it("renders compact vertical rail lines, card connectors and shifted syntax decorations", function()
+      local cfg = config({ ui = { icons = false } })
+      local s = State.new("rail", "/proj")
+      s:append(tool("w1", "execute", {
+        title = "first",
+        status = "completed",
+        expanded = true,
+        detail = "hello",
+      }))
+      s:append(tool("w2", "read", {
+        title = "lua/a.lua",
+        status = "completed",
+        expanded = false,
+        raw_input = { path = "lua/a.lua" },
+      }))
+      s:append(agent("a1", "reply"))
+      s.expanded_work_groups["work:w1"] = true
+      local layout = full_layout(s, cfg)
+      local rail_connector_found = false
+      for row, line in ipairs(layout.lines) do
+        if line == "│" and layout.meta[row].block_id == "w1" then
+          rail_connector_found = true
+          t.eq("AdeWorkSummaryRail", layout.meta[row].segments[1].group)
+        end
+      end
+      t.truthy(rail_connector_found, "expanded non-last child card must emit a quiet rail connector")
+      -- Last visible child (w2) is followed directly by a work_summary_spacer
+      -- before the assistant reply.
+      local w2_row = layout.starts.w2
+      t.eq("work_summary_spacer", layout.meta[w2_row + 1].kind)
+      t.eq("", layout.lines[w2_row + 1])
+      t.eq(w2_row + 2, layout.starts.a1)
+
+      -- Lazy syntax decorations shift by `#"│ "` bytes.
+      local wrapped = work.wrap_child_lines({
+        {
+          text = "  local x = 1",
+          bg = "AdeCardBg",
+          decorations = { { source = "s", row = 0, offset = 2 } },
+        },
+        { text = "", segments = nil },
+      }, { is_last = true })
+      t.eq(1, #wrapped)
+      t.eq("│   local x = 1", wrapped[1].text)
+      t.eq(#"│ ", wrapped[1].bg_col)
+      t.eq(2 + #"│ ", wrapped[1].decorations[1].offset)
+
+      -- Long prose lines inside an expanded card hard-wrap under `│ ` so
+      -- Neovim soft-wrapping never snaps back to col 0 or paints AdeCardBg
+      -- across the vertical rail gutter.
+      local long_wrapped = work.wrap_child_lines({
+        {
+          text = '  The user says "在不在？" (Are you there?). Simple greeting. Respond in Chinese, concise.',
+          bg = "AdeCardBg",
+          segments = {},
+        },
+      }, { is_last = true, width = 44 })
+      t.truthy(#long_wrapped >= 2, "long card prose must wrap into multiple rail lines")
+      for _, line in ipairs(long_wrapped) do
+        t.match("^│   ", line.text, "every wrapped chunk must preserve rail and card indent")
+        t.eq(#"│ ", line.bg_col, "every wrapped chunk must inset AdeCardBg past the rail")
+        t.truthy(vim.api.nvim_strwidth(line.text) <= 46, "wrapped chunk exceeded rail + budget: " .. line.text)
+      end
+    end)
+
+    t.it("registers the Work Summary highlight groups and lifts low-contrast dark themes", function()
       t.eq("AdeMuted", highlights.groups.AdeWorkSummaryMuted.link)
       t.eq("AdeWorkSummaryMuted", highlights.groups.AdeWorkSummaryCount.link)
       t.eq("AdeSeparator", highlights.groups.AdeWorkSummarySep.link)
       t.eq("AdeSeparator", highlights.groups.AdeWorkSummaryChevron.link)
       t.eq("DiagnosticInfo", highlights.groups.AdeWorkSummaryChevronExpanded.link)
+      t.eq("AdeWorkSummarySep", highlights.groups.AdeWorkSummaryRail.link)
       t.eq("AdeToolError", highlights.groups.AdeWorkSummaryError.link)
+
+      vim.cmd("hi clear")
+      vim.api.nvim_set_hl(0, "Normal", { fg = "#eeffff", bg = "#212121" })
+      vim.api.nvim_set_hl(0, "Comment", { fg = "#4a4a4a", italic = true })
+      vim.api.nvim_set_hl(0, "NonText", { fg = "#353535" })
       highlights.setup()
-      t.eq("AdeSeparator", vim.api.nvim_get_hl(0, { name = "AdeWorkSummarySep" }).link)
-      t.eq("AdeSeparator", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryChevron" }).link)
+
       t.eq("DiagnosticInfo", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryChevronExpanded" }).link)
       t.eq("AdeToolError", vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryError" }).link)
       local muted = vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryMuted", link = false })
       local count = vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryCount", link = false })
-      local comment = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
-      if comment.fg ~= nil or comment.ctermfg ~= nil then
-        t.eq(comment.fg, muted.fg)
-        t.falsy(muted.italic, "AdeWorkSummaryMuted should stay upright")
-        t.eq(comment.fg, count.fg)
-        t.eq(true, count.bold, "AdeWorkSummaryCount should be bold")
-        t.falsy(count.italic, "AdeWorkSummaryCount should stay upright")
-      end
+      local sep = vim.api.nvim_get_hl(0, { name = "AdeWorkSummarySep", link = false })
+      local chevron = vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryChevron", link = false })
+      local rail = vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryRail", link = false })
+      local tool_tag = vim.api.nvim_get_hl(0, { name = "AdeToolTag", link = false })
+      local tool_title = vim.api.nvim_get_hl(0, { name = "AdeToolTitle", link = false })
+
+      t.truthy(muted.fg and muted.fg > 0x4a4a4a, "AdeWorkSummaryMuted should lift above dim Comment")
+      t.falsy(muted.italic, "AdeWorkSummaryMuted should stay upright")
+      t.truthy(count.fg and count.fg > muted.fg, "AdeWorkSummaryCount should read brighter than Muted")
+      t.eq(true, count.bold, "AdeWorkSummaryCount should be bold")
+      t.falsy(count.italic, "AdeWorkSummaryCount should stay upright")
+      t.truthy(sep.fg and sep.fg > 0x353535, "AdeWorkSummarySep should lift above near-invisible NonText")
+      t.truthy(
+        rail.fg and rail.fg > 0x353535 and rail.fg < muted.fg,
+        "AdeWorkSummaryRail should stay quieter than text"
+      )
+      t.truthy(chevron.fg and chevron.fg > 0x4a4a4a, "AdeWorkSummaryChevron should lift above dim Comment")
+      t.truthy(tool_tag.fg and tool_tag.fg > 0x4a4a4a, "AdeToolTag should lift above dim Comment")
+      t.truthy(tool_title.fg and tool_title.fg > tool_tag.fg, "AdeToolTitle should read clearer than AdeToolTag")
+
       highlights.setup({ AdeWorkSummaryCount = { fg = "#abcdef" } })
       t.eq(0xabcdef, vim.api.nvim_get_hl(0, { name = "AdeWorkSummaryCount", link = false }).fg)
       highlights.setup()

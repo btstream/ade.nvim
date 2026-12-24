@@ -273,7 +273,7 @@ function M.chat_title(opts, width)
       .. base
       .. sep
       .. "%@v:lua.AdeNewSession@"
-      .. M.highlight("AdeMuted")
+      .. M.highlight("AdeToolbarMuted")
       .. M.escape(new_text)
       .. base
       .. "%T"

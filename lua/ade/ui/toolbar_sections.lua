@@ -18,7 +18,7 @@ local components = {
     return info.model, "AdeToolbarAccent", "AdePickModel"
   end,
   thinking = function(_, info)
-    return info.thinking, "AdeMuted", "AdePickThinking"
+    return info.thinking, "AdeToolbarMuted", "AdePickThinking"
   end,
   handoff = function(_, info)
     local handoff = info.handoff
@@ -32,7 +32,7 @@ local components = {
       turns = from and to and math.max(0, to - from + 1) or 0
     end
     local agent = info.handoff_agent or info.agent or "agent"
-    return string.format("⇄ %s · sync %d turns", tostring(agent), turns), "AdeMuted"
+    return string.format("⇄ %s · sync %d turns", tostring(agent), turns), "AdeToolbarMuted"
   end,
   status = function(t, info, ic)
     local status = info.waiting and "waiting" or info.status
@@ -44,20 +44,20 @@ local components = {
   end,
   queue = function(_, info)
     if info.queued and info.queued > 0 then
-      return string.format("+%d queued", info.queued), "AdeMuted"
+      return string.format("+%d queued", info.queued), "AdeToolbarMuted"
     end
   end,
   context = function(_, info)
     local usage = info.usage
     if usage and usage.size and usage.size > 0 then
-      return "Context " .. math.floor((usage.used or 0) / usage.size * 100 + 0.5) .. "%", "AdeMuted"
+      return "Context " .. math.floor((usage.used or 0) / usage.size * 100 + 0.5) .. "%", "AdeToolbarMuted"
     end
   end,
   cost = function(_, info)
     local cost = info.usage and info.usage.cost
     if type(cost) == "table" and type(cost.amount) == "number" and cost.amount > 0 then
       local text = string.format(cost.amount < 0.0001 and "%.2e" or "%.4f", cost.amount)
-      return text .. (cost.currency and cost.currency ~= "" and (" " .. cost.currency) or ""), "AdeMuted"
+      return text .. (cost.currency and cost.currency ~= "" and (" " .. cost.currency) or ""), "AdeToolbarMuted"
     end
   end,
   attachments = function(_, info)
