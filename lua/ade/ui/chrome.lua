@@ -107,12 +107,37 @@ function Chrome:record_error(stage, err)
   self.failed[stage] = true
 end
 
+---Resolve the window whose winbar is currently being evaluated.
+---
+---Neovim sets `vim.g.statusline_winid` to the exact window being drawn, even
+---when focus lives in another split (e.g. during `WinResized` or targeted
+---`nvim__redraw`). Falling back to `vim.api.nvim_get_current_win()` alone
+---measures the focused editor window instead of the composer/chat pane.
+---@param win integer|nil
+---@param view table|nil
+---@return integer
+local function resolve_bar_win(win, view)
+  if win and vim.api.nvim_win_is_valid(win) then
+    return win
+  end
+  local sl_win = vim.g.statusline_winid
+  if type(sl_win) == "number" and sl_win > 0 and vim.api.nvim_win_is_valid(sl_win) then
+    return sl_win
+  end
+  local view_win = view and view.win
+  if view_win and vim.api.nvim_win_is_valid(view_win) then
+    return view_win
+  end
+  return vim.api.nvim_get_current_win()
+end
+
 ---Build the composer winbar for the window currently being drawn.
 ---Runs on every redraw; only cheap diagnostic counters are updated.
----@param win integer|nil defaults to the current window
+---@param win integer|nil defaults to the window currently being drawn
 ---@return string
 function Chrome:composer_bar(win)
-  win = win or vim.api.nvim_get_current_win()
+  local input = self.get_input()
+  win = resolve_bar_win(win, input)
   local width = vim.api.nvim_win_get_width(win)
   local cfg = self.config()
 
@@ -134,7 +159,6 @@ function Chrome:composer_bar(win)
     mode, mode_key, mode_plan = presenter.mode_badge(session)
   end
 
-  local input = self.get_input()
   local chip_labels = {}
   if input then
     for _, att in ipairs(input.attachments) do
@@ -225,12 +249,12 @@ function Chrome:chat_bar(win)
   if cfg.ui.title.placement == "off" then
     return ""
   end
-  win = win or vim.api.nvim_get_current_win()
+  local chat = self.get_chat()
+  win = resolve_bar_win(win, chat)
   -- While a worker is shown in the ordinary transcript, the title says who is
   -- being read instead of pretending it is the leader's own session.
   local team = self.team_target and self.team_target() or nil
   local session = self.current()
-  local chat = self.get_chat()
   local agent = team and team.agent or (session and session.agent_name or cfg.agent)
   local profile = session and session.profile or require("ade.agents").get(cfg.agents and cfg.agents[agent], agent)
   return toolbar.chat_title({

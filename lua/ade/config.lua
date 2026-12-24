@@ -369,7 +369,7 @@ M.defaults = {
       -- Refresh animation for the running indicator.
       animate = true,
       animation_interval = 120,
-      component_separator = " · ",
+      component_separator = { text = " · ", hl = "AdeToolbarSep" },
       right_padding = 1,
       -- Agent configuration name or profile -> exact ACP mode ID -> highlight.
       mode_highlights = {
@@ -398,12 +398,14 @@ M.defaults = {
       },
       sections = {
         left = {
-          -- Keep these gaps on the bar background, outside the colored badges.
-          { "mode", separator = { left = { text = "▊" }, right = { text = " ", hl = "AdeToolbar" } } },
-          { "attachments", separator = { text = " ", hl = "AdeToolbar" } },
+          -- Solid mode pill separated from the model name by a single space.
+          { "mode", separator = { right = { text = " ", hl = "AdeToolbar" } } },
           "model",
           { "thinking", max_width = 12 },
           { "handoff", max_width = 28 },
+          { "attachments", separator = { text = " ", hl = "AdeToolbar" } },
+        },
+        right = {
           {
             "context",
             cond = function(ctx)
@@ -416,8 +418,9 @@ M.defaults = {
               return ctx.show_usage
             end,
           },
+          "queue",
+          "status",
         },
-        right = { "status", "queue" },
       },
     },
 

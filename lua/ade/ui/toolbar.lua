@@ -138,14 +138,88 @@ local function mode_candidates(mode, key)
   return out
 end
 
----Text for the mode region: a glyph for known modes, the raw label otherwise.
+local MODE_KEY_WORDS = {
+  auto = "Auto",
+  plan = "Plan",
+  architect = "Plan",
+  build = "Build",
+  default = "Default",
+  acceptEdits = "Edit",
+  accept_edits = "Edit",
+  ["accept-edits"] = "Edit",
+  bypassPermissions = "Bypass",
+  bypass_permissions = "Bypass",
+  ["bypass-permissions"] = "Bypass",
+  ["read-only"] = "Plan",
+  read_only = "Plan",
+  ["full-access"] = "Full",
+  full_access = "Full",
+}
+
+local MODE_LABEL_WORDS = {
+  auto = "Auto",
+  plan = "Plan",
+  architect = "Plan",
+  build = "Build",
+  default = "Default",
+  ["accept edits"] = "Edit",
+  ["bypass permissions"] = "Bypass",
+  ["read-only"] = "Plan",
+  ["full access"] = "Full",
+}
+
+---Look up an explicit user override in `overrides.modes` (preserving `false`
+---as "fall back to the raw mode label").
+---@param overrides table|nil
+---@param agent string|nil
+---@param profile string|nil
+---@param key string|nil
+---@return boolean found
+---@return string|false|nil value
+local function explicit_mode_override(overrides, agent, profile, key)
+  local modes = type(overrides) == "table" and overrides.modes or nil
+  if type(modes) ~= "table" or type(key) ~= "string" or key == "" then
+    return false, nil
+  end
+  for _, scope in ipairs({ agent, profile }) do
+    local tbl = scope and modes[scope] or nil
+    if type(tbl) == "table" and tbl[key] ~= nil then
+      return true, tbl[key]
+    end
+  end
+  return false, nil
+end
+
+---Text for the mode region.
 ---
----Use the mode name when no icon is defined or an override disables it.
+---Wide/medium bars (`tier ~= "narrow"`) display a clear short mode word
+---(`Auto`, `Plan`, `Build`, `Default`, `Edit`, `Bypass`), while narrow bars
+---(`< 64` cols) collapse to the compact single-letter glyph (`A`, `P`, `B`).
+---Explicit user `icon_overrides.modes` always win (`false` shows the raw mode).
 ---@param mode string display label
 ---@param ic table<string, string>
 ---@param key string|nil value id, preferred for the glyph decision
+---@param overrides table|nil
+---@param agent string|nil
+---@param profile string|nil
+---@param tier "wide"|"medium"|"narrow"|nil
 ---@return string
-function M.mode_text(mode, ic, key, overrides, agent, profile)
+function M.mode_text(mode, ic, key, overrides, agent, profile, tier)
+  local has_override, override_val = explicit_mode_override(overrides, agent, profile, key)
+  if has_override then
+    if override_val == false then
+      return mode
+    end
+    return tostring(override_val)
+  end
+  if tier ~= "narrow" then
+    if type(key) == "string" and MODE_KEY_WORDS[key] then
+      return MODE_KEY_WORDS[key]
+    end
+    if type(mode) == "string" and mode ~= "" then
+      return MODE_LABEL_WORDS[mode:lower()] or mode
+    end
+  end
   return Icons.mode_icon(mode, key, ic, overrides, agent, profile) or mode
 end
 

@@ -279,6 +279,33 @@ return function(t)
       controller.hide()
     end)
 
+    t.it("evaluates the composer winbar at the composer window width even when unfocused", function()
+      local S = setup()
+      controller.open()
+      vim.wait(4000, function()
+        return S.sess.current ~= nil
+      end, 20)
+      local input_win = S.view.input.win
+      vim.api.nvim_win_set_width(input_win, 44)
+      -- Move focus to a different (wider) window so `nvim_get_current_win()`
+      -- does not match the composer window.
+      local other = vim.api.nvim_list_wins()[1]
+      if other == input_win then
+        vim.cmd("vsplit")
+        other = vim.api.nvim_get_current_win()
+      else
+        vim.api.nvim_set_current_win(other)
+      end
+      local bar = vim.api.nvim_get_option_value("winbar", { win = input_win })
+      local res = vim.api.nvim_eval_statusline(bar, {
+        winid = input_win,
+        maxwidth = vim.api.nvim_win_get_width(input_win),
+        use_winbar = true,
+      })
+      t.truthy(res.width <= vim.api.nvim_win_get_width(input_win), "winbar overflowed unfocused narrow composer")
+      controller.hide()
+    end)
+
     t.it("keeps the composer winbar within the window width", function()
       local S = setup()
       controller.open()

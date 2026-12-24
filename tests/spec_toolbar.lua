@@ -30,8 +30,7 @@ return function(t)
           profile = "claude",
           icons = false,
         }, 60)
-        t.truthy(raw:find(toolbar.highlight(group) .. "▊", 1, true))
-        t.truthy(visible(raw):find(" " .. spec[1] .. " ", 1, true))
+        t.truthy(raw:find(toolbar.highlight(group) .. " " .. spec[1] .. " ", 1, true))
       end
     end)
 
@@ -70,9 +69,12 @@ return function(t)
         usage = { used = 50, size = 100 },
         toolbar = cfg.ui.toolbar,
       }
-      t.eq("▊ B  Model · Default", visible(toolbar.render(info, 80)))
+      t.eq(" Build  Model · Default", visible(toolbar.render(info, 80)))
+      -- With default right section, `show_usage = true` places Context on the right.
+      local full_cfg = config.validate(config.merge(config.defaults, {}))
+      info.toolbar = full_cfg.ui.toolbar
       info.show_usage = true
-      t.eq("▊ B  Model · Default · Context 50%%", visible(toolbar.render(info, 80)))
+      t.truthy(visible(toolbar.render(info, 80)):find("Context 50%%", 1, true))
     end)
 
     t.it("inherits separator highlights from their owning component", function()
@@ -110,19 +112,17 @@ return function(t)
       t.eq("<Model:Default>last | end", vim.api.nvim_eval_statusline(text, { use_winbar = true }).str)
     end)
 
-    t.it("uses the preceding component's highlight in the default layout", function()
+    t.it("uses the uniform quiet separator highlight in the default layout", function()
       local text = toolbar.render({ model = "Model", thinking = "Default", status = "idle", queued = 2 }, 80)
-      for _, group in ipairs({ "AdeToolbarAccent", "AdeToolbarIdle" }) do
-        t.truthy(text:find(toolbar.highlight(group) .. " · " .. toolbar.highlight("AdeToolbar"), 1, true))
-      end
+      t.truthy(text:find(toolbar.highlight("AdeToolbarSep") .. " · " .. toolbar.highlight("AdeToolbar"), 1, true))
     end)
 
-    t.it("keeps the default badge gap on the bar and leaves an inset after status", function()
+    t.it("separates the mode pill from the model with a single space and leaves an inset after status", function()
       local raw = toolbar.render({ mode = "build", model = "Model", status = "idle", icons = false }, 30)
-      local base = toolbar.highlight("AdeToolbar")
-      t.truthy(raw:find("%T" .. base .. " " .. base, 1, true))
+      local bar_hl = toolbar.highlight("AdeToolbar")
+      t.truthy(raw:find(bar_hl .. " " .. bar_hl, 1, true), raw)
       local result = vim.api.nvim_eval_statusline(raw, { use_winbar = true, maxwidth = 30 })
-      t.eq("▊ B  Model" .. string.rep(" ", 18) .. "o ", result.str)
+      t.eq(" B  Model" .. string.rep(" ", 19) .. "o ", result.str)
     end)
 
     t.it("aligns the Agent and session at opposite ends of the transcript winbar", function()
@@ -304,24 +304,61 @@ return function(t)
       t.eq("", icons.get(false, { user = false }).user)
     end)
 
-    t.it("places attachment chips after the mode badge, not before it", function()
-      -- The badges are pinned to the left edge. Prepending chips pushed the mode
-      -- off the bar and let a narrow composer truncate the chip from the front,
-      -- which is what a real edgy layout showed.
-      local text = toolbar.render({
+    t.it("places attachment chips after the mode badge, aggregating on medium/narrow bars", function()
+      local wide = toolbar.render({
         mode = "build",
         model = "DeepSeek V4.1 Flash",
         status = "idle",
         icons = false,
         chips = { "screenshot.png" },
-      }, 70)
-      t.match("^%%#AdeToolbar#", text, "the bar must still start with its own highlight")
-      local shown = visible(text)
-      local mode_at = shown:find(" B ", 1, true)
+      }, 96)
+      t.match("^%%#AdeToolbar#", wide, "the bar must still start with its own highlight")
+      local shown = visible(wide)
+      local mode_at = shown:find(" Build ", 1, true)
       local chip_at = shown:find("[screenshot.png]", 1, true)
       t.truthy(mode_at, "the mode badge disappeared")
       t.truthy(chip_at, "the chip disappeared")
       t.truthy(mode_at < chip_at, "the chip must follow the mode badge")
+
+      local med = visible(toolbar.render({
+        mode = "build",
+        model = "DeepSeek V4.1 Flash",
+        status = "idle",
+        icons = false,
+        chips = { "a.lua", "b.lua" },
+      }, 72))
+      t.truthy(med:find("[+2 files]", 1, true), "medium bar should aggregate chips: " .. med)
+    end)
+
+    t.it("adapts across wide, medium and narrow widths without half-truncating usage", function()
+      local base = {
+        mode = "auto",
+        mode_key = "auto",
+        profile = "claude",
+        model = "Claude Sonnet 4.5",
+        thinking = "High",
+        status = "idle",
+        icons = false,
+        show_usage = true,
+        usage = { used = 76000, size = 200000, cost = { amount = 0.14, currency = "USD" } },
+      }
+      local wide = visible(toolbar.render(base, 104))
+      t.truthy(wide:find(" Auto  Claude Sonnet 4.5", 1, true), wide)
+      t.truthy(wide:find("Ctx 38%% %(76.0k/200.0k%)", 1) or wide:find("Ctx 38%", 1, true), wide)
+      t.truthy(wide:find("$0.14", 1, true), wide)
+
+      local med = visible(toolbar.render(base, 68))
+      t.truthy(med:find(" Auto ", 1, true), med)
+      t.truthy(med:find("Ctx 38%%", 1, true), med)
+      t.falsy(med:find("76.0k/200.0k", 1, true), med)
+      t.truthy(med:find("$0.14", 1, true), med)
+
+      local narrow = visible(toolbar.render(base, 46))
+      t.truthy(narrow:find(" A ", 1, true), narrow)
+      t.truthy(narrow:find("38%%", 1, true), narrow)
+      t.falsy(narrow:find("Ctx", 1, true), narrow)
+      t.falsy(narrow:find("$0.14", 1, true), narrow)
+      t.truthy(vim.api.nvim_strwidth(narrow) <= 46, "narrow bar exceeded width: " .. narrow)
     end)
 
     t.it("truncates chips instead of dropping the model on a narrow composer", function()
@@ -333,9 +370,9 @@ return function(t)
         chips = { "a-very-long-screenshot-filename.png" },
       }, 30)
       local shown = visible(text)
-      t.truthy(shown:find("…", 1, true), "a long chip should be truncated")
       t.falsy(shown:find("a-very-long-screenshot-filename.png", 1, true), "the whole name must not be rendered")
       t.truthy(shown:find(" B ", 1, true), "the mode badge must survive")
+      t.truthy(vim.api.nvim_strwidth(shown) <= 30, "rendered bar is wider than the window: " .. shown)
     end)
 
     t.it("marks extra chips when they do not all fit", function()
@@ -347,7 +384,7 @@ return function(t)
         chips = { "one.png", "two.png", "three.png", "four.png" },
       }, 26)
       local shown = visible(text)
-      t.truthy(shown:find("…", 1, true), "collapsed chips should be marked")
+      t.truthy(shown:find("[+4 files]", 1, true) or shown:find("…", 1, true), "collapsed chips should be marked")
       -- The bar must not grow past the window: overflowing text is clipped by
       -- Vim, but the rendered width should already fit.
       t.truthy(vim.api.nvim_strwidth(shown) <= 26, "rendered bar is wider than the window: " .. shown)
@@ -370,41 +407,41 @@ return function(t)
       t.falsy(visible(idle):find("Idle", 1, true), "idle should not be spelled out")
     end)
 
-    t.it("shows the mode as a glyph", function()
+    t.it("shows the mode as a full pill word on wide bars and a glyph on narrow bars", function()
       local ic = require("ade.ui.icons").get(true)
-      local plan = toolbar.render({ mode = "plan", icons = true, status = "idle" }, 80)
-      local build = toolbar.render({ mode = "build", icons = true, status = "idle" }, 80)
-      t.match(vim.pesc(ic.mode_plan), plan)
-      t.match(vim.pesc(ic.mode_build), build)
-      t.falsy(visible(plan):find("Plan", 1, true), "the mode name should not be spelled out")
+      local plan_wide = toolbar.render({ mode = "plan", icons = true, status = "idle" }, 80)
+      local build_wide = toolbar.render({ mode = "build", icons = true, status = "idle" }, 80)
+      t.truthy(visible(plan_wide):find(" Plan ", 1, true))
+      t.truthy(visible(build_wide):find(" Build ", 1, true))
+
+      local plan_narrow = toolbar.render({ mode = "plan", icons = true, status = "idle" }, 50)
+      local build_narrow = toolbar.render({ mode = "build", icons = true, status = "idle" }, 50)
+      t.match(vim.pesc(ic.mode_plan), plan_narrow)
+      t.match(vim.pesc(ic.mode_build), build_narrow)
+      t.falsy(visible(plan_narrow):find("Plan", 1, true))
     end)
 
-    t.it("pins the mode badge to the left edge", function()
-      local ic = require("ade.ui.icons").get(true)
+    t.it("pins the mode pill to the left edge", function()
       local raw = toolbar.render({ mode = "build", model = "Sonnet", status = "idle", icons = true }, 80)
-      -- The cap starts at column 0 and uses the same highlight as the badge.
-      local build, base = toolbar.highlight("AdeToolbarModeBuild"), toolbar.highlight("AdeToolbar")
-      t.eq(1, raw:find("%#AdeToolbar#" .. build .. "▊" .. base .. "%@v:lua.AdePickMode@", 1, true))
+      t.eq(1, raw:find("%#AdeToolbar#%@v:lua.AdePickMode@", 1, true))
       local group = raw:match("%%@v:lua%.AdePickMode@%%[$]([%w_]+)[$]")
       t.eq("AdeToolbarModeBuild", group)
       -- The clickable region must still open on the badge and close after it.
       t.truthy(raw:find("%T", 1, true) ~= nil, "the mode region must be terminated so clicks stop")
     end)
 
-    t.it("pads the badge glyph by one cell on each side", function()
-      local ic = require("ade.ui.icons").get(true)
+    t.it("pads the mode pill by one cell on each side", function()
       local raw = toolbar.render({ mode = "build", status = "idle", icons = true }, 80)
       local body = raw:match("%%@v:lua%.AdePickMode@%%[$]AdeToolbarModeBuild[$](.-)%%[$]AdeToolbar[$]")
-      t.eq(" " .. ic.mode_build .. " ", body, "the badge should be ' glyph ', not the bare glyph")
+      t.eq(" Build ", body, "the pill should be ' Build ', padded by one space on each side")
     end)
 
     t.it("covers the badge padding with its own background", function()
-      local ic = require("ade.ui.icons").get(true)
       local raw = toolbar.render({ mode = "plan", status = "idle", icons = true }, 80)
       -- The group is opened before the leading space and closed after the
       -- trailing one, so both cells are painted.
       t.truthy(
-        raw:find("%%[$]AdeToolbarModePlan[$] " .. vim.pesc(ic.mode_plan) .. " %%[$]AdeToolbar[$]", 1),
+        raw:find("%%[$]AdeToolbarModePlan[$] Plan %%[$]AdeToolbar[$]", 1),
         "the badge background does not cover its padding: " .. raw
       )
     end)
@@ -520,9 +557,12 @@ return function(t)
       local function fg(name)
         return vim.api.nvim_get_hl(0, { name = name }).fg
       end
+      local function bg(name)
+        return vim.api.nvim_get_hl(0, { name = name }).bg
+      end
       t.truthy(
-        fg("AdeToolbarModePlan") ~= fg("AdeToolbarModeBuild"),
-        "modes should be told apart by their badge foreground"
+        bg("AdeToolbarModePlan") ~= bg("AdeToolbarModeBuild") or fg("AdeToolbarModePlan") ~= fg("AdeToolbarModeBuild"),
+        "modes should be told apart by their badge colour"
       )
       local statuses = {
         fg("AdeToolbarIdle"),
@@ -555,6 +595,16 @@ return function(t)
       }) do
         local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
         t.truthy(hl.fg, name .. " resolves to no foreground")
+      end
+      -- Status glyphs must not set a background that punches a hole in AdeToolbar.
+      for _, name in ipairs({
+        "AdeToolbarIdle",
+        "AdeToolbarRunning",
+        "AdeToolbarWaiting",
+        "AdeToolbarCancelling",
+      }) do
+        local hl = vim.api.nvim_get_hl(0, { name = name, link = false })
+        t.eq(nil, hl.bg, name .. " should inherit AdeToolbar background")
       end
     end)
 

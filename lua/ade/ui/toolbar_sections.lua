@@ -1,11 +1,54 @@
 -- Compose plain display cells first; emit statusline markup only after fitting.
+--
+-- Responsive 3-tier sizing adapts component formatting before falling back to
+-- priority-based truncation/dropping:
+--   * wide   (>= 90 cols): full mode word, full model, expanded chips, `Ctx 38% (76k/200k)`, cost
+--   * medium (64..89 cols): full mode word, compact `[+N files]` chips, `Ctx 38%`, cost
+--   * narrow (< 64 cols):  compact mode glyph, short thinking (`H`/`M`/`L`), `38%`, hides cost
 local M = {}
 local dw = vim.api.nvim_strwidth
 
+local THINKING_SHORT = {
+  xhigh = "XH",
+  extra = "XH",
+  high = "H",
+  medium = "M",
+  low = "L",
+  minimal = "Min",
+  off = "Off",
+  none = "Off",
+  default = "Def",
+}
+
+---@param width integer|nil
+---@return "wide"|"medium"|"narrow"
+local function width_tier(width)
+  local w = tonumber(width) or 80
+  if w >= 90 then
+    return "wide"
+  elseif w >= 64 then
+    return "medium"
+  end
+  return "narrow"
+end
+
+---@param label string|nil
+---@param tier "wide"|"medium"|"narrow"
+---@return string|nil
+local function format_thinking(label, tier)
+  if type(label) ~= "string" or label == "" then
+    return nil
+  end
+  if tier ~= "narrow" then
+    return label
+  end
+  return THINKING_SHORT[label:lower()] or label:sub(1, 3)
+end
+
 local components = {
-  mode = function(t, info, ic, mode_highlights)
+  mode = function(t, info, ic, mode_highlights, tier)
     if info.mode and info.mode ~= "" then
-      return t.mode_text(info.mode, ic, info.mode_key, info.icon_overrides, info.agent, info.profile),
+      return t.mode_text(info.mode, ic, info.mode_key, info.icon_overrides, info.agent, info.profile, tier),
         t.mode_hl(info.mode, info.mode_key, info.mode_plan, mode_highlights, info.agent, info.profile),
         "AdePickMode"
     end
@@ -17,8 +60,8 @@ local components = {
   model = function(_, info)
     return info.model, "AdeToolbarAccent", "AdePickModel"
   end,
-  thinking = function(_, info)
-    return info.thinking, "AdeToolbarMuted", "AdePickThinking"
+  thinking = function(_, info, _, _, tier)
+    return format_thinking(info.thinking, tier), "AdeToolbarMuted", "AdePickThinking"
   end,
   handoff = function(_, info)
     local handoff = info.handoff
@@ -42,12 +85,13 @@ local components = {
     return t.status_text(status, ic, info.spinner, info.icon_overrides),
       "AdeToolbar" .. status:sub(1, 1):upper() .. status:sub(2)
   end,
-  queue = function(_, info)
+  queue = function(_, info, _, _, tier)
     if info.queued and info.queued > 0 then
-      return string.format("+%d queued", info.queued), "AdeToolbarMuted"
+      local label = tier == "narrow" and string.format("+%dq", info.queued) or string.format("+%d queued", info.queued)
+      return label, "AdeToolbarMuted"
     end
   end,
-  context = function(_, info)
+  context = function(_, info, _, _, tier)
     local usage = info.usage
     if usage and usage.size and usage.size > 0 then
       local used = usage.used or 0
@@ -63,7 +107,9 @@ local components = {
         hl = "AdeToolbarUsageWarn"
       end
       local label
-      if usage.size >= 1000 then
+      if tier == "narrow" then
+        label = string.format("%s%d%%", prefix, pct)
+      elseif tier == "wide" and usage.size >= 1000 then
         local usage_storage = require("ade.storage.usage")
         label = string.format(
           "%sCtx %d%% (%s/%s)",
@@ -72,13 +118,18 @@ local components = {
           usage_storage.format_tokens(used),
           usage_storage.format_tokens(usage.size)
         )
+      elseif usage.size >= 1000 then
+        label = string.format("%sCtx %d%%", prefix, pct)
       else
         label = prefix .. "Context " .. pct .. "%"
       end
       return label, hl, "AdePickUsage"
     end
   end,
-  cost = function(_, info)
+  cost = function(_, info, _, _, tier)
+    if tier == "narrow" then
+      return nil
+    end
     local usage = info.usage
     if type(usage) ~= "table" then
       return nil
@@ -94,14 +145,25 @@ local components = {
       return usage_storage.format_cost(cost.amount, cost.currency, estimated), "AdeToolbarMuted", "AdePickUsage"
     end
   end,
-  attachments = function(_, info)
+  attachments = function(_, info, _, _, tier)
     local labels = {}
     for _, label in ipairs(info.chips or {}) do
       if label ~= "" then
-        labels[#labels + 1] = "[" .. label .. "]"
+        labels[#labels + 1] = label
       end
     end
-    return table.concat(labels, " "), "AdeUserChip"
+    if #labels == 0 then
+      return ""
+    end
+    if tier ~= "wide" and #labels > 1 then
+      local text = string.format("[+%d files]", #labels)
+      return text, "AdeUserChip"
+    end
+    local chips = {}
+    for _, label in ipairs(labels) do
+      chips[#chips + 1] = "[" .. label .. "]"
+    end
+    return table.concat(chips, " "), "AdeUserChip"
   end,
 }
 M.components = components
@@ -110,10 +172,20 @@ local priorities = {
   status = 100,
   mode = 90,
   model = 80,
+  context = 70,
   thinking = 60,
   handoff = 55,
   queue = 50,
+  cost = 45,
   attachments = 20,
+}
+
+-- Atomic components drop cleanly rather than showing broken half-truncated
+-- numbers like `Ctx 3…` or `$0…`.
+local ATOMIC = {
+  context = true,
+  cost = true,
+  queue = true,
 }
 
 local function plain(value)
@@ -128,7 +200,7 @@ local function call(fn, ...)
   end
 end
 
-local function prepare(section, toolbar, info, ic, mode_highlights)
+local function prepare(section, toolbar, info, ic, mode_highlights, tier)
   local out = {}
   for _, entry in ipairs(section) do
     local spec = type(entry) == "table" and entry or { entry }
@@ -138,7 +210,7 @@ local function prepare(section, toolbar, info, ic, mode_highlights)
       if type(key) == "function" then
         text = call(key, info)
       else
-        text, color, action = components[key](toolbar, info, ic, mode_highlights)
+        text, color, action = components[key](toolbar, info, ic, mode_highlights, tier)
       end
       if spec.fmt and plain(text) ~= "" then
         text = call(spec.fmt, text, info)
@@ -152,11 +224,13 @@ local function prepare(section, toolbar, info, ic, mode_highlights)
         local edges = type(sep) == "table" and sep.text == nil
         local padding = spec.padding or (key == "mode" and 1 or 0)
         local seg = {
+          key = key,
           text = text,
           color = spec.color or color,
           action = action,
           right = sep,
           cap = edges,
+          atomic = spec.atomic ~= nil and spec.atomic or (ATOMIC[key] == true),
           pad_left = type(padding) == "table" and (padding.left or 0) or padding,
           pad_right = type(padding) == "table" and (padding.right or 0) or padding,
           priority = spec.priority or priorities[key] or 40,
@@ -183,14 +257,22 @@ end
 local function walk(section, default, add_separator, add_component)
   for i, seg in ipairs(section) do
     if i == 1 then
-      add_separator(seg.left, seg.color)
+      if seg.left ~= nil then
+        add_separator(seg.left, seg.color)
+      end
     else
       add_separator(between(section[i - 1], seg, default))
     end
     add_component(seg)
   end
   local last = section[#section]
-  if last and last.cap then
+  if last and last.cap and last.right ~= nil and #section == 1 then
+    -- Single-item section with explicit right edge (like `{ right = ... }` on
+    -- `mode` when no model follows): omit trailing divider when nothing follows.
+    if last.left ~= nil then
+      add_separator(last.right, last.color)
+    end
+  elseif last and last.cap and last.left ~= nil then
     add_separator(last.right, last.color)
   end
 end
@@ -205,9 +287,10 @@ function M.render(toolbar, info, width, ic, config, defaults, clickable, hl)
   if sep == nil then
     sep = defaults.component_separator
   end
+  local tier = width_tier(width)
   local mode_highlights = config.mode_highlights or defaults.mode_highlights
-  local left = prepare(layout.left or defaults.sections.left, toolbar, info, ic, mode_highlights)
-  local right = prepare(layout.right or defaults.sections.right, toolbar, info, ic, mode_highlights)
+  local left = prepare(layout.left or defaults.sections.left, toolbar, info, ic, mode_highlights, tier)
+  local right = prepare(layout.right or defaults.sections.right, toolbar, info, ic, mode_highlights, tier)
   local right_padding = config.right_padding or 0
   local function measure(section)
     local cells = 0
@@ -234,11 +317,15 @@ function M.render(toolbar, info, width, ic, config, defaults, clickable, hl)
     if not lowest then
       break
     end
-    local clipped = toolbar.truncate(lowest.text, dw(lowest.text) - excess)
-    if clipped ~= "" and dw(clipped) < dw(lowest.text) then
-      lowest.text = clipped
-    else
+    if lowest.atomic then
       table.remove(section, index)
+    else
+      local clipped = toolbar.truncate(lowest.text, dw(lowest.text) - excess)
+      if clipped ~= "" and dw(clipped) < dw(lowest.text) then
+        lowest.text = clipped
+      else
+        table.remove(section, index)
+      end
     end
   end
   local function render(section)

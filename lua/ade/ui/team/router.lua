@@ -170,7 +170,14 @@ function Router:input_winbar(win)
   parts[#parts + 1] = interrupt .. " 打断"
   parts[#parts + 1] = "gl 返回 leader"
   local text = " " .. table.concat(parts, " · ") .. " "
-  local width = win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_width(win) or 0
+  local target_win = win
+  if not (target_win and vim.api.nvim_win_is_valid(target_win)) then
+    local sl_win = vim.g.statusline_winid
+    if type(sl_win) == "number" and sl_win > 0 and vim.api.nvim_win_is_valid(sl_win) then
+      target_win = sl_win
+    end
+  end
+  local width = target_win and vim.api.nvim_win_is_valid(target_win) and vim.api.nvim_win_get_width(target_win) or 0
   if width > 0 then
     text = require("ade.ui.toolbar").truncate(text, width)
   end

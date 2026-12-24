@@ -23,8 +23,11 @@ function M.short_model_name(name)
   -- nothing to strip, even when the value happens to carry one: the name is
   -- what the user already sees elsewhere.
   local _, rest = name:match("^([^/]+)/(.+)$")
-  if rest and rest ~= "" then
-    return rest
+  if rest then
+    rest = vim.trim(rest)
+    if rest ~= "" then
+      return rest
+    end
   end
   return name
 end

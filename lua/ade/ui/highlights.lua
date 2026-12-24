@@ -49,21 +49,22 @@ M.groups = {
   -- Toolbar. The panel maps `WinBar` to `AdeToolbar`, so a region that only
   -- sets a foreground still paints the bar's background: the bar reads as one
   -- strip, and only the glyph colour changes between states.
-  AdeToolbar = { link = "Normal" },
-  -- Only a foreground: the background is inherited from `AdeToolbar` via the
-  -- `%$...$` markup, so there is nothing to set here.
-  AdeToolbarAccent = { fg = "fg" },
+  AdeToolbar = { link = "NormalFloat" },
+  -- Model name and primary toolbar text: bold foreground inheriting bar bg.
+  AdeToolbarAccent = { fg = "fg", bold = true },
   AdeToolbarMuted = { link = "AdeWorkSummaryMuted" },
-  -- Modes are badges with a distinct foreground on a dark background.
+  AdeToolbarSep = { link = "AdeWorkSummarySep" },
+  -- Modes are solid badge pills with high-contrast foregrounds (matching popup
+  -- title/filter pills); `derived_specs` adapts them dynamically to the theme.
   AdeToolbarModeDefault = { link = "AdeToolbarModeClaudeDefault" },
-  AdeToolbarModePlan = { bg = "None", fg = "#ffcb6b" },
-  AdeToolbarModeBuild = { bg = "None", fg = "#c792ea" },
+  AdeToolbarModePlan = { bg = "#ffcb6b", fg = "#16181c", bold = true },
+  AdeToolbarModeBuild = { bg = "#c792ea", fg = "#16181c", bold = true },
   -- Claude mode badges: independent defaults for each ACP mode.
-  AdeToolbarModeClaudeDefault = { bg = "None", fg = "#82aaff" },
-  AdeToolbarModeClaudeAcceptEdits = { bg = "None", fg = "#c3e88d" },
-  AdeToolbarModeClaudePlan = { bg = "None", fg = "#ffcb6b" },
-  AdeToolbarModeClaudeAuto = { bg = "None", fg = "#c792ea" },
-  AdeToolbarModeClaudeBypassPermissions = { bg = "#212121", fg = "#ff5370" },
+  AdeToolbarModeClaudeDefault = { bg = "#82aaff", fg = "#16181c", bold = true },
+  AdeToolbarModeClaudeAcceptEdits = { bg = "#c3e88d", fg = "#16181c", bold = true },
+  AdeToolbarModeClaudePlan = { bg = "#ffcb6b", fg = "#16181c", bold = true },
+  AdeToolbarModeClaudeAuto = { bg = "#c792ea", fg = "#16181c", bold = true },
+  AdeToolbarModeClaudeBypassPermissions = { bg = "#f07178", fg = "#16181c", bold = true },
   -- Statuses are plain glyphs. Idle is just the bar's own text colour: no
   -- emphasis means no special colour, and it is readable by construction.
   -- (`Comment` would be tempting but is tuned for prose on `Normal`.) The other
@@ -627,8 +628,20 @@ local function derived_specs()
   local quote_bar_spec = nil
   local bullet_spec = nil
   local separator_spec = nil
+  local toolbar_spec = nil
+  local toolbar_accent_spec = nil
   local toolbar_muted_spec = nil
+  local toolbar_sep_spec = nil
+  local toolbar_idle_spec = fg_from("Normal", nil, "Normal")
+  local toolbar_running_spec = fg_from("DiagnosticInfo", nil, "DiagnosticInfo")
+  local toolbar_waiting_spec = fg_from("DiagnosticWarn", nil, "DiagnosticWarn")
+  local toolbar_cancelling_spec = fg_from("DiagnosticError", nil, "DiagnosticError")
+  local mode_pill_specs = nil
   if chat_bg and normal_fg then
+    local bar_bg = (surface_bg and surface_bg ~= chat_bg) and surface_bg or mix_rgb(chat_bg, normal_fg, 0.04)
+    toolbar_spec = { bg = bar_bg, fg = normal_fg }
+    toolbar_accent_spec = { fg = normal_fg, bold = true }
+    toolbar_idle_spec = { fg = normal_fg }
     if comment_fg then
       local muted_fg = lift_contrast(comment_fg, normal_fg, chat_bg, 4.6)
       local count_fg = lift_contrast(comment_fg, normal_fg, chat_bg, 7.2)
@@ -637,7 +650,7 @@ local function derived_specs()
       work_count = { fg = count_fg, bold = true, italic = false }
       tool_tag = { fg = muted_fg, italic = false }
       tool_title = { fg = title_fg, italic = false }
-      toolbar_muted_spec = { fg = lift_contrast(comment_fg, normal_fg, chat_bg, 4.8), italic = false }
+      toolbar_muted_spec = { fg = lift_contrast(comment_fg, normal_fg, bar_bg, 4.8), italic = false }
       thought_body_spec = { fg = lift_contrast(comment_fg, normal_fg, chat_bg, 4.4), italic = true }
       if accent_fg then
         local thought_tint = mix_rgb(muted_fg, accent_fg, 0.22)
@@ -654,7 +667,36 @@ local function derived_specs()
       work_rail = { fg = lift_contrast(sep_base, normal_fg, chat_bg, 2.2) }
       quote_bar_spec = { fg = lift_contrast(sep_base, normal_fg, chat_bg, 2.8) }
       separator_spec = { fg = lift_contrast(sep_base, normal_fg, chat_bg, 2.2) }
+      toolbar_sep_spec = { fg = lift_contrast(sep_base, normal_fg, bar_bg, 2.5) }
     end
+    -- Solid pill mode badges adapted dynamically to the active theme.
+    local function pill_for(bg_color)
+      if not bg_color then
+        return nil
+      end
+      local ink = bar_bg
+      if contrast_ratio(normal_fg, bg_color) > contrast_ratio(bar_bg, bg_color) then
+        ink = normal_fg
+      end
+      return { fg = ink, bg = bg_color, bold = true }
+    end
+    local c_default = hl_fg("DiagnosticInfo") or hl_fg("Title") or hl_fg("Function")
+    local c_plan = hl_fg("Type") or hl_fg("DiagnosticWarn") or hl_fg("WarningMsg")
+    local c_auto = hl_fg("Keyword") or hl_fg("DiagnosticWarn") or hl_fg("Special")
+    local c_edit = hl_fg("String") or hl_fg("DiagnosticOk")
+    local c_bypass = hl_fg("DiagnosticError") or hl_fg("ErrorMsg")
+    if c_plan and c_auto and c_plan == c_auto then
+      c_auto = hl_fg("Special") or hl_fg("Function") or c_auto
+    end
+    mode_pill_specs = {
+      AdeToolbarModePlan = pill_for(c_plan),
+      AdeToolbarModeBuild = pill_for(c_auto),
+      AdeToolbarModeClaudeDefault = pill_for(c_default),
+      AdeToolbarModeClaudeAcceptEdits = pill_for(c_edit),
+      AdeToolbarModeClaudePlan = pill_for(c_plan),
+      AdeToolbarModeClaudeAuto = pill_for(c_auto),
+      AdeToolbarModeClaudeBypassPermissions = pill_for(c_bypass),
+    }
     local chevron_base = comment_fg or nontext_fg
     if chevron_base then
       work_chevron = { fg = lift_contrast(chevron_base, normal_fg, chat_bg, 3.6) }
@@ -819,8 +861,40 @@ local function derived_specs()
   if separator_spec then
     out.AdeSeparator = separator_spec
   end
+  if toolbar_spec then
+    out.AdeToolbar = toolbar_spec
+  end
+  if toolbar_accent_spec then
+    out.AdeToolbarAccent = toolbar_accent_spec
+  end
   if toolbar_muted_spec then
     out.AdeToolbarMuted = toolbar_muted_spec
+  end
+  if toolbar_sep_spec then
+    out.AdeToolbarSep = toolbar_sep_spec
+  end
+  -- Foreground-only status/usage glyphs so they inherit `AdeToolbar`'s bar_bg
+  -- instead of punching a `Normal` or `Diagnostic*` background box into the strip.
+  if toolbar_idle_spec then
+    out.AdeToolbarIdle = toolbar_idle_spec
+  end
+  if toolbar_running_spec then
+    out.AdeToolbarRunning = toolbar_running_spec
+  end
+  if toolbar_waiting_spec then
+    out.AdeToolbarWaiting = toolbar_waiting_spec
+  end
+  if toolbar_cancelling_spec then
+    out.AdeToolbarCancelling = toolbar_cancelling_spec
+  end
+  out.AdeToolbarUsageWarn = toolbar_waiting_spec
+  out.AdeToolbarUsageCritical = toolbar_cancelling_spec
+  if mode_pill_specs then
+    for k, spec in pairs(mode_pill_specs) do
+      if spec then
+        out[k] = spec
+      end
+    end
   end
   return out
 end
