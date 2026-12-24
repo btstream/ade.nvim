@@ -632,7 +632,13 @@ local function reduce(session, update, tx, opts)
   end
 
   if kind == "usage_update" then
-    local usage = { used = update.used, size = update.size, cost = update.cost }
+    local prev = type(session.usage) == "table" and session.usage or nil
+    local usage = {
+      used = update.used,
+      size = update.size,
+      cost = update.cost,
+      estimated_cost = update.cost == nil and prev and prev.estimated_cost or nil,
+    }
     if vim.deep_equal(session.usage, usage) then
       return false
     end

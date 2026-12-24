@@ -339,17 +339,19 @@ function M.uninstall_agent(id)
   return service ~= nil and service:uninstall(id) or false
 end
 
----Open the agent manager window. Never connects or downloads.
 function M.manage_agents()
   if S.view.agent_manager then
     S.view.agent_manager:open()
   end
 end
-
----Open the Running Agents live dashboard (`:Ade agents`).
 function M.running_agents()
   if S.view.running_agents then
     S.view.running_agents:open()
+  end
+end
+function M.usage(range)
+  if S.view.usage then
+    S.view.usage:open(range)
   end
 end
 
@@ -748,7 +750,7 @@ function _G.AdeTranscriptBar()
 end
 
 ---Winbar click handlers. These must be plain globals so `%@v:lua.Name@` works.
-for suffix, method in pairs({ Model = "pick_model", Mode = "pick_mode", Thinking = "pick_thinking" }) do
+for suffix, method in pairs({ Model = "pick_model", Mode = "pick_mode", Thinking = "pick_thinking", Usage = "usage" }) do
   _G["AdePick" .. suffix] = function()
     M[method]()
   end

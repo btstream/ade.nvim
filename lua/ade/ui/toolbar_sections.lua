@@ -50,14 +50,48 @@ local components = {
   context = function(_, info)
     local usage = info.usage
     if usage and usage.size and usage.size > 0 then
-      return "Context " .. math.floor((usage.used or 0) / usage.size * 100 + 0.5) .. "%", "AdeToolbarMuted"
+      local used = usage.used or 0
+      local pct = math.floor(used / usage.size * 100 + 0.5)
+      local warn_pct = info.usage_warn_pct or 70
+      local critical_pct = info.usage_critical_pct or 90
+      local hl = "AdeToolbarMuted"
+      local prefix = ""
+      if pct >= critical_pct then
+        hl = "AdeToolbarUsageCritical"
+        prefix = "⚠ "
+      elseif pct >= warn_pct then
+        hl = "AdeToolbarUsageWarn"
+      end
+      local label
+      if usage.size >= 1000 then
+        local usage_storage = require("ade.storage.usage")
+        label = string.format(
+          "%sCtx %d%% (%s/%s)",
+          prefix,
+          pct,
+          usage_storage.format_tokens(used),
+          usage_storage.format_tokens(usage.size)
+        )
+      else
+        label = prefix .. "Context " .. pct .. "%"
+      end
+      return label, hl, "AdePickUsage"
     end
   end,
   cost = function(_, info)
-    local cost = info.usage and info.usage.cost
+    local usage = info.usage
+    if type(usage) ~= "table" then
+      return nil
+    end
+    local cost = type(usage.cost) == "table" and usage.cost or nil
+    local estimated = false
+    if not (cost and type(cost.amount) == "number" and cost.amount > 0) then
+      cost = type(usage.estimated_cost) == "table" and usage.estimated_cost or nil
+      estimated = cost ~= nil
+    end
     if type(cost) == "table" and type(cost.amount) == "number" and cost.amount > 0 then
-      local text = string.format(cost.amount < 0.0001 and "%.2e" or "%.4f", cost.amount)
-      return text .. (cost.currency and cost.currency ~= "" and (" " .. cost.currency) or ""), "AdeToolbarMuted"
+      local usage_storage = require("ade.storage.usage")
+      return usage_storage.format_cost(cost.amount, cost.currency, estimated), "AdeToolbarMuted", "AdePickUsage"
     end
   end,
   attachments = function(_, info)

@@ -42,6 +42,11 @@ local recent_models_dir = recent_models.dir()
 recent_models.dir = function()
   return recent_models_dir .. "/" .. case_index
 end
+local usage_storage = require("ade.storage.usage")
+local usage_dir = usage_storage.dir()
+usage_storage.dir = function()
+  return usage_dir .. "/" .. case_index
+end
 local setup_calls, torn_down = 0, 0
 local raw_setup = controller.setup
 controller.setup = function(...)
@@ -151,6 +156,7 @@ require("tests.spec_running_agents")(t)
 require("tests.spec_threads")(t)
 require("tests.spec_new_chat")(t)
 require("tests.spec_work_summary")(t)
+require("tests.spec_usage")(t)
 require("tests.spec_architecture")(t)
 require("tests.spec_agent_manager")(t)
 require("tests.spec_agent_install")(t)

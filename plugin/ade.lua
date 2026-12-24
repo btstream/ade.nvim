@@ -37,6 +37,7 @@ local SUBCOMMANDS = {
   "diagnostics",
   "service",
   "team",
+  "usage",
   "workflows",
 }
 
@@ -110,6 +111,8 @@ local function complete(arglead, cmdline)
       candidates = SERVICE_SUBCOMMANDS
     elseif sub == "sessions" then
       candidates = { "all" }
+    elseif sub == "usage" then
+      candidates = { "providers", "overview", "models", "projects", "turns", "session", "today", "7d", "30d" }
     elseif sub == "team" then
       local trailing = cmdline:match("%s$") ~= nil
       local typing_sub = (#words == 3 and not trailing) or (#words == 2 and trailing)
@@ -257,6 +260,8 @@ local function setup()
         end
       elseif sub == "workflows" then
         ade.workflows()
+      elseif sub == "usage" then
+        ade.usage(rest ~= "" and rest or nil)
       elseif sub == "install" or sub == "update" then
         -- Like :MasonInstall, the window opens so the install is visible.
         local id, version = rest:match("^(%S+)%s*(%S*)$")

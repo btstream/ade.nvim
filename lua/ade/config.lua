@@ -365,7 +365,7 @@ M.defaults = {
     toolbar = {
       ---@type "auto"|"winbar"|"off"
       placement = "auto",
-      show_usage = false,
+      show_usage = true,
       -- Refresh animation for the running indicator.
       animate = true,
       animation_interval = 120,
@@ -525,6 +525,44 @@ M.defaults = {
     auto_allow = {},
     -- show diff/command details in the permission picker
     show_details = true,
+  },
+
+  -- Local usage monitoring: per-turn token/cost ledger, Toolbar context
+  -- threshold highlights, and fallback per-1M-token USD pricing table.
+  usage = {
+    enabled = true,
+    -- Days to keep monthly JSONL ledger files (0 keeps history forever).
+    retention_days = 90,
+    -- Context window percentage thresholds for Toolbar warning highlights.
+    warn_pct = 70,
+    critical_pct = 90,
+    -- Fallback USD prices per 1M tokens when an agent reports tokens without
+    -- an explicit cost. Keys match exact model IDs or case-insensitive substrings.
+    pricing = {
+      ["claude-opus"] = { input = 15, output = 75, cache_read = 1.5, cache_write = 18.75 },
+      ["claude-sonnet"] = { input = 3, output = 15, cache_read = 0.3, cache_write = 3.75 },
+      ["claude-haiku"] = { input = 0.8, output = 4, cache_read = 0.08, cache_write = 1.0 },
+      ["gpt-5"] = { input = 2.5, output = 10, cache_read = 0.25 },
+      ["gpt-4.1"] = { input = 2, output = 8, cache_read = 0.5 },
+      ["o3"] = { input = 2, output = 8, cache_read = 0.5 },
+      ["o4-mini"] = { input = 1.1, output = 4.4, cache_read = 0.275 },
+      ["gemini-2.5-pro"] = { input = 1.25, output = 10, cache_read = 0.31 },
+      ["gemini-2.5-flash"] = { input = 0.15, output = 0.6, cache_read = 0.0375 },
+      ["deepseek"] = { input = 0.27, output = 1.1, cache_read = 0.07 },
+      ["kimi"] = { input = 0.6, output = 2.5, cache_read = 0.15 },
+      ["glm"] = { input = 0.5, output = 2.0, cache_read = 0.1 },
+      ["qwen"] = { input = 0.4, output = 1.2, cache_read = 0.1 },
+      ["minimax"] = { input = 0.3, output = 1.2, cache_read = 0.06 },
+    },
+    -- External provider quota/stats probes surfaced inside `:Ade usage`.
+    providers = {
+      enabled = true,
+      cache_ttl = 300,
+      antigravity = { enabled = true },
+      codex = { enabled = true },
+      opencode_go = { enabled = true },
+      opencode = { enabled = true },
+    },
   },
 
   context = {
@@ -1268,6 +1306,50 @@ function M.validate(cfg, raw)
   check_number(cfg.log.max_bytes, 0, 1024 * 1024 * 1024, "log.max_bytes")
   if type(cfg.log.protocol) ~= "boolean" then
     fail("log.protocol must be a boolean, got %s", type(cfg.log.protocol))
+  end
+
+  local usage = cfg.usage
+  if type(usage) ~= "table" then
+    fail("usage must be a table")
+  end
+  if type(usage.enabled) ~= "boolean" then
+    fail("usage.enabled must be a boolean")
+  end
+  check_number(usage.retention_days, 0, 3650, "usage.retention_days")
+  check_number(usage.warn_pct, 1, 100, "usage.warn_pct")
+  check_number(usage.critical_pct, 1, 100, "usage.critical_pct")
+  if usage.critical_pct < usage.warn_pct then
+    fail("usage.critical_pct must be >= usage.warn_pct")
+  end
+  if type(usage.pricing) ~= "table" then
+    fail("usage.pricing must be a table")
+  end
+  for model_key, spec in pairs(usage.pricing) do
+    if type(model_key) ~= "string" or model_key == "" or type(spec) ~= "table" then
+      fail("usage.pricing entries must map non-empty model names to tables")
+    end
+    check_number(spec.input, 0, 10000, "usage.pricing." .. model_key .. ".input")
+    check_number(spec.output, 0, 10000, "usage.pricing." .. model_key .. ".output")
+    if spec.cache_read ~= nil then
+      check_number(spec.cache_read, 0, 10000, "usage.pricing." .. model_key .. ".cache_read")
+    end
+    if spec.cache_write ~= nil then
+      check_number(spec.cache_write, 0, 10000, "usage.pricing." .. model_key .. ".cache_write")
+    end
+  end
+  local providers = usage.providers
+  if type(providers) ~= "table" then
+    fail("usage.providers must be a table")
+  end
+  if type(providers.enabled) ~= "boolean" then
+    fail("usage.providers.enabled must be a boolean")
+  end
+  check_number(providers.cache_ttl, 0, 3600, "usage.providers.cache_ttl")
+  for _, pname in ipairs({ "antigravity", "codex", "opencode_go", "opencode" }) do
+    local pcfg = providers[pname]
+    if type(pcfg) ~= "table" or type(pcfg.enabled) ~= "boolean" then
+      fail("usage.providers." .. pname .. ".enabled must be a boolean")
+    end
   end
 
   check_number(cfg.context.max_file_bytes, 0, 1024 * 1024 * 1024, "context.max_file_bytes")

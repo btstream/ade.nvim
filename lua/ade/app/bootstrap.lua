@@ -43,6 +43,7 @@ local ConnectionFlow = require("ade.app.connection_flow")
 local SessionBrowser = require("ade.app.session_browser")
 local ModelSwitcher = require("ade.app.model_switcher")
 local RunningAgents = require("ade.app.running_agents")
+local Usage = require("ade.app.usage")
 local Threads = require("ade.app.threads")
 
 local M = {}
@@ -833,6 +834,11 @@ function M.build(ctx, opts, action)
         ctx.stop_spinner()
       end
     end,
+    on_usage = function(session, turn, result)
+      if S.view.usage then
+        S.view.usage:record_turn(session, turn, result)
+      end
+    end,
     on_changed = ctx.refresh_chrome,
     on_render = function(session)
       if S.view.chat and S.sess.current == session then
@@ -1204,6 +1210,18 @@ function M.build(ctx, opts, action)
   if previous_running_agents and type(previous_running_agents.dispose) == "function" then
     pcall(previous_running_agents.dispose, previous_running_agents)
   end
+  local previous_usage = S.view.usage
+  if previous_usage and type(previous_usage.dispose) == "function" then
+    pcall(previous_usage.dispose, previous_usage)
+  end
+  S.view.usage = Usage.new({
+    state = function()
+      return S
+    end,
+    config = cfg,
+    notify = notify,
+    presenter = manager_presenter,
+  })
   S.view.running_agents = RunningAgents.new({
     state = function()
       return S

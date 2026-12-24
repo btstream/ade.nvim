@@ -73,6 +73,12 @@ function M.running_agents()
   ensure().running_agents()
 end
 
+---Open the Usage Monitor dashboard (`:Ade usage [session|today|7d|30d]`).
+---@param range string|nil
+function M.usage(range)
+  ensure().usage(range)
+end
+
 ---Open the team pane. `kind` is "tree", "members" (default), "board", "files"
 ---or "all"; with no team the pane shows its empty state.
 ---@param kind string|nil

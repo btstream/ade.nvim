@@ -41,6 +41,7 @@ function Prompts.new(opts)
     selected = opts.selected,
     on_turn_start = opts.on_turn_start,
     on_turn_end = opts.on_turn_end,
+    on_usage = opts.on_usage,
     on_changed = opts.on_changed,
     on_render = opts.on_render,
     add_block = opts.add_block,
@@ -437,6 +438,9 @@ function Prompts:send(session, text, attachments, hooks, retrying)
         auth:reset()
       end
       runtime:finish_turn(session, turn, result and result.stopReason or "end_turn")
+      if self.on_usage then
+        pcall(self.on_usage, session, turn, result)
+      end
     end
     if hooks and hooks.on_result then
       hooks.on_result(ok, result)

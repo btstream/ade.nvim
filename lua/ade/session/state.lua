@@ -181,6 +181,7 @@ function M.new(id, cwd, limits)
     profile = nil,
     commands = {},
     usage = nil,
+    usage_history = {},
     queue = queue,
     outbox = { messages = queue, bytes = 0 },
     started_at = os.time(),

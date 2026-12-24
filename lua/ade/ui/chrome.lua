@@ -162,6 +162,8 @@ function Chrome:composer_bar(win)
     queued = session and #session.queue or 0,
     usage = session and session.usage or nil,
     show_usage = cfg.ui.toolbar.show_usage,
+    usage_warn_pct = cfg.usage and cfg.usage.warn_pct or 70,
+    usage_critical_pct = cfg.usage and cfg.usage.critical_pct or 90,
     spinner = self.frame,
     chips = chip_labels,
   }, width)

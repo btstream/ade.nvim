@@ -65,6 +65,13 @@ function M.open_running_agents(state)
   return require("ade.ui.running_agents").open(state)
 end
 
+---Own the Usage Monitor floating dashboard window.
+---@param state table usage monitor view state
+---@return table|nil handle
+function M.open_usage(state)
+  return require("ade.ui.usage").open(state)
+end
+
 ---Icons for the given mode, e.g. `active_mark`.
 ---@param enabled boolean|nil
 function M.icons(enabled)

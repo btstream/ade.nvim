@@ -72,6 +72,8 @@ M.groups = {
   AdeToolbarRunning = { link = "DiagnosticInfo" },
   AdeToolbarWaiting = { link = "DiagnosticWarn" },
   AdeToolbarCancelling = { link = "DiagnosticError" },
+  AdeToolbarUsageWarn = { link = "DiagnosticWarn" },
+  AdeToolbarUsageCritical = { link = "DiagnosticError" },
 
   AdeUser = { link = "Function" },
   AdeUserBg = { link = "CursorLine" },
