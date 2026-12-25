@@ -87,7 +87,7 @@ opencode auth login      # 也可以在终端里手动完成
 {
   "btstream/ade.nvim",
   dependencies = { "folke/edgy.nvim" }, -- 可选，但推荐
-  cmd = { "Ade", "AdeLog", "AdeDebug" },
+  cmd = { "Ade" },
   opts = {},
 }
 ```
@@ -106,21 +106,18 @@ require("ade").setup({})
 | `:Ade open` / `:Ade hide` | 显式打开 / 隐藏 |
 | `:Ade new [agent]` / `:Ade new!` | 新建 Draft Thread（可指定 Agent；`new!` 先打开统一模型切换器）；不会打断后台运行中的回合 |
 | `:Ade stop` | 中止当前回合 |
-| `:Ade sessions` | 打开会话浏览器（从当前 Agent/目录开始；`<Tab>` 切换作用域，`<C-d>` 删除） |
-| `:Ade sessions all` | 同一个浏览器，从“所有已配置 Agent、所有目录”的作用域开始，同时列出持久 Shared Threads 与原生 Agent 会话 |
-| `:Ade delete` | 打开同一个会话浏览器，用 `<C-d>` 删除选中会话 |
-| `:Ade model` / `:Ade mode` | 打开统一 Agent + Model + Thinking 切换器 / 切换模式（`:Ade agent` 已移除） |
-| `:Ade agents` | 打开 Running Agents 实时面板（`<CR>` 聚焦 / 跳转绑定线程，`n` 新建对话，`x`/`X` 停止 / 强制终止，`r` 刷新，`I` 打开包安装器） |
-| `:Ade agents install` | 打开托管包安装器（同 `:Ade install` / `:Ade update` / `:Ade uninstall`） |
-| `:Ade reconnect` | Agent 崩溃后重连并恢复当前会话 |
-| `:Ade disconnect` | 停止 Agent 进程（保留面板） |
-| `:Ade permission` | 重新打开待确认的权限请求 |
-| `:Ade file` | 附加当前文件 |
-| `:Ade diagnostics` | 附加当前 buffer 的诊断 |
-| `:Ade team` | 项目/会话团队树；`:Ade team start [流程]` / `:Ade team on|off` / `:Ade team close`（见下文） |
-| `:Ade workflows` | 列出 / 查看 / 删除命名流程 |
-| `:AdeLog` | 打开日志 |
-| `:AdeDebug` | 打印控制器状态 |
+| `:Ade model` / `:Ade mode` | 打开统一 Agent + Model + Thinking 切换器 / 切换模式 |
+| `:Ade session [all\|new\|delete]` | 会话浏览器（无参从当前 Agent/目录开始；`all` 跨 Agent 并列出 Shared Threads；`delete` 删除会话） |
+| `:Ade add <current\|file\|image\|diagnostics\|selection>` | 附加当前文件 / 打开文件选择器 / 图片 / 诊断 / 选区到上下文 |
+| `:Ade inline [diff\|write\|stop\|reset]` | 发起、停止或重置行内编辑 |
+| `:Ade agent [list\|install\|update\|uninstall\|close\|reconnect\|disconnect\|login\|logout\|config]` | 查看运行中的 Agent、管理托管包、重连/断开、登录/登出与通用配置 |
+| `:Ade usage [view\|range]` | 打开用量与外部 Provider 额度监控面板 |
+| `:Ade team [tree\|agents\|board\|files\|start\|stop\|close\|answer\|on\|off\|leader\|workflows]` | 项目/会话团队协作面板、工作流与控制 |
+| `:Ade service [install\|status\|start\|stop\|agents\|kill]` | 管理 `nvim_ade_server` 后台服务 |
+| `:Ade debug [state\|log\|refresh]` | 打印控制器状态 / 打开日志 / 刷新文件补全索引 |
+| `:Ade permission` | 重新打开待确认的权限/提问卡片 |
+
+> 旧写法（如 `:Ade sessions`、`:Ade agents`、`:Ade install`、`:Ade file`/`files`、`:Ade inline-stop`、`:Ade workflows`、`:AdeLog`、`:AdeDebug`）均作为静默兼容别名保留。
 
 ### 跨 Agent Shared Threads（共享对话）
 

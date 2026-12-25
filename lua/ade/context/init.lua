@@ -371,7 +371,7 @@ function M.block(att, config, opts)
           .. " was restored from a saved draft with truncated text; attach the diagnostics again"
     end
     if type(att.text) ~= "string" or att.text == "" then
-      return nil, (att.label or "diagnostics") .. " lost its content in the saved draft; run :Ade diagnostics again"
+      return nil, (att.label or "diagnostics") .. " lost its content in the saved draft; run :Ade add diagnostics again"
     end
     return { type = "text", text = att.text }
   end

@@ -158,14 +158,14 @@ function M.resolve(config, id, provenance, store)
     if state.status == "broken" then
       return nil,
         string.format(
-          "%s is installed but unusable (%s); reinstall it with :Ade install %s",
+          "%s is installed but unusable (%s); reinstall it with :Ade agent install %s",
           id,
           tostring(state.error),
           id
         )
     end
     if source == "managed" then
-      return nil, id .. " is not installed; run :Ade install " .. id
+      return nil, id .. " is not installed; run :Ade agent install " .. id
     end
   end
 

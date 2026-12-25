@@ -40,7 +40,7 @@ function M.lock(bufnr)
     buffer = bufnr,
     callback = function()
       vim.notify(
-        "ade.nvim: inline edit in progress; the file is locked until it finishes (:Ade inline-stop to cancel)",
+        "ade.nvim: inline edit in progress; the file is locked until it finishes (:Ade inline stop to cancel)",
         vim.log.levels.WARN
       )
     end,
