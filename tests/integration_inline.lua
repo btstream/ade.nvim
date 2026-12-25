@@ -86,7 +86,7 @@ local function start(review, text)
     return vim.bo[buf].filetype == "ade_inline"
   end, 3000, "inline prompt")
   vim.api.nvim_buf_set_lines(vim.api.nvim_get_current_buf(), 0, -1, false, { text or "replace the marker" })
-  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
 end
 
 -- Normal mode: no visual range. The cursor is only a hint and the request
@@ -100,7 +100,7 @@ local function start_cursor(line, text)
     return vim.bo[buf].filetype == "ade_inline"
   end, 3000, "inline prompt")
   vim.api.nvim_buf_set_lines(vim.api.nvim_get_current_buf(), 0, -1, false, { text or "replace the marker" })
-  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
 end
 
 local function lines()

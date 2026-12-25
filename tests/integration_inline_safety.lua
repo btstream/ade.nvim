@@ -87,7 +87,7 @@ local function start(text)
     return vim.bo[buf].filetype == "ade_inline"
   end, 5000, "inline prompt window")
   vim.api.nvim_buf_set_lines(vim.api.nvim_get_current_buf(), 0, -1, false, { text })
-  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
 end
 
 local function lines()

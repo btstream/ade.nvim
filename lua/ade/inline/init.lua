@@ -65,6 +65,7 @@ end
 local function release(inv)
   -- Unlock first: the caller may apply or review the buffer right after this,
   -- and cancellation/reconfiguration paths reach here without M.finish.
+  ui.clear_marks(inv.selection.bufnr)
   lock.unlock(inv.selection.bufnr)
   copy.remove(inv.copy)
   -- The service-side inline rule set is turn-scoped; if the prompt never went
@@ -536,6 +537,12 @@ function M.submit(inv, prompt)
   lock.lock(inv.selection.bufnr)
   drafts[inv.selection.bufnr] = nil
   ui.close("submit")
+  local ui_presenter = require("ade.ui.presenter")
+  local model_label = ui_presenter.toolbar_labels(inv.session)
+  local run_label = (type(model_label) == "string" and model_label ~= "") and model_label
+    or inv.session.agent_name
+    or inv.config.agent
+  ui.mark_running(inv.selection, { label = run_label, config = inv.config })
   -- The hook lives inside the existing scoped prompt task. It is never an
   -- independent coroutine which can outlive cancellation or reconfiguration.
   local accepted = deps.send(inv.session, request, {
@@ -620,10 +627,20 @@ function M.open(opts)
     end,
   })
   local mode = opts.review or review.resolve(sel.filetype, s.config, sel.bufnr)
-  local agent = s.config.agent
+  local session = inv.session
+  local agent = (session and session.agent_name) or s.config.agent
+  local profile = session and session.profile and session.profile.name or nil
+  local ui_presenter = require("ade.ui.presenter")
+  local model_label = session and ui_presenter.toolbar_labels(session) or nil
+  ui.mark_selection(sel)
   local opened = ui.open({
     source = sel.win,
     text = drafts[sel.bufnr],
+    agent = agent,
+    profile = profile,
+    model = model_label,
+    review_mode = mode,
+    range = { first = sel.first, last = sel.last, free = sel.free },
     title = agent .. " · " .. mode,
     config = s.config,
     on_close = function(text)
@@ -634,7 +651,7 @@ function M.open(opts)
     end,
     on_toggle_review = function()
       inv.override = (inv.override or mode) == "diff" and "write" or "diff"
-      return agent .. " · " .. inv.override
+      return inv.override
     end,
     on_submit = function(text)
       M.submit(inv, text)

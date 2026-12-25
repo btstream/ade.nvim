@@ -2043,6 +2043,7 @@ return function(t)
         { inline = { window = { style = "fancy" } } },
         { inline = { window = { highlights = { title = "" } } } },
         { inline = { window = { prompt = { width = 2 } } } },
+        { inline = { window = { prompt = { max_height = 0 } } } },
         { inline = { window = { prompt = { follow_cursor = "yes" } } } },
         { inline = { window = { review = { layout = "columns" } } } },
         { inline = { window = { review = { min_split_width = 2 } } } },
@@ -2050,6 +2051,149 @@ return function(t)
         local ok = pcall(Config.validate, Config.merge(Config.defaults, over))
         t.falsy(ok, vim.inspect(over))
       end
+    end)
+  end)
+
+  t.describe("inline prompt UI", function()
+    local inline_ui = require("ade.inline.ui")
+    local highlights = require("ade.ui.highlights")
+
+    local function flatten_chunks(chunks)
+      if type(chunks) == "string" then
+        return chunks
+      end
+      local out = {}
+      for _, c in ipairs(chunks or {}) do
+        out[#out + 1] = type(c) == "table" and tostring(c[1] or "") or tostring(c)
+      end
+      return table.concat(out)
+    end
+
+    t.it("renders unified capsule title, mode footer, placeholder, auto-height and chat-consistent submit", function()
+      highlights.setup()
+      t.eq("AdeFloatNormal", highlights.groups.AdeInlinePrompt.link)
+      t.eq("AdeFloatBorder", highlights.groups.AdeInlineBorder.link)
+      t.eq("AdeFloatTitle", highlights.groups.AdeInlineTitle.link)
+
+      local src_buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(src_buf, 0, -1, false, { "line 1", "line 2", "line 3", "line 4", "line 5" })
+      local src_win = vim.api.nvim_get_current_win()
+      vim.api.nvim_win_set_buf(src_win, src_buf)
+      vim.api.nvim_win_set_cursor(src_win, { 2, 0 })
+
+      local submitted = nil
+      local mode = "diff"
+      local c = cfg({ inline = { window = { prompt = { height = 2, max_height = 5, width = 64 } } } })
+      local opened = inline_ui.open({
+        source = src_win,
+        config = c,
+        agent = "opencode",
+        model = "DeepSeek V4.1 Flash",
+        review_mode = mode,
+        range = { first = 2, last = 4, free = false },
+        on_toggle_review = function()
+          mode = mode == "diff" and "write" or "diff"
+          return mode
+        end,
+        on_submit = function(text)
+          submitted = text
+          inline_ui.close("submit")
+        end,
+      })
+      t.cleanup(function()
+        inline_ui.close()
+        inline_ui.clear_marks(src_buf)
+        if vim.api.nvim_buf_is_valid(src_buf) then
+          pcall(vim.api.nvim_buf_delete, src_buf, { force = true })
+        end
+      end)
+      t.truthy(opened)
+      t.truthy(inline_ui.is_open())
+
+      local prompt_win = vim.api.nvim_get_current_win()
+      local prompt_buf = vim.api.nvim_get_current_buf()
+      local wcfg = vim.api.nvim_win_get_config(prompt_win)
+      local title_str = flatten_chunks(wcfg.title)
+      local footer_str = flatten_chunks(wcfg.footer)
+      t.truthy(title_str:find("Inline Edit", 1, true), title_str)
+      t.truthy(title_str:find("DeepSeek V4.1 Flash", 1, true), title_str)
+      t.truthy(title_str:find("L2–4 (3L)", 1, true), title_str)
+      t.truthy(footer_str:find("diff", 1, true), footer_str)
+      t.truthy(footer_str:find("<C-s>", 1, true), footer_str)
+      t.eq(" ", vim.wo[prompt_win].statuscolumn)
+
+      -- Placeholder present when empty.
+      local ph_ns = vim.api.nvim_get_namespaces()["ade.inline.placeholder"]
+      t.truthy(ph_ns and #vim.api.nvim_buf_get_extmarks(prompt_buf, ph_ns, 0, -1, {}) == 1)
+
+      -- Toggle mode updates footer to `write`.
+      inline_ui.set_status("write")
+      wcfg = vim.api.nvim_win_get_config(prompt_win)
+      t.truthy(flatten_chunks(wcfg.footer):find("write", 1, true))
+
+      -- Multi-line text clears placeholder and auto-grows height up to max_height.
+      vim.api.nvim_buf_set_lines(prompt_buf, 0, -1, false, { "first line", "second line", "third line", "fourth line" })
+      vim.api.nvim_exec_autocmds("TextChanged", { buffer = prompt_buf })
+      t.eq(0, #vim.api.nvim_buf_get_extmarks(prompt_buf, ph_ns, 0, -1, {}))
+      t.eq(4, vim.api.nvim_win_get_config(prompt_win).height)
+
+      -- `<CR>` is not bound to submit in Insert mode; `<C-s>` submits.
+      local insert_maps = vim.api.nvim_buf_get_keymap(prompt_buf, "i")
+      local has_cr, has_cs = false, false
+      for _, m in ipairs(insert_maps) do
+        if m.lhs == "<CR>" then
+          has_cr = true
+        elseif m.lhs == "<C-S>" or m.lhs == "<C-s>" then
+          has_cs = true
+        end
+      end
+      t.falsy(has_cr, "<CR> must stay newline in insert mode")
+      t.truthy(has_cs, "<C-s> must be bound to submit in insert mode")
+
+      vim.cmd("stopinsert")
+      vim.api.nvim_feedkeys(vim.keycode("<C-s>"), "x", false)
+      t.eq("first line\nsecond line\nthird line\nfourth line", submitted)
+      t.falsy(inline_ui.is_open())
+    end)
+
+    t.it("marks and clears source selection and running virtual text cleanly", function()
+      local src_buf = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(src_buf, 0, -1, false, { "a", "b", "c", "d" })
+      t.cleanup(function()
+        inline_ui.clear_marks(src_buf)
+        if vim.api.nvim_buf_is_valid(src_buf) then
+          pcall(vim.api.nvim_buf_delete, src_buf, { force = true })
+        end
+      end)
+      local sel = {
+        bufnr = src_buf,
+        first = 2,
+        last = 3,
+        linewise = true,
+        ranges = { { start_row = 1, start_col = 0, end_row = 2, end_col = 1 } },
+      }
+      local ns = vim.api.nvim_get_namespaces()["ade.inline.marks"]
+      inline_ui.mark_selection(sel)
+      t.eq(2, #vim.api.nvim_buf_get_extmarks(src_buf, ns, 0, -1, {}))
+
+      inline_ui.mark_running(sel, { label = "Sonnet", config = cfg({ ui = { toolbar = { animate = false } } }) })
+      local marks = vim.api.nvim_buf_get_extmarks(src_buf, ns, 0, -1, { details = true })
+      t.eq(3, #marks)
+      local found_running = false
+      for _, m in ipairs(marks) do
+        local vt = m[4] and m[4].virt_text
+        if vt then
+          for _, chunk in ipairs(vt) do
+            if type(chunk[1]) == "string" and chunk[1]:find("Editing with Sonnet", 1, true) then
+              found_running = true
+            end
+          end
+        end
+      end
+      t.truthy(found_running, "expected running virtual text on target line")
+
+      inline_ui.clear_marks(src_buf)
+      t.eq(0, #vim.api.nvim_buf_get_extmarks(src_buf, ns, 0, -1, {}))
     end)
   end)
 end

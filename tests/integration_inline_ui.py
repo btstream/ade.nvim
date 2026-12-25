@@ -58,7 +58,7 @@ try:
     # --- Visual mapping -> insert prompt -> side-by-side review ------------
     nvim.input("V ai")
     wait("vim.bo.filetype == 'ade_inline' and vim.fn.mode() == 'i'")
-    nvim.input("replace marker<CR>")
+    nvim.input("replace marker<C-s>")
     wait("require('ade.inline.diff_session').active(source)")
     assert nvim.exec_lua("return vim.api.nvim_buf_get_lines(source,0,-1,false)") == ["before", "INLINE_OLD", "after"]
 
@@ -108,7 +108,7 @@ try:
     # --- rejecting everything leaves the source untouched ------------------
     nvim.command("2,2Ade inline diff")
     wait("vim.bo.filetype == 'ade_inline' and vim.fn.mode() == 'i'")
-    nvim.input("replace marker<CR>")
+    nvim.input("replace marker<C-s>")
     wait("require('ade.inline.diff_session').active(source)")
     nvim.input("]c")
     nvim.input("gr")
@@ -126,7 +126,7 @@ try:
         require('ade.inline').open({review='diff',mode='V',pos1={0,2,1,0},pos2={0,2,1,0}})
     """)
     wait("vim.bo.filetype == 'ade_inline' and vim.fn.mode() == 'i'")
-    nvim.input("replace marker<CR>")
+    nvim.input("replace marker<C-s>")
     wait("require('ade.inline.diff_session').active(source)")
     wait("vim.bo.filetype == 'ade_inline_review'")
     card = nvim.exec_lua("""

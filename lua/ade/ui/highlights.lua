@@ -85,12 +85,19 @@ M.groups = {
   AdeInputPaste = { link = "AdeInputImage" },
   AdeInputMention = { link = "AdeLink" },
 
-  -- Inline editing. The prompt is a modal-looking float; pending hunks take the
-  -- warning colour and the current one the info colour.
-  AdeInlinePrompt = { link = "InputUIFloatWinNormal" },
-  AdeInlineBorder = { link = "InputUIFloatBorder" },
-  AdeInlineTitle = { link = "FloatTitle" },
-  AdeInlineBanner = { link = "Comment" },
+  -- Inline editing. The prompt shares the unified `AdeFloat*` design system;
+  -- mode pills, selection tint, and running indicator adapt dynamically in
+  -- `derived_specs`.
+  AdeInlinePrompt = { link = "AdeFloatNormal" },
+  AdeInlineBorder = { link = "AdeFloatBorder" },
+  AdeInlineTitle = { link = "AdeFloatTitle" },
+  AdeInlineBanner = { link = "AdeFloatDescription" },
+  AdeInlineSelection = { link = "AdeUserBg" },
+  AdeInlineSelectionBar = { link = "AdeUserBar" },
+  AdeInlinePlaceholder = { link = "AdeFloatPlaceholder" },
+  AdeInlineModeDiff = { link = "DiagnosticOk" },
+  AdeInlineModeWrite = { link = "DiagnosticWarn" },
+  AdeInlineRunning = { link = "DiagnosticInfo" },
   -- Shared diff roles. Card rows paint these as a background; the review links
   -- its hunk and bar groups to them, so one override reaches every diff surface.
   -- They follow the theme's own diff colours on purpose: the plugin does no
@@ -792,6 +799,39 @@ local function derived_specs()
     key_spec = { fg = lift_contrast(accent_fg, normal_fg, surface_bg, 5.0) }
   end
 
+  -- Inline mode pills (`diff` / `write`) and running indicator.
+  local inline_mode_diff = fg_from("DiagnosticOk", { bold = true }, "DiagnosticOk")
+  local inline_mode_write = fg_from("DiagnosticWarn", { bold = true }, "DiagnosticWarn")
+  local inline_running = fg_from("DiagnosticInfo", nil, "DiagnosticInfo")
+  if surface_bg then
+    local diff_fg = hl_fg("DiagnosticOk") or hl_fg("String")
+    if diff_fg then
+      local diff_bg = mix_rgb(surface_bg, diff_fg, 0.14)
+      inline_mode_diff = {
+        fg = normal_fg and lift_contrast(diff_fg, normal_fg, diff_bg, 4.5) or diff_fg,
+        bg = diff_bg,
+        bold = true,
+      }
+    end
+    local write_fg = hl_fg("DiagnosticWarn") or hl_fg("WarningMsg") or hl_fg("Type")
+    if write_fg then
+      local write_bg = mix_rgb(surface_bg, write_fg, 0.16)
+      inline_mode_write = {
+        fg = normal_fg and lift_contrast(write_fg, normal_fg, write_bg, 4.5) or write_fg,
+        bg = write_bg,
+        bold = true,
+      }
+    end
+  end
+  if chat_bg and accent_fg then
+    local run_bg = mix_rgb(chat_bg, accent_fg, 0.10)
+    inline_running = {
+      fg = normal_fg and lift_contrast(accent_fg, normal_fg, run_bg, 4.5) or accent_fg,
+      bg = run_bg,
+      italic = false,
+    }
+  end
+
   local out = {
     AdeWorkSummaryMuted = work_muted,
     AdeWorkSummaryCount = work_count,
@@ -815,6 +855,9 @@ local function derived_specs()
     AdeFloatPillActive = pill_active,
     AdeFloatKey = key_spec,
     AdeFloatFooter = secondary,
+    AdeInlineModeDiff = inline_mode_diff,
+    AdeInlineModeWrite = inline_mode_write,
+    AdeInlineRunning = inline_running,
   }
   if work_sep then
     out.AdeWorkSummarySep = work_sep

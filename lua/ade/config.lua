@@ -641,7 +641,7 @@ M.defaults = {
       -- "solid", "shadow", or an 8-element table of characters.
       border = "rounded",
       -- "left" | "center" | "right"
-      title_pos = "center",
+      title_pos = "left",
       -- "minimal" hides the number/sign columns; "default" keeps window options.
       style = "minimal",
       highlights = {
@@ -653,9 +653,11 @@ M.defaults = {
         -- "cursor" anchors near the cursor (flipping above when there is no
         -- room below); "window" anchors at the source window's top-left.
         placement = "cursor",
-        -- Requested size. The result is clamped to the screen.
+        -- Requested size. The height grows automatically up to `max_height` as
+        -- lines are added; the result is always clamped to the screen.
         width = 72,
-        height = 3,
+        height = 2,
+        max_height = 8,
         -- Screen-cell offset from the anchor, applied before clamping.
         offset = { row = 0, col = 0 },
         -- Re-anchor when the cursor moves in the source window.
@@ -1412,6 +1414,9 @@ function M.validate(cfg, raw)
   check_enum(prompt.placement, { "cursor", "window" }, "inline.window.prompt.placement")
   check_number(prompt.width, 10, 1000, "inline.window.prompt.width")
   check_number(prompt.height, 1, 100, "inline.window.prompt.height")
+  if prompt.max_height ~= nil then
+    check_number(prompt.max_height, 1, 100, "inline.window.prompt.max_height")
+  end
   if type(prompt.offset) ~= "table" then
     fail("inline.window.prompt.offset must be a table")
   end
